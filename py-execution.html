@@ -11,91 +11,105 @@
 
 <header class="page-head">
   <span class="kicker">Python Basic · টপিক ১</span>
-  <h1>Python কীভাবে চলে? (Interpreter, Bytecode, PVM)</h1>
-  <p class="lead">"Python কি compiled না interpreted?" — এই প্রশ্নের উত্তর "interpreted" বললে অর্ধেক নম্বর। Senior interview-এ পুরো pipeline (source → AST → bytecode → PVM) বলতে হয়। এই পেজে সেটাই step-by-step শিখবেন।</p>
-  <div class="meta-row"><span>⏱ ~১৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ৬টি প্রশ্ন + Quiz + Interactive Stack Machine</span></div>
+  <h1>Python কীভাবে চলে? (Source → Bytecode → PVM)</h1>
+  <p class="lead">একটি <code>.py</code> ফাইল চালানোর পর থেকে আউটপুট আসা পর্যন্ত ভেতরে কী কী ঘটে—সেই পুরো গল্পটাই এখানে ধাপে ধাপে (১ থেকে ৮) সাজানো হয়েছে, যাতে ইন্টারভিউতে সবকিছু স্পষ্টভাবে বলতে পারেন।</p>
+  <div class="meta-row"><span>⏱ ~১৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ৮টি ধাপ + ৫টি Quiz + Interactive Stack Machine</span></div>
 </header>
 
 <div class="note">
-  <p><b>এই পেজের মূল ছবি:</b> Python code চালালে আসলে কী ঘটে, তার সম্পূর্ণ pipeline নিচের diagram-এ। পুরো পেজ পড়ার পর এই diagram চোখ বন্ধ করে আঁকতে পারলে এই টপিক আপনার।</p>
+  <p><b>পুরো যাত্রা এক নজরে:</b> নিচের ডায়াগ্রামটি বাম থেকে ডানে পড়ুন—এই পেজের ৮টি প্রশ্ন ঠিক এই ক্রম (sequence) অনুযায়ীই সাজানো হয়েছে।</p>
 </div>
 
 <pre class="mermaid">
 flowchart LR
-  A["main.py<br/>(source code)"] --> B["Tokenizer<br/>(Lexer)"]
-  B --> C["Parser<br/>(PEG parser)"]
-  C --> D["AST<br/>(Abstract Syntax Tree)"]
-  D --> E["Compiler"]
-  E --> F["Bytecode<br/>(code object)"]
-  F --> G["PVM<br/>(eval loop)"]
-  F -. "import হলে cache" .-> H[("__pycache__/<br/>main.cpython-312.pyc")]
-  H -. "পরেরবার সরাসরি load" .-> G
-  G --> I["Output / Side effects"]
+  A["১. main.py<br/>(Source Code)"] --> B["২. Tokenizer &amp; Parser<br/>(AST তৈরি)"]
+  B --> C["৩. Compiler<br/>(Bytecode তৈরি)"]
+  C -. "import হলে cache" .-> D[("৪. __pycache__<br/>(.pyc ফাইল)")]
+  C --> E["৫. PVM<br/>(Stack ও Frame)"]
+  D -. "পরেরবার সরাসরি load" .-> E
+  E --> F["৬. Output / Error"]
 </pre>
 
+<!-- ধাপ ১ -->
 <section class="qa" data-level="mid" data-hot>
-  <h2>Python কীভাবে interpret হয়? (How Python is interpreted?)</h2>
+  <h2>১. শুরুতেই মূল প্রশ্ন: Python কি Compiled না Interpreted?</h2>
   <div class="say">
-    <p>Python-এর source code প্রথমে <b>bytecode</b>-এ compile হয়, তারপর সেই bytecode <b>Python Virtual Machine (PVM)</b> এক এক instruction করে execute করে। অর্থাৎ Python <i>পুরোপুরি machine code-এ compile</i> হয় না, আবার <i>সরাসরি source line-by-line</i>ও পড়ে না — মাঝখানে bytecode আছে।</p>
+    <p>Python আসলে <b>দুটোই</b>। আমরা যে সাধারণ Python ব্যবহার করি (<b>CPython</b>), সেটি প্রথমে কোডকে <b>bytecode</b>-এ compile করে, এবং তারপর <b>Python Virtual Machine (PVM)</b> সেই bytecode এক এক করে interpret করে চালায়।</p>
   </div>
 
-  <p>অনেকে বলে "Python is interpreted language" — কিন্তু আসলে <b>language</b> interpreted বা compiled হয় না, <b>implementation</b> হয়। আমরা যে Python সবচেয়ে বেশি ব্যবহার করি সেটা <b>CPython</b> (C দিয়ে লেখা reference implementation)। CPython-এ কাজ দুই ধাপে হয়:</p>
-
-  <ol>
-    <li><b>Compile step:</b> source → bytecode (খুব দ্রুত, আপনি টেরও পান না)।</li>
-    <li><b>Interpret step:</b> bytecode → PVM-এর <code>eval loop</code> (C-তে লেখা বড় একটা <code>switch</code>) এক এক opcode চালায়।</li>
-  </ol>
+  <p>সহজ উপমায় ভাবুন: আপনার লেখা <code>.py</code> ফাইল হলো একটা রেসিপি। কম্পিউটারের CPU সেটা সরাসরি বোঝে না। তাই Python প্রথমে রেসিপিটাকে একটি সংক্ষিপ্ত চেকলিস্টে (<b>bytecode</b>) রূপান্তর করে, আর তারপর একজন বাবুর্চি (<b>PVM</b>) সেই চেকলিস্ট দেখে একটার পর একটা কাজ করে।</p>
 
   <div class="tablewrap"><table>
-    <tr><th></th><th>C / C++</th><th>Java</th><th>CPython</th></tr>
-    <tr><td><b>Compile target</b></td><td>Native machine code</td><td>JVM bytecode (<code>.class</code>)</td><td>Python bytecode (<code>.pyc</code>)</td></tr>
-    <tr><td><b>কখন compile</b></td><td>আগে থেকে (AOT)</td><td>আগে থেকে (<code>javac</code>)</td><td>Run করার সময়, automatically</td></tr>
-    <tr><td><b>কে চালায়</b></td><td>CPU সরাসরি</td><td>JVM (+ JIT)</td><td>PVM (interpreter loop)</td></tr>
-    <tr><td><b>Speed</b></td><td>সবচেয়ে দ্রুত</td><td>দ্রুত</td><td>ধীর (dynamic typing + interpretation)</td></tr>
+    <tr><th></th><th>C / C++</th><th>CPython (সাধারণ Python)</th><th>PyPy (বিকল্প Python)</th></tr>
+    <tr><td><b>কীভাবে চলে</b></td><td>সরাসরি Machine Code (AOT)</td><td>Bytecode → PVM (Interpreter)</td><td>Bytecode → Tracing JIT (Machine Code)</td></tr>
+    <tr><td><b>গতি ও ব্যবহার</b></td><td>সবচেয়ে দ্রুত</td><td>Default; Django/FastAPI/AI-তে ব্যবহৃত</td><td>Pure Python CPU-loop-এ ৫–১০x দ্রুত</td></tr>
   </table></div>
 
   <div class="trap">
-    <p>"Python interpreted, তাই compile হয় না" — এটা <b>ভুল</b>। Python-এ compile step আছে; <code>SyntaxError</code> আসে exactly সেই compile step-এই, program চলার আগেই।</p>
+    <p><b>ইন্টারভিউ ট্র্যাপ:</b> "Python interpreted, তাই এতে কোনো compile step নেই" — এটা <b>ভুল</b>। Compile step আছে বলেই কোডে <code>SyntaxError</code> থাকলে প্রোগ্রাম এক লাইনও চলার আগেই থেমে যায়।</p>
+  </div>
+</section>
+
+<!-- ধাপ ২ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>২. Compile ধাপ: Source Code থেকে Bytecode কীভাবে তৈরি হয়?</h2>
+  <div class="say">
+    <p>কোড চালানোর সাথে সাথেই চারটি ধাপ ঘটে: <b>Tokenize → Parse → AST → Compiler → Bytecode</b>। এখানেই কোডের গ্রামার চেক হয় এবং প্রতিটি function-এর জন্য একটি <code>code object</code> তৈরি হয়।</p>
   </div>
 
+  <ol>
+    <li><b>Tokenizer (Lexer):</b> পুরো কোডকে ছোট ছোট টুকরোয় (token) ভাগ করে—যেমন <code>a</code>, <code>+</code>, <code>2</code>।</li>
+    <li><b>Parser (PEG Parser, Python 3.9+):</b> টুকরোগুলো Python-এর গ্রামার মানছে কি না দেখে। না মানলে এখানেই <code>SyntaxError</code> আসে।</li>
+    <li><b>AST (Abstract Syntax Tree):</b> কোডের কাঠামোর একটি গাছের মতো নকশা তৈরি হয় (comment ও extra space বাদ পড়ে)।</li>
+    <li><b>Compiler:</b> AST থেকে <b>bytecode</b> বানায় এবং ছোটখাটো optimization করে—যেমন <b>Constant Folding</b> (<code>2 * 300</code> লেখা থাকলে compile-time-এই সেটাকে <code>600</code> করে ফেলে)।</li>
+  </ol>
+
+  <p>নিচের কোডটি Run করে দেখুন—একই expression থেকে কীভাবে AST এবং Bytecode তৈরি হয়:</p>
+<pre><code class="language-python" data-run>import ast, dis
+
+src = "a + 2 * 300"
+print("=== ১. AST ===")
+print(ast.dump(ast.parse(src, mode="eval"), indent=2))
+
+def calc(a):
+    return a + 2 * 300   # compile-time-এ 2 * 300 -> 600 হয়ে যায়
+
+print("\n=== ২. BYTECODE ===")
+dis.dis(calc)
+print("\nConstants:", calc.__code__.co_consts)</code></pre>
+
   <div class="follow"><ul>
-    <li>CPython ছাড়া আর কোন implementation আছে? (PyPy, Jython, IronPython, MicroPython)</li>
-    <li>Python-এ কি JIT আছে? (CPython 3.13-এ experimental JIT; PyPy-তে mature tracing JIT)</li>
+    <li>একটি function-এর bytecode কোথায় জমা থাকে? (<code>func.__code__.co_code</code>)</li>
   </ul></div>
 </section>
 
-<section class="qa" data-level="senior" data-hot>
-  <h2>Python code কীভাবে execute হয়? (How Python Code is Executed?)</h2>
+<!-- ধাপ ৩ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>৩. Cache ধাপ: <code>.pyc</code> ফাইল ও <code>__pycache__</code> কীভাবে কাজ করে?</h2>
   <div class="say">
-    <p>৬টি ধাপ: <b>Tokenize → Parse → AST → Compile to bytecode → (cache as .pyc) → PVM executes</b>। প্রতিটি function-এর জন্য আলাদা একটি <code>code object</code> তৈরি হয়, যেটার ভেতরে bytecode, constants, variable names থাকে।</p>
+    <p>বারবার একই ফাইল compile করার সময় বাঁচাতে Python compiled bytecode-কে <code>__pycache__/</code> ফোল্ডারে <code>.pyc</code> ফাইল হিসেবে সেভ করে রাখে—তবে এটি <b>শুধু import করা module-এর</b> জন্য তৈরি হয়, মূল <code>main.py</code>-এর জন্য নয়।</p>
   </div>
 
-  <h3>ধাপে ধাপে — <code>result = add(2, 3)</code> চালালে</h3>
-  <ol>
-    <li><b>Tokenizer:</b> text-কে ছোট টুকরো (token) করে — <code>NAME(result)</code>, <code>OP(=)</code>, <code>NAME(add)</code>, <code>OP(()</code>, <code>NUMBER(2)</code> …</li>
-    <li><b>Parser (PEG, Python 3.9+):</b> token-গুলো grammar মিলিয়ে গাছের মতো কাঠামো বানায়।</li>
-    <li><b>AST:</b> Abstract Syntax Tree — code-এর structure, whitespace/comment বাদ। <code>ast</code> module দিয়ে দেখা যায়।</li>
-    <li><b>Compiler:</b> AST থেকে bytecode instruction বানায় (optimization-ও করে, যেমন <code>constant folding</code>: <code>2*3</code> → <code>6</code>)।</li>
-    <li><b>Bytecode:</b> <code>LOAD_FAST</code>, <code>BINARY_OP</code>, <code>RETURN_VALUE</code> — এমন ছোট ছোট stack-machine instruction।</li>
-    <li><b>PVM:</b> একটা <b>stack-based</b> virtual machine। প্রতিটা instruction stack-এ value push/pop করে।</li>
-  </ol>
+  <ul>
+    <li><b>Startup দ্রুত করে, Runtime নয়:</b> <code>.pyc</code> শুধু ফাইল লোড/import করার সময় বাঁচায়। কোড একবার মেমোরিতে লোড হয়ে গেলে চলার গতি একই থাকে।</li>
+    <li><b>ফাইল বদলালে কী হয়?</b> প্রতিটি <code>.pyc</code>-এর শুরুতে মূল <code>.py</code> ফাইলের modified time ও size থাকে। কোড এডিট করলে Python নিজেই নতুন করে compile করে।</li>
+    <li><b>Version-specific:</b> Python-এর এক ভার্সনের (যেমন 3.11) <code>.pyc</code> অন্য ভার্সনে (3.12) চলে না, তাই ফাইলের নামে ভার্সন লেখা থাকে (<code>mod.cpython-312.pyc</code>)।</li>
+  </ul>
 
-  <h3>নিজের চোখে দেখুন (Runnable)</h3>
-  <p>নিচের code-এ <code>ast</code> আর <code>dis</code> module ব্যবহার করে ২টি stage-ই দেখা যাবে। Edit করে নিজের expression দিন।</p>
-<pre><code class="language-python" data-run>import ast, dis
+  <div class="trap">
+    <p><b>ভুল ধারণা:</b> "<code>.pyc</code> ফাইল দিলে প্রোগ্রাম দ্রুত চলে" অথবা "<code>.pyc</code> দিয়ে কোড লুকানো যায়" — দুটোই ভুল। <code>.pyc</code> সহজেই decompile করা যায়, আর এটি শুধু import সময় কমায়।</p>
+  </div>
+</section>
 
-src = "a + b * 2"
-print("=== AST ===")
-print(ast.dump(ast.parse(src, mode="eval"), indent=2))
-
-def add(a, b):
-    return a + b * 2
-
-print("\n=== BYTECODE ===")
-dis.dis(add)</code></pre>
+<!-- ধাপ ৪ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>৪. Execution ধাপ: PVM ও Stack Machine কীভাবে Bytecode চালায়?</h2>
+  <div class="say">
+    <p>Bytecode তৈরি হওয়ার পর <b>PVM (Python Virtual Machine)</b> সেগুলো এক এক করে চালায়। CPython-এর PVM হলো একটি <b>Stack-based VM</b>—অর্থাৎ প্রতিটি instruction একটি <b>Value Stack</b>-এ মান রাখে (push) বা তুলে নিয়ে কাজ করে (pop)।</p>
+  </div>
 
   <div class="widget" id="stackvm">
-    <p><b>Stack Machine Stepper:</b> <code>def add(a, b): return a + b</code> কে <code>add(2, 3)</code> দিয়ে ডাকলে PVM-এর stack কীভাবে বদলায়, <i>Next</i> চেপে দেখুন।</p>
+    <p><b>Interactive Stack Machine Stepper:</b> <code>def add(a, b): return a + b</code> কে <code>add(2, 3)</code> দিয়ে ডাকলে PVM-এর Value Stack কীভাবে কাজ করে, <i>Next</i> চেপে দেখুন।</p>
     <div class="row"><button class="primary" id="vmNext">Next ▶</button><button id="vmReset">Reset</button><span class="pill" id="vmPc">pc = –</span></div>
     <div class="stage" style="display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:14px">
       <div><b>Bytecode</b><div id="vmCode" style="font:14px/1.9 var(--mono)"></div></div>
@@ -106,161 +120,201 @@ dis.dis(add)</code></pre>
   </div>
 
   <div class="why">
-    <p>Stack-based VM বেছে নেওয়ার কারণ: bytecode ছোট ও সহজ থাকে, compiler লেখা সহজ, আর বিভিন্ন platform-এ port করা সহজ। উল্টো দিকে register-based VM (যেমন Lua, Dalvik) সাধারণত কম instruction লাগে।</p>
+    <p><b>কেন Stack-based VM?</b> Register-based VM-এর চেয়ে Stack-based VM-এর compiler লেখা সহজ এবং যেকোনো CPU-তে (Intel, ARM) port করা খুব সহজ।</p>
   </div>
-
-  <div class="warn">
-    <p>Bytecode CPython-এর <b>implementation detail</b> — Python 3.11, 3.12, 3.13-এ opcode বদলায় (যেমন 3.11-এ adaptive specializing interpreter এসেছে)। তাই <code>.pyc</code> file এক version থেকে অন্য version-এ চলে না, আর interview-তে নির্দিষ্ট opcode মুখস্থ বলার দরকার নেই — <i>ধারণাটা</i> বলুন।</p>
-  </div>
-
-  <div class="follow"><ul>
-    <li><code>exec()</code> / <code>eval()</code> কি compile step এড়িয়ে যায়? (না — runtime-এ compile করে)</li>
-    <li>একটা function-এর bytecode কোথায় থাকে? (<code>func.__code__.co_code</code>)</li>
-  </ul></div>
 </section>
 
-<section class="qa" data-level="mid" data-hot>
-  <h2><code>.py</code> আর <code>.pyc</code> file-এর পার্থক্য কী?</h2>
+<!-- ধাপ ৫ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>৫. Function Call: Frame Object, Call Stack ও <code>LOAD_FAST</code> vs <code>LOAD_GLOBAL</code></h2>
   <div class="say">
-    <p><code>.py</code> হলো মানুষের পড়ার <b>source code</b>। <code>.pyc</code> হলো তার <b>compiled bytecode cache</b>, যা <code>__pycache__/</code> folder-এ থাকে। এর উদ্দেশ্য — পরেরবার <b>import</b> করার সময় আবার compile না করে সময় বাঁচানো।</p>
+    <p>প্রতিবার একটি function কল করলে PVM তার জন্য একটি <b>Frame Object (<code>PyFrameObject</code>)</b> তৈরি করে <b>Call Stack</b>-এ রাখে। Function-এর ভেতরের local variable থাকে একটি fixed array-তে (<code>LOAD_FAST</code>), আর global variable থাকে dictionary-তে (<code>LOAD_GLOBAL</code>)—তাই local variable সবসময় দ্রুত।</p>
   </div>
 
-  <div class="tablewrap"><table>
-    <tr><th>বিষয়</th><th><code>.py</code></th><th><code>.pyc</code></th></tr>
-    <tr><td>কী থাকে</td><td>Human-readable source</td><td>Marshalled code object (bytecode)</td></tr>
-    <tr><td>কে বানায়</td><td>Developer</td><td>Python নিজে, automatically</td></tr>
-    <tr><td>কোথায়</td><td>যেখানে লিখেছেন</td><td><code>__pycache__/name.cpython-312.pyc</code></td></tr>
-    <tr><td>Version-bound?</td><td>না</td><td>হ্যাঁ (magic number + version tag)</td></tr>
-    <tr><td>Edit করা যায়?</td><td>হ্যাঁ</td><td>না (binary)</td></tr>
-  </table></div>
+  <p>একটা function-এর ভেতর আরেকটা function কল করলে Call Stack-এ একটার ওপর আরেকটা Frame জমা হয়। এই স্তূপ default-এ <b>১০০০</b> লেভেল পার হলে Python <code>RecursionError</code> দিয়ে থামিয়ে দেয়, যাতে মেমোরি ভরে পুরো প্রোগ্রাম crash না করে।</p>
 
-  <h3>যে বিষয়গুলো জানলে আপনি আলাদা হয়ে যাবেন</h3>
-  <ul>
-    <li><b>শুধু imported module</b>-এর <code>.pyc</code> তৈরি হয়। আপনি <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> বানানো হয় না (প্রতিবার compile হয়)।</li>
-    <li><code>.pyc</code> <b>program চালানোর গতি বাড়ায় না</b>, বাড়ায় শুধু <b>startup/load time</b>। কারণ bytecode যেভাবেই আসুক, PVM-এর speed একই।</li>
-    <li><code>.pyc</code> stale কি না বোঝার উপায়: default-এ source file-এর <b>mtime ও size</b> header-এ থাকে। না মিললে আবার compile হয়। চাইলে <b>hash-based pyc</b> (PEP 552) — reproducible build/CI-তে কাজে লাগে।</li>
-    <li><code>.pyc</code> দিয়ে code <b>লুকানো যায় না</b> — <code>decompyle3</code>/<code>uncompyle6</code>-এর মতো tool দিয়ে সহজে decompile হয়।</li>
-  </ul>
+<pre><code class="language-python" data-run>import dis, sys
 
-<pre><code class="language-bash"># pyc বন্ধ রাখা (Docker image-এ প্রচলিত)
-export PYTHONDONTWRITEBYTECODE=1
-python -B main.py            # একই কাজ, এক run-এর জন্য
+G = 100
 
-# manually compile করা
-python -m compileall .</code></pre>
+def use_global():
+    return G + 1        # LOAD_GLOBAL: dictionary-তে খুঁজতে হয়
+
+def use_local():
+    x = 100
+    return x + 1        # LOAD_FAST: সরাসরি array index থেকে পড়ে
+
+print("=== Global vs Local Bytecode ===")
+dis.dis(use_global)
+print("---")
+dis.dis(use_local)
+print("\nDefault recursion limit:", sys.getrecursionlimit())</code></pre>
 
   <div class="trap">
-    <p>"<code>.pyc</code> থাকলে Python দ্রুত চলে" — ভুল। দ্রুত হয় শুধু <i>loading</i>। একটা script যেটা ১০ মিনিট ধরে loop চালায়, তার জন্য <code>.pyc</code> কোনো পার্থক্য আনে না।</p>
+    <p><b>সিনিয়র ট্র্যাপ:</b> <code>sys.setrecursionlimit(100000)</code> দিয়ে limit অতিরিক্ত বাড়ালে Python-এর error আসার আগেই OS-এর C stack ভরে গিয়ে পুরো প্রোগ্রাম crash (Segmentation Fault) করতে পারে।</p>
   </div>
 </section>
 
-<section class="qa" data-level="mid">
-  <h2>Python কি Compiled না Interpreted ভাষা?</h2>
+<!-- ধাপ ৬ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>৬. Module Loading: <code>import</code> কীভাবে কাজ করে ও Circular Import কেন হয়?</h2>
   <div class="say">
-    <p>দুটোই। CPython <b>প্রথমে bytecode-এ compile</b> করে, তারপর <b>interpret</b> করে। তাই সবচেয়ে সঠিক উত্তর: "Python implementation-ভেদে compiled-to-bytecode ও interpreted।"</p>
+    <p><code>import foo</code> চালালে Python প্রথমে <b><code>sys.modules</code></b> cache-এ দেখে। না পেলে ফাইল খুঁজে খালি module object বানিয়ে <b>execute করার আগেই <code>sys.modules</code>-এ সেভ করে</b>, তারপর কোড চালায়।</p>
   </div>
-  <div class="tablewrap"><table>
-    <tr><th>Implementation</th><th>কী করে</th></tr>
-    <tr><td><b>CPython</b></td><td>Bytecode compile + interpreter loop (3.13-এ experimental JIT)</td></tr>
-    <tr><td><b>PyPy</b></td><td>Tracing JIT — hot loop-কে machine code-এ বদলে অনেক দ্রুত (CPU-bound code-এ ৫–১০x)</td></tr>
-    <tr><td><b>Jython</b></td><td>Python → JVM bytecode (শুধু Python 2 পর্যন্ত active)</td></tr>
-    <tr><td><b>Cython</b></td><td>আসলে আলাদা tool: Python-like code → C → native extension</td></tr>
-    <tr><td><b>Nuitka</b></td><td>Python → C → native executable</td></tr>
-  </table></div>
+
+<pre class="mermaid">
+flowchart LR
+  A["import foo"] --> B{"sys.modules-এ<br/>আছে?"}
+  B -- "হ্যাঁ" --> C["Cache থেকে reference ফেরত"]
+  B -- "না" --> D["ফাইল খুঁজে sys.modules-এ<br/>খালি object সেভ"]
+  D --> E["foo.py execute"]
+  E --> C
+</pre>
+
+  <ul>
+    <li><b>Circular Import কেন হয়?</b> ধরুন <code>a.py</code>-এর শুরুতে <code>import b</code>, আর <code>b.py</code>-এর শুরুতে <code>import a</code> আছে। Python <code>a.py</code> চালানোর সময় <code>sys.modules['a']</code>-তে <i>আংশিক</i> object রেখে <code>b.py</code>-তে যায়। তখন <code>b.py</code> যদি <code>a</code>-এর কোনো function চায় যা এখনো তৈরি হয়নি, তখনই <code>ImportError</code> বা <code>AttributeError</code> আসে।
+      <br/><b>সমাধান:</b> কমন কোড তৃতীয় ফাইলে নিন, অথবা প্রয়োজনে function-এর ভেতরে lazy import করুন।</li>
+    <li><b><code>if __name__ == "__main__":</code></b> — ফাইল সরাসরি চালালে <code>__name__</code> হয় <code>"__main__"</code>, কিন্তু অন্য জায়গা থেকে import করলে হয় ফাইলের নাম। তাই test বা server start করার কোড এই ব্লকে রাখুন।</li>
+    <li><b><code>python -m pkg.mod</code>:</b> ফোল্ডারের ভেতরের ফাইল <code>python pkg/mod.py</code> হিসেবে না চালিয়ে <code>-m</code> দিয়ে চালালে প্রজেক্ট রুট <code>sys.path</code>-এ থাকে এবং relative import ঠিকমতো কাজ করে।</li>
+  </ul>
 </section>
 
+<!-- ধাপ ৭ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>৭. কোন Error কখন ধরা পড়ে? (<code>SyntaxError</code> vs <code>RuntimeError</code> vs <code>UnboundLocalError</code>)</h2>
+  <div class="say">
+    <p><code>SyntaxError</code> ধরা পড়ে <b>Compile ধাপে</b> (এক লাইনও চলার আগে)। <code>NameError</code> বা <code>ZeroDivisionError</code> ধরা পড়ে <b>PVM/Runtime ধাপে</b>। আর <b><code>UnboundLocalError</code></b> ঘটে compile-time scope analysis-এর কারণে।</p>
+  </div>
+
+  <p>নিচের কোডটি ইন্টারভিউয়ের খুব প্রিয় একটি ট্র্যাপ। Function-এর ভেতরে কোথাও <code>x = 20</code> লেখা থাকলে <b>compile করার সময়ই</b> Python ধরে নেয় <code>x</code> একটি local variable (<code>LOAD_FAST</code>)। তাই আগের লাইনে <code>print(x)</code> করতে গেলে global <code>x = 10</code> থাকা সত্ত্বেও <code>UnboundLocalError</code> আসে:</p>
+
+<pre><code class="language-python" data-run>x = 10
+
+def demo():
+    print(x)   # compile-time-এ x কে local (LOAD_FAST) ধরা হয়েছে!
+    x = 20
+
+try:
+    demo()
+except UnboundLocalError as e:
+    print("Caught:", type(e).__name__, "->", e)</code></pre>
+
+  <div class="why">
+    <p>এটাই প্রমাণ করে Python লাইন-বাই-লাইন অন্ধের মতো পড়ে না—আগে পুরো function compile করে symbol table তৈরি করে, তারপর চালায়।</p>
+  </div>
+</section>
+
+<!-- ধাপ ৮ -->
 <section class="qa" data-level="senior">
-  <h2><code>dis</code> module দিয়ে bytecode পড়া — কেন কাজে লাগে?</h2>
+  <h2>৮. বাস্তব প্রয়োগ ও আধুনিক Python: <code>dis</code> দিয়ে Performance ও Python 3.11–3.13</h2>
   <div class="say">
-    <p><code>dis</code> দিয়ে আমরা বুঝতে পারি দুটো code আসলে কেন আলাদা speed-এ চলে। যেমন "list comprehension for loop-এর চেয়ে কেন দ্রুত" — উত্তরটা bytecode-এ পরিষ্কার দেখা যায়।</p>
+    <p>Bytecode জানা থাকলে <code>dis</code> দিয়ে বোঝা যায় কেন এক কোড অন্যটির চেয়ে দ্রুত—যেমন list comprehension-এ <code>.append</code> খোঁজার বদলে সরাসরি <code>LIST_APPEND</code> opcode চলে। আর আধুনিক Python (3.11–3.13) runtime-এ bytecode-কে আরও স্মার্টভাবে অপ্টিমাইজ করে।</p>
   </div>
+
 <pre><code class="language-python" data-run>import dis
 
 def with_loop(n):
     out = []
     for i in range(n):
-        out.append(i * 2)      # প্রতি iteration-এ .append lookup + call
+        out.append(i * 2)      # প্রতিবার .append lookup + call
     return out
 
 def with_comp(n):
-    return [i * 2 for i in range(n)]   # LIST_APPEND opcode
+    return [i * 2 for i in range(n)]   # সরাসরি LIST_APPEND
 
 print("---- for loop ----")
 dis.dis(with_loop)
 print("\n---- comprehension ----")
 dis.dis(with_comp)</code></pre>
-  <p>Output-এ লক্ষ্য করুন: loop version-এ প্রতি iteration-এ <code>LOAD_ATTR/LOAD_METHOD append</code> + <code>CALL</code> আছে; comprehension-এ আছে একটিমাত্র হালকা <code>LIST_APPEND</code>। (Python 3.12+-এ comprehension inline হয়, তাই আলাদা function frame-এরও খরচ নেই।)</p>
+
+  <h3>আধুনিক Python-এ (3.11–3.13) কী বদলেছে?</h3>
+  <ul>
+    <li><b>Adaptive Interpreter (Python 3.11+, PEP 659):</b> লুপে <code>a + b</code> বারবার <code>int</code> নিয়ে চললে PVM নিজেই সাধারণ <code>BINARY_OP</code>-কে বদলে দ্রুততর <code>BINARY_OP_ADD_INT</code> বানিয়ে নেয়।</li>
+    <li><b>Experimental JIT ও Free-threaded Build (Python 3.13):</b> 3.13-এ পরীক্ষামূলক Copy-and-Patch JIT (<code>PYTHON_JIT=1</code>) এবং GIL-ছাড়া <code>python3.13t</code> build যুক্ত হয়েছে—তবে সাধারণ <code>python3.13</code>-এ এখনো default হিসেবে GIL চালু থাকে।</li>
+  </ul>
+
   <div class="tip">
-    <p>Speed নিয়ে প্রশ্ন এলে বলুন: "আমি অনুমান করি না, <code>timeit</code> দিয়ে measure করি, আর কারণ বুঝতে <code>dis</code> দেখি।" এই এক বাক্যে senior mindset ফুটে ওঠে।</p>
+    <p><b>Senior Answer Tip:</b> Performance নিয়ে প্রশ্ন এলে বলুন: <i>"আমি অনুমান করি না—আগে <code>timeit</code> দিয়ে মাপি, আর ভেতরের কারণ বুঝতে <code>dis</code> দিয়ে bytecode দেখি।"</i></p>
   </div>
-</section>
-
-<section class="qa" data-level="senior">
-  <h2><code>SyntaxError</code> আর <code>RuntimeError</code> — কোনটা কখন ধরা পড়ে?</h2>
-  <div class="say">
-    <p><code>SyntaxError</code> ধরা পড়ে <b>compile stage</b>-এ — program-এর <i>একটি লাইনও চলার আগে</i>। বাকি error (যেমন <code>NameError</code>, <code>ZeroDivisionError</code>) ধরা পড়ে <b>runtime/PVM stage</b>-এ, যখন ঐ line execute হয়।</p>
-  </div>
-<pre><code class="language-python" data-run>print("এই line কখনো চলবে না")   # নিচের syntax error-এর কারণে পুরো file compile-ই হয় না
-
-def broken(:
-    pass</code></pre>
-  <p>উপরের code Run করলে প্রথম <code>print</code> চলবে না — এটাই প্রমাণ যে compile আগে হয়। এবার <code>def broken(:</code> লাইনটা মুছে দিয়ে নিচেরটা try করুন:</p>
-<pre><code class="language-python" data-run>print("এটা চলবে")
-print(undefined_name)    # NameError — runtime-এ ধরা পড়ে
-print("এটা চলবে না")</code></pre>
 </section>
 
 <h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
 
 <div class="quiz">
-  <p class="qq">১) নিচের কোনটি CPython-এর সঠিক execution flow?</p>
+  <p class="qq">১) নিচের কোনটি CPython-এর সঠিক execution sequence?</p>
   <ul>
     <li>Source → Machine code → CPU</li>
-    <li data-correct>Source → AST → Bytecode → PVM</li>
+    <li data-correct>Source → Tokenize → AST → Bytecode → PVM</li>
     <li>Source → PVM → Bytecode → AST</li>
-    <li>Source → Interpreter, সরাসরি line-by-line</li>
+    <li>Source → সরাসরি লাইন-বাই-লাইন execution</li>
   </ul>
-  <div class="explain">Source থেকে প্রথমে AST, তারপর bytecode compile, শেষে PVM-এর eval loop চালায়।</div>
+  <div class="explain">Source থেকে প্রথমে Token ও AST তৈরি হয়, তারপর compiler bytecode বানায় এবং শেষে PVM-এর stack machine তা চালায়।</div>
 </div>
 
 <div class="quiz">
-  <p class="qq">২) <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> কি তৈরি হয়?</p>
+  <p class="qq">২) <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> কি <code>__pycache__</code>-এ তৈরি হয়?</p>
   <ul>
     <li>হ্যাঁ, সবসময়</li>
-    <li data-correct>না — শুধু import করা module-এর জন্য তৈরি হয়</li>
-    <li>শুধু Windows-এ</li>
-    <li>শুধু <code>-O</code> flag দিলে</li>
+    <li data-correct>না — শুধু import করা module-গুলোর জন্য <code>.pyc</code> তৈরি হয়</li>
+    <li>শুধু Windows-এ তৈরি হয়</li>
+    <li>শুধু <code>-O</code> flag দিলে তৈরি হয়</li>
   </ul>
-  <div class="explain">Entry-point script প্রতিবার compile হয়; <code>__pycache__</code>-এ cache হয় শুধু imported module।</div>
+  <div class="explain">Entry-point script (<code>main.py</code>) প্রতিবার compile হয়; <code>__pycache__</code>-এ cache হয় শুধু imported module-গুলো।</div>
 </div>
 
 <div class="quiz">
-  <p class="qq">৩) <code>.pyc</code>-এর আসল সুবিধা কী?</p>
+  <p class="qq">৩) <code>x = 5</code>; <code>def f(): print(x); x = 10</code>; <code>f()</code> — চালালে কী হবে?</p>
   <ul>
-    <li>Program-এর runtime ২x দ্রুত হয়</li>
-    <li>Source code নিরাপদে লুকানো যায়</li>
-    <li data-correct>Import/startup-এর সময় compile খরচ বাঁচে</li>
-    <li>যেকোনো Python version-এ চলে</li>
+    <li>প্রথমে <code>5</code> প্রিন্ট হবে</li>
+    <li><code>NameError</code> আসবে</li>
+    <li data-correct><code>UnboundLocalError</code> আসবে</li>
+    <li><code>10</code> প্রিন্ট হবে</li>
   </ul>
-  <div class="explain">শুধু load time কমে। Runtime speed একই। আর version-specific, তাই সব version-এ চলে না।</div>
+  <div class="explain">Function-এর ভেতরে <code>x = 10</code> থাকায় compile-time-এই <code>x</code>-কে local (<code>LOAD_FAST</code>) ধরে নেওয়া হয়েছে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) Local variable access (<code>LOAD_FAST</code>) কেন global variable (<code>LOAD_GLOBAL</code>)-এর চেয়ে দ্রুত?</p>
+  <ul>
+    <li>Local variable ডিস্কে থাকে না</li>
+    <li data-correct>Local variable একটি fixed array-তে index দিয়ে রাখা হয়, কিন্তু global থাকে dictionary-তে (hash lookup লাগে)</li>
+    <li>Global variable প্রতিবার <code>.pyc</code> থেকে পড়া হয়</li>
+    <li>GIL শুধু global variable-এ কাজ করে</li>
+  </ul>
+  <div class="explain">Compile-time-এই local variable-এর index ঠিক হয়ে যায়, তাই hash না করেই <code>O(1)</code>-এ array থেকে মান পড়া যায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) "আমাদের Django API ধীর, তাই PyPy নিলেই ১০ গুণ দ্রুত হবে" — এখানে ভুল কোথায়?</p>
+  <ul>
+    <li>Django PyPy-তে চলে না</li>
+    <li data-correct>Web অ্যাপ বেশিরভাগ সময় I/O-bound (DB/network), CPU-bound pure Python loop নয়</li>
+    <li>PyPy-তে <code>__pycache__</code> নেই</li>
+    <li>PyPy-তে async কাজ করে না</li>
+  </ul>
+  <div class="explain">PyPy-এর tracing JIT মূলত CPU-bound pure Python loop-এ কাজ করে; DB/network অপেক্ষায় থাকা web অ্যাপে তেমন লাভ হয় না।</div>
 </div>
 
 <h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
 <div class="cards">
-  <div class="fcard"><div class="f">PVM কী?</div><div class="b">Python Virtual Machine — bytecode execute করা stack-based interpreter loop (CPython-এ C-তে লেখা <code>ceval.c</code>)।</div></div>
-  <div class="fcard"><div class="f">Code object কী?</div><div class="b">Compile করা function/module-এর ভেতরের রূপ: bytecode, constants, names। <code>f.__code__</code> দিয়ে পাওয়া যায়।</div></div>
-  <div class="fcard"><div class="f"><code>__pycache__</code> কেন?</div><div class="b">Imported module-এর bytecode cache রাখে, যাতে পরের import-এ recompile না লাগে।</div></div>
-  <div class="fcard"><div class="f">Constant folding কী?</div><div class="b">Compile-time-এই <code>2*3</code> কে <code>6</code> বানিয়ে ফেলা, যাতে runtime-এ হিসাব না লাগে।</div></div>
+  <div class="fcard"><div class="f">PVM কী?</div><div class="b">Python Virtual Machine — bytecode execute করা stack-based interpreter loop (CPython-এ <code>ceval.c</code>)।</div></div>
+  <div class="fcard"><div class="f"><code>PyFrameObject</code> কী?</div><div class="b">প্রতিটি function call-এ তৈরি হওয়া frame, যাতে local variables, value stack ও caller-এর ঠিকানা থাকে।</div></div>
+  <div class="fcard"><div class="f"><code>__pycache__</code> কেন?</div><div class="b">Imported module-এর bytecode cache (<code>.pyc</code>) রাখে, যাতে পরের import-এ recompile না লাগে ও startup দ্রুত হয়।</div></div>
+  <div class="fcard"><div class="f"><code>LOAD_FAST</code> vs <code>LOAD_GLOBAL</code></div><div class="b"><code>LOAD_FAST</code> = local (fixed array index); <code>LOAD_GLOBAL</code> = global/builtin (dict lookup)। তাই local দ্রুত।</div></div>
+  <div class="fcard"><div class="f"><code>sys.modules</code> কী করে?</div><div class="b">ইতিমধ্যে load হওয়া module-গুলোর cache dictionary। দ্বিতীয়বার import করলে এখান থেকেই reference দেয়।</div></div>
+  <div class="fcard"><div class="f">PEP 659 (Python 3.11+) কী?</div><div class="b">Specializing Adaptive Interpreter — runtime-এ বারবার চলা generic bytecode-কে type-specific দ্রুত opcode-এ বদলে দেয়।</div></div>
 </div>
 
 <h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
 <ul class="checklist">
-  <li>Python = compile (→ bytecode) + interpret (PVM)। দুটোই।</li>
-  <li>Pipeline: Tokenize → Parse → AST → Compile → Bytecode → PVM।</li>
-  <li><code>SyntaxError</code> = compile-time; বাকি exception = runtime।</li>
-  <li><code>.pyc</code> শুধু import-এ হয়, শুধু load time কমায়, version-specific।</li>
-  <li>Bytecode দেখতে <code>dis.dis(func)</code>, AST দেখতে <code>ast.dump()</code>।</li>
-  <li>"Interpreted language" আসলে implementation-এর গুণ — CPython, PyPy (JIT) আলাদা।</li>
+  <li><b>ধাপ ১:</b> Python = compile (→ bytecode) + interpret (PVM)।</li>
+  <li><b>ধাপ ২:</b> Compile pipeline: Tokenize → PEG Parse → AST → Compiler (constant folding) → Bytecode।</li>
+  <li><b>ধাপ ৩:</b> <code>.pyc</code> শুধু imported module-এ হয়, শুধু load time কমায় (runtime speed নয়)।</li>
+  <li><b>ধাপ ৪:</b> PVM হলো stack-based VM — Value Stack-এ push/pop করে bytecode চালায়।</li>
+  <li><b>ধাপ ৫:</b> প্রতিটি function call-এ <code>PyFrameObject</code> Call Stack-এ বসে; <code>LOAD_FAST</code> সবসময় <code>LOAD_GLOBAL</code>-এর চেয়ে দ্রুত।</li>
+  <li><b>ধাপ ৬:</b> <code>import</code> প্রথমে <code>sys.modules</code> দেখে; execute হওয়ার আগেই module সেখানে বসে বলে circular import ধরা পড়ে।</li>
+  <li><b>ধাপ ৭:</b> <code>SyntaxError</code> = compile-time; <code>UnboundLocalError</code> = compile-time scope analysis + runtime; বাকি error = runtime।</li>
+  <li><b>ধাপ ৮:</b> Bytecode দেখতে <code>dis.dis(func)</code>, AST দেখতে <code>ast.dump()</code>; Python 3.11+ এ Adaptive Interpreter গতি বাড়ায়।</li>
 </ul>
 
 </main>
