@@ -1,0 +1,904 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Indexing ও Query Optimization — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-index-perf">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · Indexing ও Performance</span>
+  <h1>Indexing ও Query Optimization</h1>
+  <p class="lead">"Query slow — কী করবেন?" এটি database interview-এর সবচেয়ে প্রিয় প্রশ্ন। এর উত্তর শুরু হয় index কীভাবে কাজ করে তা বোঝা দিয়ে (B+Tree, clustered vs non-clustered, composite, covering), এগোয় execution plan পড়ায়, আর শেষ হয় production tuning, monitoring ও বড় dataset সামলানোয়। এই পেজে সবকিছু runnable demo ও interactive widget সহ।</p>
+  <div class="meta-row"><span>⏱ ~৫০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১৩টি প্রশ্ন + ২টি Widget + Runnable EXPLAIN + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Slow query সমাধানের systematic flow। প্রতিটি ধাপ নিচের প্রশ্নগুলোতে বিস্তারিত আসবে — interview-তে এই flow-টাই আপনার গল্পের কাঠামো হবে।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  A["Slow query ধরুন<br/>(slow log, pg_stat_statements, APM)"] --> B["EXPLAIN (ANALYZE, BUFFERS)"]
+  B --> C{"Seq Scan / বেশি rows<br/>পড়া হচ্ছে?"}
+  C -->|"হ্যাঁ"| D["Index যোগ / composite ঠিক করুন<br/>sargable বানান"]
+  C -->|"না"| E{"Estimate ≠ Actual rows?"}
+  E -->|"হ্যাঁ"| F["ANALYZE (statistics) /<br/>extended stats"]
+  E -->|"না"| G{"বেশি data ফেরত<br/>বা Sort/Hash disk-এ?"}
+  G -->|"হ্যাঁ"| H["Column কমান, LIMIT/keyset,<br/>pre-aggregate, work_mem"]
+  G -->|"না"| I["Lock wait? Connection pool?<br/>N+1? Cache/replica"]
+  D --> J["আবার measure করুন"]
+  F --> J
+  H --> J
+  I --> J
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Index কী? কীভাবে কাজ করে এবং query কেন দ্রুত হয়? (B-Tree / B+Tree)</h2>
+  <div class="say">
+    <p><b>Index</b> হলো table-এর এক বা একাধিক column-এর উপর তৈরি একটি আলাদা, <b>sorted data structure</b> (সাধারণত <b>B+Tree</b>), যেখানে key-র সাথে row-এর location (বা PK) রাখা থাকে। Index না থাকলে DB পুরো table স্ক্যান করে — <code>O(n)</code>; index থাকলে tree বেয়ে নেমে <code>O(log n)</code>। বইয়ের শেষের "সূচিপত্র"-এর মতো: পুরো বই না উল্টে সরাসরি পাতায় যাওয়া। দাম — বাড়তি storage ও প্রতিটি write-এ index update।</p>
+  </div>
+
+  <h3>B+Tree-র গঠন</h3>
+  <pre class="mermaid">
+flowchart TD
+  R["Root page<br/>[ 300 | 600 ]"] --> I1["Internal page<br/>[ 100 | 200 ]"]
+  R --> I2["Internal page<br/>[ 400 | 500 ]"]
+  I1 --> L1["Leaf<br/>10 50 90"]
+  I1 --> L2["Leaf<br/>120 150 190"]
+  I2 --> L3["Leaf<br/>310 380"]
+  I2 --> L4["Leaf<br/>420 480 590"]
+  L1 -.->|"next"| L2
+  L2 -.->|"next"| L3
+  L3 -.->|"next"| L4
+  </pre>
+
+  <ul>
+    <li><b>Node = disk page/block</b> (PostgreSQL 8 KB, InnoDB 16 KB, SQL Server 8 KB)। একটি page-এ শত শত key বসে।</li>
+    <li><b>Internal node</b> শুধু key + child pointer রাখে — সঠিক child-এ পথ দেখায়। <b>Leaf node</b> আসল key + row pointer (বা clustered হলে পুরো row) রাখে।</li>
+    <li><b>Leaf-গুলো linked list-এ জোড়া</b> (next/prev) — তাই range query (<code>BETWEEN</code>, <code>ORDER BY</code>) একবার শুরুর leaf-এ পৌঁছে পাশাপাশি পড়ে যায়; আবার root-এ ফিরতে হয় না। এটাই B+Tree-কে সাধারণ B-Tree-র চেয়ে database-friendly করে।</li>
+    <li><b>Balanced:</b> সব leaf একই depth-এ; insert-এ page ভরে গেলে split হয়, tree নিজেকে balanced রাখে।</li>
+  </ul>
+
+  <h3>কেন depth মাত্র ৩–৪?</h3>
+  <p>ধরুন key ≈ ৮ byte, pointer ≈ ৮ byte, page = ১৬ KB, তাহলে এক page-এ ~ ১০০০ entry (fan-out ~ ১০০০; fill-factor-সহ বাস্তবে ~ ৫০০–৭০০)। Depth = <code>⌈log<sub>fanout</sub>(N)⌉</code>। ১০০ কোটি row-ও fan-out ১০০০-এ মাত্র <b>৩ level</b>। Root ও উপরের level সবসময় memory-তে cache থাকে, ফলে একটি lookup বাস্তবে ১–২টি disk read।</p>
+
+  <div class="widget" id="btw">
+    <p><b>B-Tree vs Full Scan Step Counter:</b> row সংখ্যা (N) ও page fan-out বেছে দেখুন একটি key খুঁজতে কত ধাপ লাগে। (Bar-গুলো <i>log scale</i>-এ, না হলে B-Tree-র bar চোখেই পড়বে না!)</p>
+    <div class="row">
+      <label>N = 10<sup id="btwExpL">6</sup> rows <input type="range" id="btwExp" min="3" max="9" value="6"></label>
+      <label>Fan-out <select id="btwF"><option value="100">100</option><option value="300">300</option><option value="1000" selected>1000</option></select></label>
+      <label>Key কোথায় <select id="btwPos"><option value="first">শুরুতে</option><option value="mid" selected>মাঝখানে</option><option value="last">শেষে</option><option value="miss">নেই (miss)</option></select></label>
+    </div>
+    <div class="stage" id="btwOut"></div>
+    <div class="log" id="btwLog"></div>
+  </div>
+
+  <h3>Runnable — Index আগে ও পরে (EXPLAIN QUERY PLAN)</h3>
+  <p>নিচে recursive CTE দিয়ে ৫০০০ row বানানো হলো, তারপর <code>email</code> দিয়ে খোঁজার plan <b>index ছাড়া</b> (<code>SCAN</code> — পুরো table) আর <b>index সহ</b> (<code>SEARCH … USING INDEX</code>) দেখানো হচ্ছে। <code>COVERING INDEX</code> লক্ষ করুন — পরের প্রশ্নে বুঝব।</p>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, city TEXT, age INTEGER, created TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 5000)
+INSERT INTO users
+SELECT i, 'user'||i||'@x.com',
+       CASE i%5 WHEN 0 THEN 'Dhaka' WHEN 1 THEN 'Khulna' WHEN 2 THEN 'Sylhet'
+                WHEN 3 THEN 'Rajshahi' ELSE 'Chattogram' END,
+       18 + i%50, date('2024-01-01','+'||(i%365)||' day')
+FROM n;
+
+SELECT COUNT(*) AS total_rows FROM users;
+
+-- ১) Index ছাড়া
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE email = 'user4242@x.com';
+
+CREATE INDEX idx_users_email ON users(email);
+
+-- ২) Index সহ
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE email = 'user4242@x.com';
+
+-- ৩) শুধু indexed column চাইলে — table-এ যেতেই হয় না
+EXPLAIN QUERY PLAN SELECT email FROM users WHERE email = 'user4242@x.com';</code></pre>
+
+  <div class="note">
+    <p>Dialect: SQLite-এ <code>EXPLAIN QUERY PLAN</code>; PostgreSQL/MySQL-এ <code>EXPLAIN</code> / <code>EXPLAIN ANALYZE</code> (পরের প্রশ্নগুলোতে)। SQLite-এ row-সংখ্যা ছোট বলে সময় পার্থক্য দেখা যায় না, তাই আমরা plan দেখছি — plan-ই আসল প্রমাণ।</p>
+  </div>
+
+  <div class="why">
+    <p>Hash index point lookup-এ O(1) হলেও range/ORDER BY পারে না; B+Tree sorted বলে equality, range, ORDER BY, prefix <code>LIKE 'abc%'</code>, MIN/MAX — সবই সামলায়। এই বহুমুখিতার কারণেই "index" বললে ডিফল্টভাবে B+Tree বোঝায়।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Index মানে সবসময় দ্রুত" — ভুল। ছোট table (কয়েক শ row) বা query যদি table-এর ~১০–২০%+ row ফেরত দেয়, planner ইচ্ছাকৃতভাবে <b>sequential scan</b> বেছে নেয় — কারণ random I/O-র চেয়ে sequential পড়া সস্তা। Index তখন কাজে আসে না, শুধু write ধীর করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>B-Tree আর B+Tree-র পার্থক্য? (B+Tree: data শুধু leaf-এ, leaf linked)</li>
+    <li>Page split কী, কেন random UUID PK-তে বেশি হয়? (<a href="db-design.html">Design পেজ</a>)</li>
+    <li>Fill factor কী? (<code>fillfactor</code> কম রাখলে update-heavy table-এ split কম)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Clustered বনাম Non-clustered Index — পার্থক্য কী?</h2>
+  <div class="say">
+    <p><b>Clustered index</b>-এ table-এর <i>পুরো row নিজেই</i> index-এর leaf-এ, key অনুযায়ী physically sorted — তাই table প্রতি একটিই। <b>Non-clustered (secondary) index</b> আলাদা structure, leaf-এ থাকে key + row-এর <i>pointer</i>; table-এ একাধিক হতে পারে। Pointer কী — তা engine-ভেদে আলাদা: <b>InnoDB/SQL Server-এ clustered key (PK)</b>, <b>PostgreSQL-এ heap TID (ctid)</b>।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  subgraph IN["InnoDB / SQL Server (clustered)"]
+    S1["Secondary index<br/>(email → PK)"] -->|"PK দিয়ে আবার lookup"| C1["Clustered B+Tree<br/>(PK → পুরো row)"]
+  end
+  subgraph PG["PostgreSQL (heap)"]
+    S2["যেকোনো index<br/>(key → ctid)"] -->|"ctid = (page, offset)"| H["Heap file<br/>(unordered rows)"]
+  end
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Clustered</th><th>Non-clustered</th></tr>
+    <tr><td>Leaf-এ কী</td><td>পুরো row data</td><td>Key + pointer (PK বা ctid)</td></tr>
+    <tr><td>সংখ্যা</td><td>১টি (table = index)</td><td>অনেক</td></tr>
+    <tr><td>Physical order</td><td>Key অনুযায়ী sorted</td><td>Table-এর order-এ প্রভাব নেই</td></tr>
+    <tr><td>PK range scan</td><td>অত্যন্ত দ্রুত (পাশাপাশি row)</td><td>বাড়তি lookup লাগে (non-covering হলে)</td></tr>
+    <tr><td>Insert</td><td>Key-order না হলে page split</td><td>Index-এ extra write</td></tr>
+  </table></div>
+
+  <h3>বিভিন্ন DB-তে বাস্তবতা</h3>
+  <ul>
+    <li><b>MySQL InnoDB:</b> table সবসময় PK-র উপর clustered (PK না থাকলে প্রথম NOT NULL UNIQUE; তা-ও না থাকলে hidden 6-byte row id)। Secondary index-এর leaf-এ <b>PK value</b> থাকে → secondary lookup = ২টি tree traversal ("bookmark lookup")। তাই <b>PK ছোট রাখুন</b> (প্রতিটি secondary index PK-র কপি বহন করে) এবং monotonic রাখুন।</li>
+    <li><b>PostgreSQL:</b> table হলো <b>heap</b> (unordered); <i>সব</i> index-ই secondary, leaf-এ <code>ctid</code>। PK-ও আলাদা index। <code>CLUSTER</code> command একবার physical reorder করে, কিন্তু পরে maintain করে না। Index-only scan সম্ভব হয় visibility map-এর সাহায্যে।</li>
+    <li><b>SQL Server:</b> <code>CREATE CLUSTERED INDEX</code> যেকোনো column-এ (PK ডিফল্ট clustered, কিন্তু আলাদা করা যায়); clustered না থাকলে table = heap। Non-clustered leaf-এ clustered key (বা heap RID)।</li>
+    <li><b>SQLite:</b> rowid table = rowid-র উপর clustered; <code>WITHOUT ROWID</code> হলে PK-র উপর clustered।</li>
+  </ul>
+
+  <div class="why">
+    <p>InnoDB-তে random UUID PK-র দুটি বিপদ: (১) clustered tree-তে random জায়গায় insert → page split, fragmentation, buffer pool ঠান্ডা; (২) ১৬-byte PK প্রতিটি secondary index-কে ফুলিয়ে দেয়। তাই auto-increment bigint বা time-ordered ID (UUIDv7/ULID) পছন্দ।</p>
+  </div>
+
+  <div class="trap">
+    <p>"PostgreSQL-এ PK clustered index" — <b>ভুল</b>। PostgreSQL-এ কোনো automatically clustered index নেই। এই সাধারণ ভুল interviewer ধরে। আর "clustered index = ordered table" ভাবলেও সূক্ষ্মতা আছে: logical order সবসময়, physical adjacency page-স্তরে (split-এ page দূরে চলে যেতে পারে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Clustered key কেমন হওয়া উচিত? (ছোট, unique, ক্রমবর্ধমান, immutable)</li>
+    <li>Heap table-এ update করলে index-ও কি update হয়? (PostgreSQL HOT update ব্যতিক্রম)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Composite Index, Leftmost-Prefix Rule ও Column Order</h2>
+  <div class="say">
+    <p><b>Composite (multi-column) index</b> <code>(a, b, c)</code> আসলে <b>প্রথমে a, তারপর b, তারপর c</b> অনুযায়ী sorted। তাই এটি কাজ করে <code>a</code>; <code>a,b</code>; <code>a,b,c</code> filter-এ — কিন্তু শুধু <code>b</code> বা <code>c</code> filter-এ নয় (<b>leftmost-prefix rule</b>)। ফোনবইয়ের মতো: (পদবি, নাম) অনুযায়ী sorted বইয়ে শুধু "নাম" দিয়ে খোঁজা যায় না। <b>Column order নির্ধারণের নিয়ম:</b> equality column আগে, তারপর range/sort column; সমান হলে বেশি selective আগে।</p>
+  </div>
+
+  <h3>নিয়মগুলো</h3>
+  <ul>
+    <li>Index <code>(country, city, age)</code>: <code>country='BD' AND city='Dhaka' AND age&gt;30</code> → তিনটি column-ই কাজে লাগে।</li>
+    <li><b>Range column-এর পর</b> বাকি column দিয়ে আর seek হয় না: <code>country='BD' AND city&gt;'D' AND age=30</code> → country ও city seek; age শুধু filter।</li>
+    <li><code>WHERE city='Dhaka'</code> (leftmost বাদ) → সাধারণত index কাজে লাগে না (full index scan হতে পারে)। কিছু engine <b>skip scan</b> করে (MySQL 8.0.13+, Oracle; PostgreSQL 18-এ সীমিত আকারে) — তবে তার ওপর নির্ভর করবেন না।</li>
+    <li><b>ORDER BY</b> index order মিললে sort বাঁচে: <code>WHERE country='BD' ORDER BY city</code> → index থেকে সরাসরি sorted। <code>ORDER BY</code> mixed ASC/DESC হলে index-কেও তেমন বানাতে হয়।</li>
+    <li>Low-cardinality (gender) column আগে রাখলেও equality-তে সমস্যা নেই — "সবসময় high-selectivity আগে" একটি ভুল সরলীকরণ; <b>query pattern</b> প্রধান: কোন column সব query-তে equality থাকে সেটি আগে।</li>
+  </ul>
+
+  <div class="widget" id="lpw">
+    <p><b>Leftmost-Prefix Tester:</b> Index = <code>(country, city, age)</code>। প্রতিটি column-এ আপনার query-র predicate বেছে নিন; widget বলবে index কতটা কাজে লাগবে।</p>
+    <div class="row">
+      <label>country <select id="lpC"><option value="none">নেই</option><option value="eq" selected>= (equality)</option><option value="range">&gt; / BETWEEN</option><option value="prefix">LIKE 'ab%'</option><option value="contains">LIKE '%ab%'</option><option value="func">function(col) = …</option></select></label>
+      <label>city <select id="lpCi"><option value="none">নেই</option><option value="eq">= (equality)</option><option value="range">&gt; / BETWEEN</option><option value="prefix">LIKE 'ab%'</option><option value="contains">LIKE '%ab%'</option><option value="func">function(col) = …</option></select></label>
+      <label>age <select id="lpA"><option value="none">নেই</option><option value="eq">= (equality)</option><option value="range" selected>&gt; / BETWEEN</option><option value="prefix">LIKE 'ab%'</option><option value="contains">LIKE '%ab%'</option><option value="func">function(col) = …</option></select></label>
+    </div>
+    <div class="stage" id="lpOut"></div>
+    <div class="log" id="lpLog"></div>
+  </div>
+
+  <h3>Runnable — leftmost prefix প্রমাণ</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, city TEXT, age INTEGER, created TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 5000)
+INSERT INTO users
+SELECT i, 'user'||i||'@x.com',
+       CASE i%5 WHEN 0 THEN 'Dhaka' WHEN 1 THEN 'Khulna' WHEN 2 THEN 'Sylhet'
+                WHEN 3 THEN 'Rajshahi' ELSE 'Chattogram' END,
+       18 + i%50, date('2024-01-01','+'||(i%365)||' day')
+FROM n;
+CREATE INDEX idx_city_age_created ON users(city, age, created);
+
+-- ✓ prefix (city, age) দুটোই seek
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE city='Dhaka' AND age=30;
+-- ✗ leftmost (city) নেই
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE age=30;
+-- ⚠ age-এ range; এর পরের created seek-এ আসে না, শুধু city seek
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE city='Dhaka' AND age&gt;40 AND created&gt;'2024-06-01';
+-- ✓ index order = ORDER BY order, তাই "USE TEMP B-TREE" নেই
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE city='Dhaka' ORDER BY age;
+-- ✗ index order মেলে না → temp b-tree sort
+EXPLAIN QUERY PLAN SELECT * FROM users WHERE city='Dhaka' ORDER BY created;</code></pre>
+
+  <div class="tip">
+    <p>বাস্তব উদাহরণ: <code>WHERE tenant_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 20</code> → index <code>(tenant_id, status, created_at DESC)</code>। দুটো equality, তারপর sort column — filter, sort, limit সব index থেকে; একটিও extra sort নয়। এই এক লাইনের pattern প্রায়ই ভালো উত্তর।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>(a,b)</code> আর <code>(b,a)</code> — কোনটা কখন?</li>
+    <li>দুটি আলাদা single-column index বনাম একটি composite? (index merge/bitmap AND সম্ভব, কিন্তু composite সাধারণত ভালো)</li>
+    <li>Redundant index চেনেন কীভাবে? <code>(a)</code> আছে, <code>(a,b)</code> ও আছে → <code>(a)</code> অপ্রয়োজনীয় (প্রায়ই)।</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Covering Index কী? (Index-only scan, INCLUDE column)</h2>
+  <div class="say">
+    <p>যে index-এ query-র <b>দরকারি সব column-ই আছে</b> (WHERE + SELECT + ORDER BY), সেটিই <b>covering index</b>। তখন engine table/heap-এ যায়ই না — শুধু index পড়েই উত্তর দেয় (<b>index-only scan</b>)। এতে "bookmark/heap lookup"-এর random I/O বাঁচে — প্রায়ই সবচেয়ে বড় performance জয়।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE orders2(id INTEGER PRIMARY KEY, customer_id INTEGER, status TEXT, amount INTEGER, note TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 3000)
+INSERT INTO orders2 SELECT i, i%200, CASE i%3 WHEN 0 THEN 'paid' WHEN 1 THEN 'pending' ELSE 'cancelled' END, (i*37)%1000, 'note '||i FROM n;
+
+CREATE INDEX idx_cust ON orders2(customer_id);
+-- amount-ও লাগে → index পড়ে তারপর table-এ যেতে হয়
+EXPLAIN QUERY PLAN SELECT customer_id, amount FROM orders2 WHERE customer_id = 7;
+
+CREATE INDEX idx_cust_amt ON orders2(customer_id, amount);   -- covering
+EXPLAIN QUERY PLAN SELECT customer_id, amount FROM orders2 WHERE customer_id = 7;
+
+-- SELECT * হলে note-ও লাগে → covering নয় (এই কারণেই SELECT * বিপজ্জনক)
+EXPLAIN QUERY PLAN SELECT * FROM orders2 WHERE customer_id = 7;</code></pre>
+
+  <h3>INCLUDE — non-key column index-এ</h3>
+  <p>PostgreSQL 11+ ও SQL Server-এ <code>INCLUDE</code> দিয়ে এমন column যোগ করা যায় যা শুধু leaf-এ থাকে (search key নয়), ফলে internal node ছোট থাকে:</p>
+<pre><code class="language-sql">-- PostgreSQL / SQL Server
+CREATE INDEX idx_orders_cust ON orders (customer_id) INCLUDE (amount, status);
+
+-- PostgreSQL: index-only scan হলো কি না
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT customer_id, amount FROM orders WHERE customer_id = 7;
+--   Index Only Scan using idx_orders_cust on orders
+--   Heap Fetches: 0     &lt;-- 0 হলে সত্যিকারের index-only</code></pre>
+
+  <div class="why">
+    <p>PostgreSQL-এ index-only scan চাইলেও <b>visibility map</b> দেখতে হয় — MVCC-র কারণে index জানে না row visible কি না। যে page "all-visible" সেখানে heap ছোঁয়া লাগে না; <code>VACUUM</code> না চললে <code>Heap Fetches</code> বাড়ে। InnoDB-তে secondary index-এ PK আছেই, তাই <code>(email)</code> index + <code>SELECT id, email</code> স্বয়ংক্রিয়ভাবে covering।</p>
+  </div>
+
+  <div class="trap">
+    <p>Covering index বানাতে গিয়ে ১০টি column index-এ ঢুকিয়ে দেবেন না — index ফুলে write ও storage খরচ বাড়ে। শুধু <b>hot query</b>-র জন্য, সংখ্যায় অল্প। আর <code>SELECT *</code> কখনো covering হয় না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Index-only scan-এ <code>Heap Fetches</code> বেশি দেখালে কী করবেন? (<code>VACUUM</code>, autovacuum tuning)</li>
+    <li>Covering index আর materialized view-এর পার্থক্য?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>কোন column-এ index দেবেন? (Selectivity, Cardinality ও সিদ্ধান্ত)</h2>
+  <div class="say">
+    <p>যেসব column <b>WHERE, JOIN (FK), ORDER BY, GROUP BY</b>-এ ঘন ঘন ব্যবহার হয় এবং <b>selective</b> (কম সংখ্যক row বাছাই করে), সেগুলোতে। সিদ্ধান্ত নেওয়ার ভিত্তি: <b>বাস্তব query pattern + data distribution + read/write অনুপাত</b> — অনুমান নয়, <code>EXPLAIN</code> ও slow log।</p>
+  </div>
+
+  <h3>Cardinality ও Selectivity</h3>
+  <ul>
+    <li><b>Cardinality</b> = column-এ কতগুলো distinct value (user_id: ~N, gender: ২)।</li>
+    <li><b>Selectivity</b> = <code>distinct / total rows</code> (১-এর যত কাছে তত selective)। Email ≈ ১.০ (চমৎকার); <code>is_deleted</code> ≈ ০.০০০২ (সাধারণত খারাপ)।</li>
+    <li><b>ব্যতিক্রম:</b> skewed data — <code>status</code> তে ৯৯% 'done' আর ১% 'pending', এবং আপনি শুধু pending খোঁজেন → <b>partial index</b> <code>WHERE status='pending'</code> অসাধারণ।</li>
+  </ul>
+
+  <h3>সিদ্ধান্ত checklist</h3>
+  <div class="tablewrap"><table>
+    <tr><th>প্রশ্ন</th><th>যদি হ্যাঁ</th></tr>
+    <tr><td>Column WHERE-এ equality/range-এ ঘন ঘন?</td><td>Index প্রার্থী</td></tr>
+    <tr><td>JOIN-এর FK column?</td><td>প্রায় সবসময় index (PostgreSQL-এ নিজে বানাতে হয়)</td></tr>
+    <tr><td>ORDER BY + LIMIT (top-N / pagination)?</td><td>Composite index যাতে sort বাঁচে</td></tr>
+    <tr><td>Selectivity উচ্চ?</td><td>ভালো; কম হলে partial/composite ভাবুন</td></tr>
+    <tr><td>Table ছোট (কয়েক হাজার row)?</td><td>দরকার নেই; seq scan-ই সস্তা</td></tr>
+    <tr><td>Write-heavy table (log/event)?</td><td>ন্যূনতম index; যতটা আবশ্যক</td></tr>
+    <tr><td>বিদ্যমান index কি এটা cover করে (leftmost prefix)?</td><td>নতুন বানাবেন না</td></tr>
+  </table></div>
+
+  <h3>বাস্তব প্রক্রিয়া</h3>
+  <ol>
+    <li>Production-এ top slow/frequent query বের করুন (<code>pg_stat_statements</code>, slow log)।</li>
+    <li>প্রতিটির <code>EXPLAIN (ANALYZE)</code> করুন।</li>
+    <li>Index প্রস্তাব করুন, staging-এ (বাস্তবসম্মত data-size সহ) পরীক্ষা করুন; <code>HypoPG</code> দিয়ে hypothetical index-ও দেখা যায়।</li>
+    <li>Production-এ <b>online</b> বানান: PostgreSQL <code>CREATE INDEX CONCURRENTLY</code>, MySQL online DDL (<code>ALGORITHM=INPLACE</code>), SQL Server <code>ONLINE=ON</code>।</li>
+    <li>পরে অব্যবহৃত index খুঁজে সরান (<code>pg_stat_user_indexes.idx_scan = 0</code>, MySQL <code>sys.schema_unused_indexes</code>)।</li>
+  </ol>
+
+<pre><code class="language-sql">-- PostgreSQL: partial index — শুধু pending order
+CREATE INDEX idx_orders_pending ON orders (created_at) WHERE status = 'pending';
+
+-- unused index খোঁজা
+SELECT relname, indexrelname, idx_scan
+FROM pg_stat_user_indexes ORDER BY idx_scan ASC LIMIT 20;</code></pre>
+
+  <div class="warn">
+    <p>Production-এ বড় table-এ সাধারণ <code>CREATE INDEX</code> write block করতে পারে (PostgreSQL-এ <code>SHARE</code> lock — read চলে, write আটকে)। সবসময় <code>CONCURRENTLY</code> (ব্যর্থ হলে <code>INVALID</code> index রেখে যায়, drop করে আবার চালাতে হয়)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Foreign key column-এ index না থাকলে কী সমস্যা? (parent delete-এ child full scan, join slow)</li>
+    <li>Boolean column-এ index দেওয়া যায়? কখন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>অনেক বেশি index-এর downside কী?</h2>
+  <div class="say">
+    <p>Index read দ্রুত করে, কিন্তু <b>প্রতিটি INSERT/UPDATE/DELETE-কে প্রতিটি index-ও update করতে হয়</b> — একে <b>write amplification</b> বলে। সাথে বাড়ে storage, buffer cache-এ জায়গার প্রতিযোগিতা, vacuum/maintenance খরচ, backup/replication-এর আকার, আর planner-এর plan বাছাই জটিল (ভুল index বেছে নেওয়ার ঝুঁকি)।</p>
+  </div>
+
+  <ul>
+    <li><b>Write amplification:</b> ১০টি index থাকলে একটি INSERT = ১ table write + ১০ index write। Bulk load আগে index drop করে পরে বানানো দ্রুত।</li>
+    <li><b>Update:</b> indexed column বদলালে index entry সরাতে হয় (PostgreSQL-এ HOT update ব্যর্থ হয় → bloat বাড়ে)।</li>
+    <li><b>Storage ও cache:</b> index RAM-এর জন্য data-র সাথে প্রতিযোগিতা করে; working set বড় হয়ে disk I/O বাড়ে।</li>
+    <li><b>Lock/Contention:</b> hot index page-এ concurrent write contention।</li>
+    <li><b>Maintenance:</b> fragmentation, <code>REINDEX</code>, বেশি vacuum কাজ।</li>
+    <li><b>Planner confusion:</b> overlapping index থাকলে planner কখনো সাবঅপ্টিমাল choose করে।</li>
+  </ul>
+
+<pre><code class="language-sql" data-run data-db="company">-- নিজে পরিমাপ করুন: যত বেশি index, তত বেশি page/size (dbstat না থাকায় row ও index গুনে দেখি)
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c INT, d INT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 2000)
+INSERT INTO t SELECT i, i%7, i%11, i%13, i%17 FROM n;
+CREATE INDEX i1 ON t(a); CREATE INDEX i2 ON t(b); CREATE INDEX i3 ON t(c); CREATE INDEX i4 ON t(d);
+CREATE INDEX i5 ON t(a,b); CREATE INDEX i6 ON t(a,b,c);   -- i1, i5 এখন প্রায় redundant
+SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' ORDER BY name;
+-- এখন প্রতিটি INSERT 1 table + 6 index entry লেখে!</code></pre>
+
+  <div class="tip">
+    <p>Senior উত্তর: "আমি index যোগ করার আগে লিখে রাখি <i>কোন query-র জন্য</i>। নিয়মিত unused ও duplicate index audit করি। Read/write অনুপাত দেখে সিদ্ধান্ত: reporting table-এ বেশি index ঠিক আছে, high-throughput ingestion table-এ ন্যূনতম।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Bulk load-এর best practice? (index/constraint পরে, <code>COPY</code>, batch)</li>
+    <li>Index bloat কীভাবে মাপেন? <code>pgstattuple</code>, <code>REINDEX CONCURRENTLY</code></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Index-এর ধরন: B-Tree, Hash, GIN/GiST, Full-text, Partial, Expression, Bitmap</h2>
+  <div class="say">
+    <p>ডিফল্ট <b>B-Tree</b> (equality + range + sort)। এছাড়া বিশেষ কাজে: <b>Hash</b> (শুধু equality), <b>GIN</b> (inverted index — array, jsonb, full-text), <b>GiST/SP-GiST</b> (geometry, range, nearest-neighbour), <b>BRIN</b> (অতি বড়, naturally ordered data যেমন time-series), <b>Full-text</b> (MySQL <code>FULLTEXT</code>, PostgreSQL <code>tsvector + GIN</code>), <b>Partial</b> (শর্তযুক্ত row), <b>Expression/Functional</b> (<code>lower(email)</code>), <b>Bitmap</b> (Oracle/data-warehouse low-cardinality; PostgreSQL-এ bitmap <i>scan</i> একটি plan কৌশল, index-type নয়)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>কিসে ভালো</th><th>সীমাবদ্ধতা / নোট</th></tr>
+    <tr><td>B-Tree</td><td>=, &lt;, &gt;, BETWEEN, ORDER BY, prefix LIKE</td><td>Default; সবচেয়ে বহুমুখী</td></tr>
+    <tr><td>Hash</td><td>শুধু <code>=</code> lookup</td><td>Range/sort নয়। PostgreSQL 10+ WAL-safe; MySQL InnoDB-তে adaptive hash internal</td></tr>
+    <tr><td>GIN</td><td><code>jsonb @&gt;</code>, array <code>&amp;&amp;</code>, full-text <code>@@</code></td><td>Write ধীর (fastupdate/pending list); read চমৎকার</td></tr>
+    <tr><td>GiST</td><td>PostGIS, range overlap, trigram similarity, KNN</td><td>Lossy হতে পারে</td></tr>
+    <tr><td>BRIN</td><td>বিশাল time-ordered table (log, metrics)</td><td>অতি ছোট (block-range summary); data physical order-এ correlated না হলে অকেজো</td></tr>
+    <tr><td>Full-text</td><td>শব্দ-ভিত্তিক search, ranking, stemming</td><td>বড় scale-এ Elasticsearch/OpenSearch</td></tr>
+    <tr><td>Partial</td><td>Skewed data, soft delete unique</td><td>Query predicate index predicate implied করতে হবে</td></tr>
+    <tr><td>Expression</td><td><code>lower(email)</code>, <code>date(created_at)</code></td><td>Query-তে হুবহু একই expression লিখতে হয়</td></tr>
+    <tr><td>Covering/INCLUDE</td><td>Index-only scan</td><td>PG 11+, SQL Server</td></tr>
+    <tr><td>Unique</td><td>Constraint + lookup</td><td>NULL আচরণ DB-ভেদে</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL উদাহরণ
+CREATE INDEX idx_users_lower_email ON users (lower(email));                   -- expression
+CREATE UNIQUE INDEX uq_users_email_active ON users (email) WHERE deleted_at IS NULL;  -- partial unique
+CREATE INDEX idx_docs_tags ON docs USING GIN (tags);                          -- array/jsonb
+CREATE INDEX idx_docs_fts  ON docs USING GIN (to_tsvector('english', body));  -- full-text
+CREATE INDEX idx_logs_ts   ON logs USING BRIN (created_at);                   -- বিশাল append-only
+
+-- MySQL
+CREATE FULLTEXT INDEX ft_body ON docs(body);
+SELECT * FROM docs WHERE MATCH(body) AGAINST ('database tuning');</code></pre>
+
+  <h3>Runnable — expression ও partial index (SQLite-ও সমর্থন করে)</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE u(id INTEGER PRIMARY KEY, email TEXT, deleted_at TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 3000)
+INSERT INTO u SELECT i, 'User'||i||'@X.com', CASE WHEN i%10=0 THEN '2024-01-01' END FROM n;
+
+-- ১) case-insensitive খোঁজা — index নেই
+EXPLAIN QUERY PLAN SELECT * FROM u WHERE lower(email) = 'user42@x.com';
+-- ২) expression index দিলে SEARCH
+CREATE INDEX idx_lower_email ON u(lower(email));
+EXPLAIN QUERY PLAN SELECT * FROM u WHERE lower(email) = 'user42@x.com';
+-- ৩) partial unique: শুধু active user-এর email unique
+CREATE UNIQUE INDEX uq_active_email ON u(email) WHERE deleted_at IS NULL;
+EXPLAIN QUERY PLAN SELECT * FROM u WHERE email = 'User42@X.com' AND deleted_at IS NULL;</code></pre>
+
+  <div class="follow"><ul>
+    <li>JSON column-এ কীভাবে দ্রুত search করবেন? (GIN, বা generated column + B-Tree)</li>
+    <li>Trigram index (<code>pg_trgm</code>) <code>LIKE '%abc%'</code>-কে কীভাবে সাহায্য করে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Sargability — কেন index থাকা সত্ত্বেও query ধীর? (Index-কে অকেজো করা pattern)</h2>
+  <div class="say">
+    <p><b>SARGable</b> (Search ARGument able) predicate মানে engine index ব্যবহার করে seek করতে পারে। Indexed column-কে <b>function/expression-এ মুড়ে দিলে, leading wildcard দিলে, implicit type cast ঘটালে</b> index আর seek-এ ব্যবহার হয় না — পুরো scan। সমাধান: column খালি রেখে value-র দিকে হিসাব সরান, বা expression index বানান।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Non-sargable ❌</th><th>Sargable ✅</th><th>কেন</th></tr>
+    <tr><td><code>WHERE YEAR(created) = 2024</code></td><td><code>WHERE created &gt;= '2024-01-01' AND created &lt; '2025-01-01'</code></td><td>function প্রতি row-এ চলে; index-এর sorted order কাজে লাগে না</td></tr>
+    <tr><td><code>WHERE lower(email) = 'a@x.com'</code></td><td>Expression index <code>(lower(email))</code> বা case-insensitive collation/<code>citext</code></td><td>ইন্ডেক্সে <code>email</code> আছে, <code>lower(email)</code> নয়</td></tr>
+    <tr><td><code>WHERE name LIKE '%rahim'</code></td><td><code>LIKE 'rahim%'</code> / trigram / full-text</td><td>Leading wildcard-এ কোথা থেকে শুরু জানা যায় না</td></tr>
+    <tr><td><code>WHERE price + 10 &gt; 100</code></td><td><code>WHERE price &gt; 90</code></td><td>Arithmetic column-এ</td></tr>
+    <tr><td><code>WHERE phone = 01712345678</code> (phone <code>VARCHAR</code>, literal number)</td><td><code>WHERE phone = '01712345678'</code></td><td>Implicit cast column-কে number-এ বদলায় (MySQL/SQL Server)</td></tr>
+    <tr><td><code>WHERE a = 1 OR b = 2</code></td><td><code>UNION ALL</code> বা দুই column-এ আলাদা index (index merge/bitmap OR)</td><td>OR দুটো index একসাথে সরাসরি ব্যবহার কঠিন</td></tr>
+    <tr><td><code>WHERE col NOT IN (...)</code>, <code>&lt;&gt;</code>, <code>!=</code></td><td><code>NOT EXISTS</code> / positive condition</td><td>Negation অধিকাংশ row ফেরত দেয়; NULL-এ <code>NOT IN</code> বিপজ্জনক</td></tr>
+    <tr><td><code>WHERE col IS NULL</code> (কিছু DB)</td><td>Oracle B-Tree NULL index করে না; PG/MySQL/SQL Server ঠিক আছে</td><td>DB-ভেদে আলাদা</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE ev(id INTEGER PRIMARY KEY, created TEXT, email TEXT, price INTEGER);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 5000)
+INSERT INTO ev SELECT i, date('2023-01-01','+'||(i%900)||' day'), 'user'||i||'@x.com', i%500 FROM n;
+CREATE INDEX idx_created ON ev(created);
+CREATE INDEX idx_email   ON ev(email);
+CREATE INDEX idx_price   ON ev(price);
+
+-- ❌ function wrapped — SCAN
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE strftime('%Y', created) = '2024';
+-- ✅ range — SEARCH
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE created &gt;= '2024-01-01' AND created &lt; '2025-01-01';
+-- ❌ arithmetic on column
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE price + 10 = 100;
+-- ✅ value-র দিকে সরানো
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE price = 90;
+-- ❌ leading wildcard
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE email LIKE '%4242%';
+-- ✅ prefix range (SQLite-এ LIKE default case-insensitive বলে index নেয় না; GLOB বা range ব্যবহার করুন)
+EXPLAIN QUERY PLAN SELECT * FROM ev WHERE email &gt;= 'user42' AND email &lt; 'user43';</code></pre>
+
+  <div class="note">
+    <p>Dialect: PostgreSQL-এ <code>LIKE 'abc%'</code> B-Tree ব্যবহার করে কেবল যদি index <code>text_pattern_ops</code> opclass/C collation-এ হয় (non-C locale-এ ডিফল্ট B-Tree prefix LIKE-এ কাজ করে না)। SQLite-এ <code>LIKE</code> case-insensitive তাই default index নেয় না (<code>PRAGMA case_sensitive_like</code> বা <code>COLLATE NOCASE</code> index বা <code>GLOB</code>)। এই ধরনের "অদ্ভুত" ব্যতিক্রম জানা মানেই বাস্তব অভিজ্ঞতা।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>NOT IN (subquery)</code>-এ subquery-তে একটিও <code>NULL</code> থাকলে পুরো expression কখনো true হয় না — ফল খালি! <code>NOT EXISTS</code> ব্যবহার করুন। এটি performance-এর পাশাপাশি correctness bug।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Date column-এ <code>DATE(created_at) = '2024-05-01'</code> কীভাবে sargable বানাবেন?</li>
+    <li>ORM (Django) <code>filter(email__iexact=…)</code> কী SQL বানায়? index কাজ করে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Query Execution Plan কী? (EXPLAIN, scan type, join algorithm, statistics)</h2>
+  <div class="say">
+    <p>Query optimizer SQL-কে ভেঙে "কীভাবে চালাবে" তার একটি <b>tree of operators</b> বানায় — এটাই execution plan। Optimizer <b>cost-based</b>: table statistics (row count, distinct values, histogram) দেখে বিভিন্ন plan-এর আনুমানিক cost হিসাব করে সবচেয়ে সস্তাটি বেছে নেয়। <code>EXPLAIN</code> plan দেখায়; <code>EXPLAIN ANALYZE</code> সত্যিই query চালিয়ে <b>actual</b> সময়, row সংখ্যা দেখায়। Tuning-এর প্রধান হাতিয়ার।</p>
+  </div>
+
+<pre><code class="language-sql">-- PostgreSQL
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT o.id, c.name
+FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'paid' AND o.created_at &gt;= now() - interval '7 days';
+
+-- ধরুন output:
+-- Hash Join  (cost=35.2..412.9 rows=120 width=36) (actual time=0.9..6.1 rows=5230 loops=1)
+--   Hash Cond: (o.customer_id = c.id)
+--   -&gt; Bitmap Heap Scan on orders o  (cost=.. rows=120) (actual rows=5230 loops=1)
+--        Recheck Cond: (created_at &gt;= ...)  Filter: (status = 'paid')
+--        -&gt; Bitmap Index Scan on idx_orders_created ...
+--   -&gt; Hash  -&gt; Seq Scan on customers c  (actual rows=2000)
+-- Planning Time: 0.4 ms   Execution Time: 6.5 ms</code></pre>
+
+  <h3>কী পড়বেন</h3>
+  <ul>
+    <li><b>Scan type:</b> <code>Seq Scan</code> (পুরো table), <code>Index Scan</code> (index + heap), <code>Index Only Scan</code> (শুধু index), <code>Bitmap Index/Heap Scan</code> (মাঝারি সংখ্যক row — page ধরে batch)।</li>
+    <li><b>cost=a..b:</b> a = প্রথম row আসার আগে খরচ, b = মোট। এটা কোনো ms নয়, planner-এর কাল্পনিক unit।</li>
+    <li><b>rows (estimate) বনাম actual rows:</b> বড় ফারাক (১০x+) = statistics পুরনো/অসম্পূর্ণ — <code>ANALYZE</code> চালান, correlated column-এ <code>CREATE STATISTICS</code>। ভুল estimate থেকেই ভুল join algorithm আসে।</li>
+    <li><b>loops:</b> node কতবার চলেছে (nested loop-এ inner side); actual time × loops = মোট।</li>
+    <li><b>Buffers:</b> shared hit (cache) বনাম read (disk)।</li>
+    <li><b>Sort Method: external merge Disk</b> = <code>work_mem</code> কম।</li>
+  </ul>
+
+  <h3>Join algorithm</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Algorithm</th><th>কীভাবে</th><th>কখন ভালো</th></tr>
+    <tr><td><b>Nested Loop</b></td><td>Outer প্রতি row-এর জন্য inner-এ (index) lookup</td><td>Outer ছোট + inner-এ index; OLTP point query</td></tr>
+    <tr><td><b>Hash Join</b></td><td>ছোট table-এর hash table বানিয়ে বড়টা probe</td><td>বড়–বড় equality join, index নেই</td></tr>
+    <tr><td><b>Merge Join</b></td><td>দুই sorted input merge</td><td>দুটোই আগে থেকে sorted (index) বা বিশাল</td></tr>
+  </table></div>
+
+  <h3>Statistics ও plan cache</h3>
+  <ul>
+    <li><b>Statistics:</b> PostgreSQL <code>ANALYZE</code> (autovacuum করে), MySQL <code>ANALYZE TABLE</code>। বড় bulk load/delete-এর পর নিজে চালান।</li>
+    <li><b>Prepared statement ও plan cache:</b> PostgreSQL প্রথম ৫টি execution-এ custom plan, তারপর generic plan বেছে নিতে পারে। SQL Server-এ <b>parameter sniffing</b> — প্রথম parameter-এর জন্য বানানো plan পরে অন্য (skewed) parameter-এ ধীর; সমাধান <code>OPTION (RECOMPILE)</code>, <code>OPTIMIZE FOR</code>, query rewrite।</li>
+    <li>MySQL 8.0.18+ <code>EXPLAIN ANALYZE</code>, <code>EXPLAIN FORMAT=TREE</code>; SQL Server — Actual Execution Plan, Query Store।</li>
+  </ul>
+
+  <h3>Runnable — SQLite plan পড়া</h3>
+<pre><code class="language-sql" data-run data-db="shop">-- join-এর plan: কোন table outer, কোনটিতে index?
+EXPLAIN QUERY PLAN
+SELECT c.name, SUM(o.amount)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'paid'
+GROUP BY c.id;
+
+CREATE INDEX idx_orders_cust_status ON orders(customer_id, status);
+
+EXPLAIN QUERY PLAN
+SELECT c.name, SUM(o.amount)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'paid'
+GROUP BY c.id;</code></pre>
+
+  <div class="warn">
+    <p><code>EXPLAIN ANALYZE</code> query <b>সত্যিই execute করে</b> — <code>UPDATE/DELETE</code>-এ ব্যবহার করলে data বদলে যাবে! নিরাপদে চালাতে <code>BEGIN; EXPLAIN ANALYZE …; ROLLBACK;</code>।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Seq Scan দেখলেই খারাপ" — না। ছোট table বা বড় অংশ ফেরত দিলে seq scan-ই সঠিক। দেখুন <i>কত row পড়ে কত ফেরত দিচ্ছে</i> ("rows removed by filter" বিশাল হলে সমস্যা)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Estimate ও actual row-এ বিরাট ফারাক কেন হয়? (stale stats, column correlation, skew, function)</li>
+    <li>Optimizer hint কখন? (শেষ অস্ত্র; MySQL <code>USE INDEX</code>, SQL Server <code>WITH (INDEX)</code>; PostgreSQL-এ <code>pg_hint_plan</code> extension)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Slow query কীভাবে optimize করবেন? (Checklist, N+1, Pagination, EXISTS vs IN)</h2>
+  <div class="say">
+    <p>পদ্ধতি: <b>Measure → Explain → Fix → Re-measure</b>। ঠিক query চিহ্নিত (slow log/APM) → <code>EXPLAIN ANALYZE</code> → সবচেয়ে সস্তা fix আগে: <b>index/sargability</b> → <b>কম data পড়া</b> (শুধু দরকারি column/row, LIMIT) → <b>query rewrite</b> → <b>schema/denormalize/materialized view</b> → <b>cache/replica/partition</b> → সবশেষ hardware। অনুমানে tuning নয়।</p>
+  </div>
+
+  <h3>Optimization checklist</h3>
+  <div class="tablewrap"><table>
+    <tr><th>সমস্যা</th><th>সমাধান</th></tr>
+    <tr><td><code>SELECT *</code></td><td>দরকারি column; covering index সম্ভব হয়; network ও memory কমে (Django: <code>.only()/.values()</code>)</td></tr>
+    <tr><td><b>N+1 query</b></td><td>JOIN / <code>IN</code> batch / ORM <code>select_related</code> (FK/1:1), <code>prefetch_related</code> (M2M/reverse), SQLAlchemy <code>joinedload/selectinload</code></td></tr>
+    <tr><td>Deep <code>OFFSET</code> pagination</td><td><b>Keyset (seek) pagination</b> — নিচে</td></tr>
+    <tr><td>Correlated subquery (প্রতি row-এ)</td><td>JOIN / window function / <code>EXISTS</code> / pre-aggregated CTE</td></tr>
+    <tr><td><code>IN (বিশাল subquery)</code></td><td><code>EXISTS</code> (semi-join); আধুনিক optimizer প্রায়ই সমান করে তবে <code>NOT IN</code>-এ <code>NOT EXISTS</code> নিরাপদ</td></tr>
+    <tr><td>বহু ছোট insert/update</td><td>Batch (<code>executemany</code>, multi-row insert, <code>COPY</code>)</td></tr>
+    <tr><td>ভারী aggregate বারবার</td><td>Summary table / materialized view / cache</td></tr>
+    <tr><td>বড় table-এ scan</td><td>Partition pruning, archive পুরনো data</td></tr>
+    <tr><td>Connection overhead</td><td>Connection pooling (PgBouncer, Django <code>CONN_MAX_AGE</code>/pool)</td></tr>
+    <tr><td>Read ভার</td><td>Read replica, Redis cache (invalidation কৌশল সহ)</td></tr>
+    <tr><td>Lock wait</td><td>ছোট transaction, ঠিক index, ordering (<a href="db-transactions.html">Transactions</a>)</td></tr>
+    <tr><td>DISTINCT/ORDER BY অপ্রয়োজনে</td><td>সরান; sort ব্যয়বহুল</td></tr>
+  </table></div>
+
+  <h3>N+1 — query গোনার simulation (Python, runnable)</h3>
+  <p>নিচে একটি নকল DB class প্রতিটি query গোনে। N+1 বনাম batch-এর পার্থক্য দেখুন:</p>
+<pre><code class="language-python" data-run>class FakeDB:
+    def __init__(self):
+        self.queries = 0
+        self.authors = {i: f"Author{i}" for i in range(1, 101)}
+        self.posts = [{"id": p, "author_id": (p % 100) + 1} for p in range(1, 101)]
+    def all_posts(self):
+        self.queries += 1
+        return self.posts
+    def author(self, aid):             # একটি query
+        self.queries += 1
+        return self.authors[aid]
+    def authors_in(self, ids):         # IN (...) — একটি query
+        self.queries += 1
+        return {i: self.authors[i] for i in ids}
+
+db = FakeDB()
+for p in db.all_posts():                # ১ + প্রতি post-এ ১টি = N+1
+    _ = db.author(p["author_id"])
+print("N+1 queries:", db.queries)
+
+db = FakeDB()
+posts = db.all_posts()
+authors = db.authors_in({p["author_id"] for p in posts})   # মোট ২টি
+print("batched queries:", db.queries)</code></pre>
+  <p>Django-তে: <code>Post.objects.select_related("author")</code> (JOIN, একটি query); reverse/M2M-এ <code>prefetch_related</code> (দুটি query)। Test-এ <code>assertNumQueries</code> বা <code>django-debug-toolbar</code>/<code>nplusone</code> দিয়ে ধরুন।</p>
+
+  <h3>OFFSET trap বনাম Keyset pagination (runnable)</h3>
+  <p><code>OFFSET 100000 LIMIT 20</code> মানে DB প্রথম ১০০০২০ row পড়ে ১০০০০০টি ফেলে দেয় — page যত পেছনে তত ধীর, আর concurrent insert-এ row দ্বিগুণ/বাদ পড়ে। <b>Keyset:</b> শেষ দেখা key মনে রেখে <code>WHERE id &gt; :last_id ORDER BY id LIMIT 20</code> — index seek, ধ্রুব খরচ।</p>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE feed(id INTEGER PRIMARY KEY, title TEXT, created TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i &lt; 5000)
+INSERT INTO feed SELECT i, 'post '||i, date('2024-01-01','+'||(i%365)||' day') FROM n;
+
+-- OFFSET: ৪০০০ row স্ক্যান করে ফেলে দিয়ে ৫টি ফেরত
+SELECT id, title FROM feed ORDER BY id LIMIT 5 OFFSET 4000;
+EXPLAIN QUERY PLAN SELECT id, title FROM feed ORDER BY id LIMIT 5 OFFSET 4000;
+
+-- Keyset: শেষ দেখা id = 4000 → seek
+SELECT id, title FROM feed WHERE id &gt; 4000 ORDER BY id LIMIT 5;
+EXPLAIN QUERY PLAN SELECT id, title FROM feed WHERE id &gt; 4000 ORDER BY id LIMIT 5;</code></pre>
+  <p>Non-unique sort column হলে tie-breaker যোগ করুন: <code>WHERE (created, id) &lt; (:c, :i) ORDER BY created DESC, id DESC</code> (row-value comparison — PostgreSQL/MySQL 8/SQLite সমর্থন করে) আর index <code>(created, id)</code>।</p>
+
+  <h3>EXISTS বনাম IN বনাম JOIN</h3>
+<pre><code class="language-sql" data-run data-db="shop">-- যারা অন্তত একটি paid order দিয়েছে — তিনটি রূপ, একই ফল
+SELECT name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id=c.id AND o.status='paid');
+SELECT name FROM customers WHERE id IN (SELECT customer_id FROM orders WHERE status='paid');
+SELECT DISTINCT c.name FROM customers c JOIN orders o ON o.customer_id=c.id WHERE o.status='paid';
+-- যাদের কোনো order নেই: NOT EXISTS (NULL-নিরাপদ)
+SELECT name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id=c.id);</code></pre>
+  <p><code>EXISTS</code> match পেলেই থেমে যায় (semi-join) এবং join-এর মতো duplicate বানায় না, তাই <code>DISTINCT</code> লাগে না। আধুনিক optimizer অনেক সময় <code>IN</code> ও <code>EXISTS</code> একই plan-এ নামায় — সন্দেহ হলে <code>EXPLAIN</code>।</p>
+
+  <div class="tip">
+    <p>"Query slow" প্রশ্নের model উত্তর (৩০ সেকেন্ড): "প্রথমে slow log/<code>pg_stat_statements</code> থেকে সত্যিকারের slow query ধরি, <code>EXPLAIN (ANALYZE, BUFFERS)</code> চালাই, seq scan/বড় sort/estimate mismatch দেখি। Index বা sargability ঠিক করি, <code>SELECT *</code> ও N+1 দূর করি, pagination keyset-এ আনি, এতে না হলে materialized view/cache/read replica, আর বড় table-এ partition। প্রতিটি পরিবর্তনের আগে-পরে measure করি।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Index থাকা সত্ত্বেও planner কেন seq scan করল?</li>
+    <li>Pagination-এ total count দেখাতে <code>COUNT(*)</code> ধীর হলে? (approximate count, cached count, "next page" শুধু)</li>
+    <li>ORM-জাত ভারী query কীভাবে ধরবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Database performance monitoring-এ কোন tool ব্যবহার করেন?</h2>
+  <div class="say">
+    <p>Layer ধরে: <b>(১) DB-অন্তর্নির্মিত:</b> slow query log, <code>pg_stat_statements</code>, <code>pg_stat_activity</code>, MySQL <code>performance_schema</code>/<code>sys</code> schema, SQL Server Query Store/DMV। <b>(২) Cloud/managed:</b> AWS RDS Performance Insights, CloudWatch, Azure Query Performance Insight, GCP Query Insights। <b>(৩) APM/monitoring:</b> Datadog, New Relic, Prometheus + Grafana (postgres_exporter), Percona Monitoring and Management (PMM), pgBadger (log analyzer), pgAdmin/DBeaver, <code>pt-query-digest</code>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Tool</th><th>কী দেয়</th></tr>
+    <tr><td><code>pg_stat_statements</code></td><td>Normalized query-র মোট/গড় সময়, calls, rows — "top N by total time"</td></tr>
+    <tr><td>Slow query log (MySQL <code>long_query_time</code>, PG <code>log_min_duration_statement</code>)</td><td>নির্দিষ্ট threshold-এর বেশি query</td></tr>
+    <tr><td><code>pg_stat_activity</code> / <code>SHOW PROCESSLIST</code></td><td>এখন কী চলছে, wait event, idle in transaction, blocking</td></tr>
+    <tr><td><code>auto_explain</code></td><td>ধীর query-র plan স্বয়ংক্রিয় log</td></tr>
+    <tr><td>pgBadger / pt-query-digest</td><td>Log বিশ্লেষণ করে report</td></tr>
+    <tr><td>Performance Insights / PMM / Datadog DBM</td><td>DB load (active sessions) wait-class অনুযায়ী, query-level drill-down</td></tr>
+    <tr><td>Prometheus + Grafana</td><td>Connections, replication lag, cache hit ratio, locks, disk</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL: মোট সময়ে সবচেয়ে ভারী ১০ query
+SELECT calls, round(total_exec_time::numeric,1) AS total_ms,
+       round(mean_exec_time::numeric,2) AS mean_ms, rows, left(query,80) AS q
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+
+-- কে কাকে block করছে / idle in transaction
+SELECT pid, state, wait_event_type, now()-xact_start AS xact_age, left(query,60)
+FROM pg_stat_activity WHERE state &lt;&gt; 'idle' ORDER BY xact_age DESC;</code></pre>
+
+  <h3>কোন metric দেখবেন</h3>
+  <ul>
+    <li><b>Latency percentile</b> (p95/p99) — গড় মিথ্যা বলে।</li>
+    <li><b>Cache hit ratio</b> (buffer pool), disk IOPS/latency, CPU, connections (max-এর কাছাকাছি?), replication lag, lock wait/deadlock count, long transactions, table/index bloat, checkpoint।</li>
+  </ul>
+
+  <div class="trap">
+    <p>শুধু "ধীর query-র সংখ্যা" নয় — <b>total time = frequency × duration</b>। ১ ms-র query প্রতি সেকেন্ডে ১০০ হাজার বার চললে ১ সেকেন্ডের একটি query-র চেয়ে বেশি ক্ষতি করতে পারে। তাই "top by total time" দেখুন।</p>
+  </div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>বিশাল dataset (বড় table) কীভাবে handle করবেন?</h2>
+  <div class="say">
+    <p>স্তরে স্তরে: <b>সঠিক index ও query → কম data ধরা (archive/retention) → partitioning → batching → bulk load → read replica/cache → OLAP/columnar offload → সবশেষে sharding</b>। প্রতিটি ধাপ আগেরটা ব্যর্থ হলেই — সবচেয়ে সস্তা আগে।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>কৌশল</th><th>কী ও কেন</th></tr>
+    <tr><td><b>Partitioning</b></td><td>বড় table-কে ছোট ছোট physical অংশে (range by date, list, hash)। <b>Partition pruning</b>-এ query শুধু প্রাসঙ্গিক partition ছোঁয়; পুরনো partition <code>DROP</code> করা O(1) (কোটি row <code>DELETE</code>-এর বদলে)। বিস্তারিত: <a href="db-nosql-distributed.html">Partitioning vs Sharding</a>।</td></tr>
+    <tr><td><b>Archiving/Retention</b></td><td>হট data (শেষ ৯০ দিন) OLTP-তে, ঠান্ডা data cheap storage/warehouse-এ।</td></tr>
+    <tr><td><b>Batching</b></td><td>বড় <code>DELETE/UPDATE</code> ছোট ছোট chunk (যেমন ৫–১০ হাজার, লুপে, দ্রুত commit) — এক বিশাল transaction lock, WAL, replication lag, undo-bloat বানায়।</td></tr>
+    <tr><td><b>Bulk load</b></td><td>PostgreSQL <code>COPY</code>, MySQL <code>LOAD DATA</code>, SQL Server <code>BULK INSERT</code>; index/constraint পরে; <code>UNLOGGED</code>/staging table।</td></tr>
+    <tr><td><b>Keyset pagination</b></td><td>Offset এড়ান।</td></tr>
+    <tr><td><b>Covering index, narrow rows</b></td><td>বেশি row প্রতি page, কম I/O; বড় blob বাইরে।</td></tr>
+    <tr><td><b>Columnar / OLAP offload</b></td><td>Analytics ClickHouse/BigQuery/Redshift/Snowflake-এ (<a href="db-ops.html">ETL ও Warehouse</a>)।</td></tr>
+    <tr><td><b>Read replica + cache</b></td><td>Read scale।</td></tr>
+    <tr><td><b>Table bloat/VACUUM</b></td><td>PostgreSQL-এ dead tuple জমে — autovacuum tuning, <code>pg_repack</code>, <code>VACUUM FULL</code> (exclusive lock!); MySQL-এ <code>OPTIMIZE TABLE</code>/online rebuild।</td></tr>
+    <tr><td><b>Sharding</b></td><td>শেষ উপায় — একক নোডের সীমা ছাড়ালে।</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- ভুল: ৫ কোটি row এক statement-এ delete → বড় lock/WAL/replica lag
+DELETE FROM events WHERE created_at &lt; now() - interval '1 year';
+
+-- ঠিক: batch (লুপে চালান, প্রতি batch আলাদা transaction)
+DELETE FROM events WHERE id IN (
+  SELECT id FROM events WHERE created_at &lt; now() - interval '1 year' LIMIT 10000
+);
+
+-- আরও ভালো: partition drop
+ALTER TABLE events DETACH PARTITION events_2023;  DROP TABLE events_2023;</code></pre>
+
+  <div class="why">
+    <p>বড় <code>DELETE</code> row-গুলো সঙ্গে সঙ্গে সরায় না — MVCC-তে dead হিসেবে চিহ্নিত করে (PostgreSQL), undo log বাড়ায় (InnoDB); space ফেরত পেতে vacuum/rebuild লাগে। Partition drop ফাইল মুছে দেয় — তাই তাৎক্ষণিক ও space ফেরত।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Partition key কেমন বাছবেন? (query-তে সবসময় থাকা column, সাধারণত time)</li>
+    <li>Partitioned table-এ global unique index সমস্যা কী? (PG: unique key-তে partition key থাকতে হবে)</li>
+    <li>৫০০ কোটি row-এর table-এ নতুন column যোগ — কীভাবে? (<a href="db-ops.html">online schema change</a>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q13 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Database Performance Tuning — query ছাড়াও আর কী কী tune করা যায়?</h2>
+  <div class="say">
+    <p>Query/index-এর বাইরে: <b>memory</b> (buffer pool/<code>shared_buffers</code>, <code>work_mem</code>), <b>connection management</b> (pooling), <b>I/O ও storage</b> (SSD/NVMe, WAL আলাদা disk), <b>checkpoint/flush</b> tuning, <b>autovacuum</b>, <b>schema</b>, <b>application pattern</b> (batching, caching), <b>replication topology</b>। কিন্তু আগে query ও index; hardware tweak সবচেয়ে কম রিটার্নের।</p>
+  </div>
+
+  <ul>
+    <li><b>Memory (PostgreSQL):</b> <code>shared_buffers</code> ≈ RAM-এর ~২৫%, <code>effective_cache_size</code> ≈ ৫০–৭৫% (planner-কে hint), <code>work_mem</code> প্রতি sort/hash node-এ (concurrency × nodes গুণ হয়ে যায় — বেশি দিলে OOM), <code>maintenance_work_mem</code> index বানাতে। <b>MySQL InnoDB:</b> <code>innodb_buffer_pool_size</code> ≈ ৫০–৭০% RAM (dedicated server)।</li>
+    <li><b>Connections:</b> প্রতি PostgreSQL connection = আলাদা OS process; ২০০০ connection মানে context-switch ও memory বিপর্যয়। <b>PgBouncer</b> (transaction pooling) বা app-side pool। Django: <code>CONN_MAX_AGE</code>, Django 5.1+ native pool (psycopg3)।</li>
+    <li><b>Autovacuum/bloat:</b> hot table-এ threshold কমান; long-running transaction vacuum আটকায়।</li>
+    <li><b>Checkpoint/WAL:</b> <code>max_wal_size</code>, <code>checkpoint_timeout</code> — spike মসৃণ করে।</li>
+    <li><b>Parallel query, JIT:</b> OLAP-ধাঁচের ভারী query-তে; OLTP-তে JIT প্রায়ই বন্ধ করা হয়।</li>
+    <li><b>Application:</b> cache (Redis), batch, async job, rate limit, pagination।</li>
+    <li><b>Replica:</b> read scale; lag-সচেতন (read-your-writes)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Query slow? RAM/CPU বাড়াই" — সবচেয়ে ব্যয়বহুল ও প্রায়ই অকার্যকর। ভুল index বা N+1 query-র সামনে ৪x সার্ভারও হারে। আগে measure।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>work_mem</code> বাড়ালে কী ঝুঁকি?</li>
+    <li>Cache hit ratio ৯৯% কিন্তু তবু ধীর — কারণ কী হতে পারে? (lock wait, CPU-bound, network, ভুল plan)</li>
+  </ul></div>
+</section>
+
+<!-- ============ QUIZ ============ -->
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) Index <code>(country, city, age)</code>। কোন query সবচেয়ে কম index ব্যবহার করবে?</p>
+  <ul>
+    <li><code>WHERE country='BD' AND city='Dhaka'</code></li>
+    <li><code>WHERE country='BD' AND city='Dhaka' AND age &gt; 30</code></li>
+    <li data-correct><code>WHERE city='Dhaka' AND age=30</code></li>
+    <li><code>WHERE country='BD'</code></li>
+  </ul>
+  <div class="explain">Leftmost column (<code>country</code>) অনুপস্থিত, তাই seek করা যায় না (skip scan ধরে নেওয়া যাবে না)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>users.email</code>-এ index আছে, তবু <code>WHERE LOWER(email) = 'a@x.com'</code> ধীর। সবচেয়ে ভালো সমাধান?</p>
+  <ul>
+    <li>RAM বাড়ানো</li>
+    <li>আরও একটি plain index <code>(email)</code> বানানো</li>
+    <li data-correct>Expression index <code>(lower(email))</code> বা case-insensitive collation/citext</li>
+    <li><code>SELECT *</code>-এর বদলে <code>SELECT 1</code></li>
+  </ul>
+  <div class="explain">Index-এ <code>email</code> আছে, <code>lower(email)</code> নেই। Column function-এ মুড়লে non-sargable।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>OFFSET 500000 LIMIT 20</code> কেন ধীর, আর বিকল্প কী?</p>
+  <ul>
+    <li>LIMIT ধীর</li>
+    <li data-correct>DB ৫,০০,০২০ row পড়ে ৫,০০,০০০ ফেলে দেয়; keyset pagination (<code>WHERE id &gt; :last</code>) ব্যবহার করুন</li>
+    <li>OFFSET index নষ্ট করে দেয়, তাই index drop করুন</li>
+    <li>DISTINCT যোগ করুন</li>
+  </ul>
+  <div class="explain">Offset প্রতিবার শুরু থেকে গণনা করে; keyset index seek করে ধ্রুব খরচে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) InnoDB-তে random UUIDv4 PK হলে secondary index-এর উপর প্রভাব কী?</p>
+  <ul>
+    <li>কোনো প্রভাব নেই</li>
+    <li data-correct>প্রতিটি secondary index leaf-এ ১৬-byte PK বহন করে, তাই index ফুলে যায়; সঙ্গে clustered index-এ random insert → page split</li>
+    <li>Secondary index তৈরিই করা যায় না</li>
+    <li>Query স্বয়ংক্রিয়ভাবে covering হয়</li>
+  </ul>
+  <div class="explain">InnoDB secondary index → PK → clustered lookup। PK ছোট ও monotonic রাখাই ভালো।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>EXPLAIN ANALYZE</code>-এ estimated rows=10, actual rows=1,000,000। প্রথম কী করবেন?</p>
+  <ul>
+    <li>Query বন্ধ করে দেবেন</li>
+    <li data-correct>Statistics পুরনো কি না দেখে <code>ANALYZE</code> চালাবেন; correlated column হলে extended statistics</li>
+    <li>সব index drop করবেন</li>
+    <li>Isolation level বদলাবেন</li>
+  </ul>
+  <div class="explain">ভুল cardinality estimate-ই ভুল join/scan পছন্দের মূল কারণ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) ৫ কোটি পুরনো row মুছতে হবে, table লাইভ। সবচেয়ে নিরাপদ পদ্ধতি?</p>
+  <ul>
+    <li>এক statement-এ <code>DELETE … WHERE created &lt; …</code></li>
+    <li data-correct>Time-partitioned table হলে পুরনো partition detach/drop; নইলে ছোট batch-এ delete</li>
+    <li><code>TRUNCATE TABLE</code></li>
+    <li>Index drop করে delete</li>
+  </ul>
+  <div class="explain">বড় একক transaction lock, WAL ও replication lag বানায়; <code>TRUNCATE</code> সব data মুছে দেয়।</div>
+</div>
+
+<!-- ============ FLASHCARDS ============ -->
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Index কেন দ্রুত?</div><div class="b">Sorted B+Tree-তে O(log n) seek (depth ~৩–৪); full scan O(n)। Leaf linked থাকায় range scan-ও দ্রুত।</div></div>
+  <div class="fcard"><div class="f">Clustered বনাম Non-clustered?</div><div class="b">Clustered: leaf-এ পুরো row, table প্রতি ১টি। Non-clustered: leaf-এ key + pointer (InnoDB: PK; PG: ctid)।</div></div>
+  <div class="fcard"><div class="f">Leftmost-prefix rule?</div><div class="b"><code>(a,b,c)</code> index a; a,b; a,b,c-তে কাজ করে — b বা c একা নয়। Range column-এর পর seek থামে।</div></div>
+  <div class="fcard"><div class="f">Covering index?</div><div class="b">Query-র সব column index-এই থাকায় table-এ যেতে হয় না → index-only scan।</div></div>
+  <div class="fcard"><div class="f">Sargable কী?</div><div class="b">যে predicate index seek ব্যবহার করতে পারে। Column-এ function/arithmetic, leading wildcard, implicit cast দিলে non-sargable।</div></div>
+  <div class="fcard"><div class="f">বেশি index-এর ক্ষতি?</div><div class="b">Write amplification, storage/cache চাপ, vacuum/maintenance, planner confusion।</div></div>
+  <div class="fcard"><div class="f">Nested loop/hash/merge join?</div><div class="b">NL: ছোট outer + index inner। Hash: বড় equality join। Merge: sorted input।</div></div>
+  <div class="fcard"><div class="f">Keyset pagination?</div><div class="b"><code>WHERE id &gt; :last ORDER BY id LIMIT n</code> — index seek, গভীর page-এও ধ্রুব খরচ, concurrent-safe।</div></div>
+  <div class="fcard"><div class="f">N+1 কী?</div><div class="b">১টি list query + প্রতি item-এর জন্য ১টি করে query। সমাধান: JOIN/select_related/prefetch/batch IN।</div></div>
+  <div class="fcard"><div class="f">Selectivity?</div><div class="b">distinct/total rows। উচ্চ = ভালো index প্রার্থী; skewed হলে partial index।</div></div>
+  <div class="fcard"><div class="f">Online index তৈরি?</div><div class="b">PG: <code>CREATE INDEX CONCURRENTLY</code>; MySQL: online DDL; SQL Server: <code>ONLINE=ON</code>।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Index = আলাদা sorted B+Tree; depth ~৩–৪; leaf linked → range/ORDER BY দ্রুত।</li>
+  <li>InnoDB: clustered PK + secondary → PK। PostgreSQL: heap + সব index secondary (ctid)।</li>
+  <li>Composite: equality column আগে, range/sort পরে; leftmost-prefix; range-এর পর seek বন্ধ।</li>
+  <li>Covering/INCLUDE → index-only scan; <code>SELECT *</code> কখনো covering নয়।</li>
+  <li>Sargable রাখুন: column খালি, prefix LIKE, সঠিক type, expression index দরকারে।</li>
+  <li>Index যোগের আগে query pattern ও EXPLAIN; যোগের পরে unused audit; production-এ CONCURRENTLY।</li>
+  <li>Plan পড়ুন: scan type, estimate vs actual, join algorithm, buffers; stats-এর জন্য ANALYZE।</li>
+  <li>Offset নয়, keyset; N+1 নয়, batch/JOIN; <code>EXISTS</code> বনাম <code>NOT IN</code> NULL-সচেতন।</li>
+  <li>Monitoring: slow log, <code>pg_stat_statements</code> (total time), Performance Insights/PMM/Datadog, p95/p99।</li>
+  <li>বড় data: partition + archive + batch + COPY + replica/cache + OLAP offload; sharding সবশেষে।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  function fmt(n){return Math.round(n).toLocaleString("en-US");}
+  // ---- Widget 1: B-Tree vs scan
+  function btw(){
+    var e=parseInt($("btwExp").value,10), N=Math.pow(10,e), f=parseInt($("btwF").value,10), pos=$("btwPos").value;
+    $("btwExpL").textContent=e;
+    var scan = pos==="first"?1:(pos==="mid"?Math.ceil(N/2):N);
+    var bin = Math.ceil(Math.log(N)/Math.log(2));
+    var depth = Math.max(1, Math.ceil(Math.log(N)/Math.log(f)));
+    var maxv = N, lg=function(v){return Math.max(2,(Math.log(v+1)/Math.log(maxv+1))*100);};
+    function bar(label,v,cls){
+      return '<div style="margin:6px 0"><div style="font:600 13px var(--mono)">'+label+' — <span class="pill '+cls+'">'+fmt(v)+'</span></div>'+
+        '<div style="height:14px;border-radius:7px;background:var(--surface-2)"><div style="height:14px;border-radius:7px;width:'+lg(v).toFixed(1)+'%;background:var(--'+(cls==="r"?"bad":(cls==="g"?"good":"info"))+')"></div></div></div>';
+    }
+    $("btwOut").innerHTML = bar("Full table scan (row পড়া)",scan,"r")+bar("Binary search (sorted array, compare)",bin,"b")+bar("B+Tree (page read = depth)",depth,"g");
+    var ratio = scan/depth;
+    $("btwLog").textContent = "N = "+fmt(N)+" rows, fan-out "+f+" → tree depth = ceil(log"+f+"(N)) = "+depth+" level\n"+
+      "Full scan: "+fmt(scan)+" row   |   B+Tree: "+depth+" page read (+১টি table/heap lookup, non-clustered হলে)\n"+
+      (pos==="miss"?"Key নেই — scan-কে সব row দেখতে হলো; B+Tree-তে সাথে সাথে বোঝা গেল।\n":"")+
+      "≈ "+fmt(ratio)+"x কম কাজ। Root ও উপরের page সাধারণত RAM-এ, তাই বাস্তবে disk read আরও কম।";
+  }
+  ["btwExp","btwF","btwPos"].forEach(function(id){$(id).addEventListener("input",btw);$(id).addEventListener("change",btw);});
+  btw();
+  // ---- Widget 2: leftmost prefix
+  var COLS=[["country","lpC"],["city","lpCi"],["age","lpA"]];
+  function lp(){
+    var ops=COLS.map(function(c){return $(c[1]).value;});
+    var seek=[], stop=false, rangeUsed=false, notes=[];
+    for(var i=0;i<COLS.length;i++){
+      var op=ops[i], name=COLS[i][0];
+      if(stop){
+        if(op!=="none") notes.push(name+" ("+label(op)+"): seek-এ আসে না — index entry-তে filter হয়ে শুধু row বাদ দেয় (বা table-এ filter)");
+        continue;
+      }
+      if(op==="eq"){ seek.push(name+" ="); }
+      else if(op==="range"||op==="prefix"){ seek.push(name+(op==="range"?" range":" LIKE 'x%' (range)")); stop=true; rangeUsed=true; }
+      else if(op==="none"){ stop=true; notes.push(name+" নেই → এখানেই prefix শেষ"); }
+      else if(op==="func"){ stop=true; notes.push(name+": function-এ মোড়া — non-sargable, seek হয় না"); }
+      else if(op==="contains"){ stop=true; notes.push(name+": leading wildcard — seek হয় না"); }
+    }
+    function label(o){return {eq:"=",range:"range",prefix:"LIKE 'x%'",contains:"LIKE '%x%'",func:"function",none:"নেই"}[o];}
+    var n=seek.length, h="";
+    if(n===0){
+      h='<span class="pill r">Index দিয়ে seek সম্ভব নয়</span> — সাধারণত full scan (বা full index scan)।';
+    } else if(n===3||(n>0&&rangeUsed&&n===ops.filter(function(o){return o!=="none";}).length)){
+      h='<span class="pill g">Index পুরোপুরি কাজে লাগছে</span> seek: '+seek.join(" → ");
+    } else {
+      h='<span class="pill y">আংশিক</span> seek: '+seek.join(" → ");
+    }
+    $("lpOut").innerHTML='<p>'+h+'</p>'+(notes.length?'<ul>'+notes.map(function(x){return '<li>'+x+'</li>';}).join("")+'</ul>':"");
+    $("lpLog").textContent="Index (country, city, age)\nSeek-এ ব্যবহৃত prefix: "+(n? seek.join(", "):"কিছুই না")+"\nনিয়ম: বাম থেকে ডানে equality column-গুলো; প্রথম range বা gap-এর পর seek থামে।";
+  }
+  COLS.forEach(function(c){$(c[1]).addEventListener("change",lp);});
+  lp();
+})();
+</script>
+</body>
+</html>

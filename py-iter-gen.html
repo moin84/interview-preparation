@@ -1,0 +1,764 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Iterators, Generators, Coroutines, itertools — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-iter-gen">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Iteration</span>
+  <h1>Iterators, Generators, Coroutines, itertools</h1>
+  <p class="lead">প্রতিটি <code>for</code> loop-এর নিচে একটি protocol লুকিয়ে আছে। Iterator protocol বুঝলে generator, <code>yield from</code>, coroutine, এমনকি <code>async/await</code>-ও অনেক সহজ হয়ে যায়। Senior interview-তে "generator কীভাবে state মনে রাখে", "lazy evaluation-এর সুবিধা", "<code>groupby</code>-এর trap" — এগুলো নিয়ে প্রশ্ন আসেই।</p>
+  <div class="meta-row"><span>⏱ ~৪০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১১টি প্রশ্ন + Generator Stepper + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> <b>Iterable</b> (<code>__iter__</code> আছে) থেকে <b>iterator</b> (<code>__next__</code> আছে) তৈরি হয়; generator হলো iterator বানানোর সবচেয়ে সংক্ষিপ্ত উপায়; coroutine হলো generator-কে দ্বিমুখী (<code>send</code>) করার বিবর্তন।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  I["Iterable<br/>(list, str, dict, file)<br/>__iter__()"] -- "iter(x)" --> IT["Iterator<br/>__next__() + __iter__()"]
+  IT -- "next(it)" --> V["পরের value"]
+  IT -- "শেষ হলে" --> SI["raise StopIteration"]
+  G["Generator function<br/>(yield আছে)"] -- "call করলে" --> GO["Generator object<br/>(এক ধরনের iterator)"]
+  GO --> IT
+  GE["Generator expression<br/>(x for x in ...)"] --> GO
+  GO -- "send()/throw()" --> CO["Coroutine-style<br/>(দ্বিমুখী)"]
+  CO -. "async def" .-> NC["Native coroutine<br/>(await)"]
+</pre>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Iterable vs Iterator কী? Iterator protocol ও <code>for</code> loop কীভাবে কাজ করে?</h2>
+  <div class="say">
+    <p><b>Iterable</b> হলো এমন object যার <code>__iter__()</code> আছে এবং যা একটি iterator ফেরত দেয় (list, tuple, str, dict, set, file)। <b>Iterator</b> হলো এমন object যার <code>__next__()</code> আছে (পরের মান দেয়, শেষ হলে <code>StopIteration</code> raise করে) এবং <code>__iter__()</code> আছে যা <b>নিজেকেই</b> ফেরত দেয়। প্রতিটি iterator একটি iterable, কিন্তু প্রতিটি iterable iterator নয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Iterable</th><th>Iterator</th></tr>
+    <tr><td>Methods</td><td><code>__iter__()</code></td><td><code>__iter__()</code> (self ফেরত) + <code>__next__()</code></td></tr>
+    <tr><td>State</td><td>নেই (data ধারণ করে)</td><td><b>আছে</b> — "কতদূর এসেছি" মনে রাখে</td></tr>
+    <tr><td>বারবার loop করা যায়?</td><td>হ্যাঁ (প্রতিবার নতুন iterator)</td><td><b>না</b> — একবার শেষ হলে exhausted</td></tr>
+    <tr><td>উদাহরণ</td><td>list, str, dict, range, file?*</td><td>list_iterator, generator, file object, <code>zip</code>, <code>map</code>, <code>enumerate</code></td></tr>
+  </table></div>
+  <p style="font-size:.9em">*File object নিজেই iterator (এর <code>__iter__</code> self ফেরত দেয়), তাই একবার শেষ পর্যন্ত পড়লে আর পড়া যায় না (<code>seek(0)</code> লাগে)।</p>
+
+  <h3>for loop-এর desugaring</h3>
+<pre><code class="language-python" data-run>nums = [10, 20, 30]
+
+# এটা...
+for x in nums:
+    print("for:", x)
+
+# ...ভেতরে আসলে এটা:
+it = iter(nums)              # nums.__iter__()
+while True:
+    try:
+        x = next(it)         # it.__next__()
+    except StopIteration:    # শেষ — loop স্বাভাবিকভাবে বন্ধ
+        break
+    print("while:", x)
+
+# iterable ও iterator আলাদা করে দেখুন
+print(type(nums).__name__, hasattr(nums, "__next__"))        # list False
+print(type(it).__name__,   hasattr(it, "__next__"), it is iter(it))   # list_iterator True True</code></pre>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant F as for loop
+  participant L as list (iterable)
+  participant I as list_iterator
+  F->>L: iter(list) → __iter__()
+  L-->>F: নতুন iterator
+  loop প্রতি iteration
+    F->>I: next() → __next__()
+    I-->>F: value
+  end
+  F->>I: next()
+  I-->>F: raise StopIteration
+  Note over F: exception ধরে loop শেষ
+  </pre>
+
+  <div class="why">
+    <p><b>কেন দুটো আলাদা?</b> Iterable-এর সাথে iteration state মিশিয়ে ফেললে একই list-এ দুটো nested loop (<code>for a in L: for b in L:</code>) একে অপরের position নষ্ট করত। প্রতিবার <code>iter()</code> নতুন iterator (নিজস্ব position) দেয় বলে এটা নিরাপদ। যে iterable নিজেই iterator (file, generator), সেখানে nested loop একই stream শেয়ার করে — তাই exhaust হয়।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Iterator-এ <code>__iter__</code> লাগে না, শুধু <code>__next__</code> যথেষ্ট" — ভুল। <code>for</code> loop শুরুতেই <code>iter(obj)</code> ডাকে; iterator-এ <code>__iter__</code> (return self) না থাকলে <code>for</code>-এ ব্যবহার করা যাবে না (<code>TypeError: 'X' object is not iterable</code>)। আর <code>collections.abc.Iterator</code> ABC এই দুটোই চায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>iter(callable, sentinel)</code> কী? (দুই-argument form — sentinel না আসা পর্যন্ত callable ডাকে; যেমন <code>iter(lambda: f.read(1024), b"")</code>)</li>
+    <li>যে class-এ শুধু <code>__getitem__</code> আছে তাতে কি <code>for</code> চলে? (হ্যাঁ — legacy sequence protocol: 0,1,2… index দেয় <code>IndexError</code> পর্যন্ত)</li>
+    <li><code>list(iterator)</code> একবারই কাজ করে কেন?</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Custom iterator class — কীভাবে লিখবেন? Iterable ও Iterator আলাদা করার design</h2>
+  <div class="say">
+    <p>Class-এ <code>__iter__</code> (return <code>self</code>) ও <code>__next__</code> লিখলেই সেটা iterator। কিন্তু <b>ভালো design</b>: data ধারণকারী class হবে iterable (প্রতিবার নতুন iterator দেয়), আর state রাখবে আলাদা iterator class বা generator — যাতে একাধিকবার ও nested loop চলে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Countdown:                       # iterator (একবার-ব্যবহারযোগ্য)
+    def __init__(self, start):
+        self.cur = start
+    def __iter__(self):
+        return self                    # নিজেই iterator
+    def __next__(self):
+        if self.cur &lt;= 0:
+            raise StopIteration        # শেষ সংকেত
+        v = self.cur
+        self.cur -= 1
+        return v
+
+c = Countdown(3)
+print(list(c))      # [3, 2, 1]
+print(list(c))      # []  ← exhausted!
+
+# ---- ভালো design: Iterable আলাদা, প্রতিবার fresh iterator ----
+class Playlist:
+    def __init__(self, songs):
+        self.songs = list(songs)
+    def __iter__(self):                # প্রতিবার নতুন iterator → পুনরায় চলে
+        return iter(self.songs)        # অথবা generator: yield from self.songs
+    def __len__(self):
+        return len(self.songs)
+
+p = Playlist(["a", "b", "c"])
+print(list(p), list(p))                # দুবারই কাজ করে
+print([(x, y) for x in p for y in p][:4])   # nested loop নিরাপদ</code></pre>
+
+  <h3>সবচেয়ে সংক্ষিপ্ত: <code>__iter__</code>-কে generator বানান</h3>
+<pre><code class="language-python" data-run>class Tree:
+    def __init__(self, val, left=None, right=None):
+        self.val, self.left, self.right = val, left, right
+    def __iter__(self):                 # in-order traversal
+        if self.left:  yield from self.left
+        yield self.val
+        if self.right: yield from self.right
+
+t = Tree(2, Tree(1), Tree(3))
+print(list(t))          # [1, 2, 3]
+print(max(t), sum(t))   # iterable হওয়ায় সব built-in কাজ করে</code></pre>
+
+  <div class="tip">
+    <p>বাস্তবে হাতে <code>__next__</code> লেখার দরকার খুব কম পড়ে — generator <code>__iter__</code> প্রায় সবসময় সংক্ষিপ্ত ও কম bug-প্রবণ। হাতে-লেখা iterator লাগে যখন <i>অতিরিক্ত method</i> চাই (যেমন <code>peek()</code>, <code>reset()</code>) অথবা state-এর উপর সূক্ষ্ম নিয়ন্ত্রণ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>StopIteration</code> কি error? (না — protocol-এর "শেষ" সংকেত। কিন্তু generator-এর ভেতরে অজান্তে <code>StopIteration</code> উঠলে 3.7+ এ <code>RuntimeError</code> হয়, PEP 479)</li>
+    <li>Iterator-এর <code>__length_hint__</code> কী?</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Generator কী? <code>yield</code> কীভাবে state মনে রাখে?</h2>
+  <div class="say">
+    <p>Generator function হলো যে function-এর ভেতরে <code>yield</code> আছে। এটা call করলে body চলে না — একটি <b>generator object</b> (যেটি একটি iterator) ফেরত আসে। প্রতিবার <code>next()</code> ডাকলে body পরের <code>yield</code> পর্যন্ত চলে, মান ফেরত দেয়, তারপর <b>frame (local variable + instruction pointer) সহ suspend</b> হয়। পরের <code>next()</code> ঠিক সেখান থেকে resume করে। Body শেষ হলে <code>StopIteration</code>।</p>
+  </div>
+
+  <div class="trap">
+    <p>আপনার notes-এ আছে "functions which return an iterable set are generators" — এটা <b>অস্পষ্ট ও ভুল</b>। যে function একটি list/iterable <i>return</i> করে (<code>return [1,2,3]</code>) সে সাধারণ function। Generator function চেনার উপায়: body-তে <b><code>yield</code> keyword আছে</b> (এবং call করলে generator object আসে, মান নয়)। Generator "set of values return" করে না — <i>একটি একটি করে produce</i> করে, প্রয়োজন হলে, lazily।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import inspect
+
+def count_up(n):
+    print("  [শুরু]")
+    i = 1
+    while i &lt;= n:
+        yield i                # এখানে suspend; i মনে থাকে
+        i += 1                 # resume হলে এখান থেকে
+    print("  [শেষ]")
+
+g = count_up(2)                # কিছুই print হলো না!
+print("type:", type(g).__name__, "| state:", inspect.getgeneratorstate(g))
+print("next →", next(g))
+print("state:", inspect.getgeneratorstate(g), "| locals:", g.gi_frame.f_locals)
+print("next →", next(g))
+try:
+    next(g)
+except StopIteration:
+    print("StopIteration | state:", inspect.getgeneratorstate(g))</code></pre>
+
+  <h3>Function vs Generator</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Normal function</th><th>Generator function</th></tr>
+    <tr><td>Call করলে</td><td>body চলে, মান ফেরত</td><td>generator object ফেরত, body চলে না</td></tr>
+    <tr><td>Return</td><td><code>return</code> একবার, শেষ</td><td><code>yield</code> বহুবার, <code>return</code> → StopIteration(value)</td></tr>
+    <tr><td>Frame</td><td>return-এ ধ্বংস</td><td>yield-এ <b>সংরক্ষিত</b> (heap-এ), resume-এ ফেরত</td></tr>
+    <tr><td>Memory</td><td>সব result একসাথে</td><td>একবারে একটি মান — O(1)</td></tr>
+  </table></div>
+
+  <h3>নিজে step করে দেখুন</h3>
+  <div class="widget" id="genw">
+    <p><b>Generator Stepper:</b> বাম পাশে code, ডানে generator-এর frame। <code>next(g)</code> চাপুন — দেখুন কোন লাইনে suspend হয়, local variable কী থাকে, আর কখন <code>StopIteration</code>।</p>
+    <div class="row">
+      <button class="primary" id="genNext">next(g) ▶</button>
+      <button id="genClose">g.close()</button>
+      <button id="genReset">Reset (নতুন g = count_up(2))</button>
+      <span class="pill" id="genState">GEN_CREATED</span>
+    </div>
+    <div class="stage" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px">
+      <div><b>Source</b><div id="genCode" style="font:14px/1.9 var(--mono)"></div></div>
+      <div><b>Generator frame</b><div id="genFrame" style="font:14px/1.9 var(--mono);margin-top:6px"></div><b>Console</b><div id="genOut" style="font:13px/1.7 var(--mono);color:var(--ink-2);white-space:pre-wrap"></div></div>
+    </div>
+    <div class="log" id="genLog">next(g) চাপুন…</div>
+  </div>
+
+  <div class="why">
+    <p><b>কীভাবে সম্ভব?</b> সাধারণ function call-এ frame C stack-এর মতো করে তৈরি হয়ে return-এ মুছে যায়। Generator-এর frame একটি heap object (<code>gi_frame</code>); <code>next()</code> সেই frame-টাকে eval loop-এ আবার চালু করে। তাই generator-এ recursion depth বা stack নিয়ে বাড়তি সমস্যা নেই, আর local variable নষ্ট হয় না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Generator কি thread-safe? (না — দুই thread একই generator <code>next()</code> করলে <code>ValueError: generator already executing</code> আসতে পারে)</li>
+    <li>Generator function-এ <code>return value</code> কী করে? (<code>StopIteration.value</code>-তে যায়; <code>yield from</code> এটা ধরে)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Generator expression ও lazy evaluation — memory সুবিধা কত?</h2>
+  <div class="say">
+    <p>List comprehension <code>[x*x for x in ...]</code> সব মান <b>এখনই</b> তৈরি করে memory-তে রাখে। Generator expression <code>(x*x for x in ...)</code> <b>lazily</b> — চাওয়ার সময় একটি করে মান বানায়, তাই memory O(1)। বড় বা অসীম stream-এ এটাই সমাধান।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys
+
+N = 1_000_000
+lst = [i * i for i in range(N)]          # eager
+gen = (i * i for i in range(N))          # lazy
+
+print("list     :", sys.getsizeof(lst), "bytes (+ প্রতিটি int object আলাদা!)")
+print("generator:", sys.getsizeof(gen), "bytes (N যতই হোক)")
+
+print(sum(lst) == sum(gen))              # একই ফল
+# ⚠️ gen এখন exhausted
+print("আবার sum(gen):", sum(gen))        # 0
+
+# অসীম stream — list-এ অসম্ভব
+def naturals():
+    n = 0
+    while True:
+        yield n
+        n += 1
+
+from itertools import islice
+print(list(islice((x for x in naturals() if x % 7 == 0), 5)))   # [0, 7, 14, 21, 28]</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>List comprehension</th><th>Generator expression</th></tr>
+    <tr><td>Memory</td><td>O(n)</td><td>O(1)</td></tr>
+    <tr><td>Speed (ছোট data, বারবার access)</td><td>সাধারণত দ্রুত (কোনো resume overhead নেই)</td><td>কিছুটা ধীর</td></tr>
+    <tr><td>Reuse</td><td>বহুবার, index, <code>len</code></td><td>একবার; index/len নেই</td></tr>
+    <tr><td>Early exit (<code>any</code>, <code>next</code>)</td><td>সব হিসাব হয়ে যায়</td><td><b>প্রয়োজনমতো থামে</b></td></tr>
+    <tr><td>Errors</td><td>তৎক্ষণাৎ</td><td>consume করার সময় (deferred)</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>def noisy(x):
+    print("  compute", x)
+    return x
+
+print("any() short-circuit:")
+print(any(noisy(x) &gt; 1 for x in [1, 2, 3, 4]))   # ২ পর্যন্ত গিয়ে থামে — 3, 4 compute হয়নি
+
+# sum/join-এ [] ছাড়া () — অপ্রয়োজনীয় temp list বাঁচে
+print(sum(x for x in range(10)))      # parentheses একই (call-এর ()-ই যথেষ্ট)</code></pre>
+
+  <div class="tip">
+    <p>Rule of thumb: ফলাফল একবারই consume করবেন (sum/any/join/for) → generator। বারবার ব্যবহার, <code>len</code>, indexing বা ছোট data → list। "Lazy always better" না — trade-off বলুন।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Late binding / deferred evaluation:</b> generator expression-এর <i>প্রথম</i> iterable <code>(for x in ITER)</code> তৈরির সময়েই evaluate হয়, কিন্তু বাকি অংশ (condition, variable) consume-এর সময়। ফলে <code>gen = (x*n for x in range(3)); n = 10; list(gen)</code> → <code>[0, 10, 20]</code> (n-এর <i>বর্তমান</i> মান), ডাটা source বদলালেও অবাক ফল আসতে পারে।</p>
+  </div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Generator-এর <code>send()</code>, <code>throw()</code>, <code>close()</code> ও lifecycle states</h2>
+  <div class="say">
+    <p><code>next(g)</code> আসলে <code>g.send(None)</code>। <code>g.send(v)</code> generator-কে resume করে এবং <code>yield</code> expression-এর <b>মান হিসেবে v</b> পাঠায় — তাই দ্বিমুখী যোগাযোগ সম্ভব (এটাই coroutine-এর ভিত্তি)। <code>g.throw(exc)</code> suspended <code>yield</code>-এর জায়গায় exception ঢোকায়। <code>g.close()</code> <code>GeneratorExit</code> ঢুকিয়ে generator-কে বন্ধ করে (cleanup চলে)। চার অবস্থা: <b>GEN_CREATED → GEN_RUNNING ⇄ GEN_SUSPENDED → GEN_CLOSED</b>।</p>
+  </div>
+
+  <pre class="mermaid">
+stateDiagram-v2
+  [*] --> GEN_CREATED: g = gen()
+  GEN_CREATED --> GEN_RUNNING: next(g) / send(None)
+  GEN_SUSPENDED --> GEN_RUNNING: next(g) / send(v) / throw(e)
+  GEN_RUNNING --> GEN_SUSPENDED: yield value
+  GEN_RUNNING --> GEN_CLOSED: return / uncaught exception
+  GEN_CREATED --> GEN_CLOSED: close()
+  GEN_SUSPENDED --> GEN_CLOSED: close() (GeneratorExit)
+  GEN_CLOSED --> [*]: পরবর্তী next → StopIteration
+  </pre>
+
+<pre><code class="language-python" data-run>import inspect
+
+def running_avg():
+    total, count, avg = 0.0, 0, None
+    while True:
+        try:
+            x = yield avg              # yield আগের avg দেয়, নতুন x গ্রহণ করে
+            total += x; count += 1
+            avg = total / count
+        except ValueError:
+            print("  ⚠ bad value ignored")   # throw() এখানে ধরা পড়ে
+        finally:
+            pass
+
+g = running_avg()
+next(g)                      # "prime" — প্রথম yield পর্যন্ত নিয়ে আসা (বাধ্যতামূলক)
+print(g.send(10))            # 10.0
+print(g.send(20))            # 15.0
+g.throw(ValueError)          # exception ঢোকাল; generator বাঁচল
+print(g.send(60))            # 30.0
+print(inspect.getgeneratorstate(g))   # GEN_SUSPENDED
+g.close()
+print(inspect.getgeneratorstate(g))   # GEN_CLOSED</code></pre>
+
+<pre><code class="language-python" data-run>def resource():
+    print("open")
+    try:
+        yield 1
+        yield 2
+    finally:
+        print("cleanup (close()-এও চলে)")   # GeneratorExit-এ finally চলে
+
+g = resource()
+print(next(g))
+g.close()                    # cleanup print হয়
+# g = resource(); list(g) পুরো ঘুরলে একইভাবে শেষে cleanup</code></pre>
+
+  <div class="warn">
+    <p>(১) <b>Unprimed generator-এ <code>send(non-None)</code></b>: <code>TypeError: can't send non-None value to a just-started generator</code> — আগে <code>next(g)</code> দিয়ে prime করুন (বা decorator)। (২) <code>GeneratorExit</code> ধরে আবার <code>yield</code> করলে <code>RuntimeError: generator ignored GeneratorExit</code>। (৩) <code>GeneratorExit</code> <code>BaseException</code> — <code>except Exception</code> এটা ধরে না; ঠিকই।</p>
+  </div>
+
+  <div class="why">
+    <p>Generator garbage-collected হলে Python নিজেই <code>close()</code> ডাকে — তাই <code>try/finally</code> বা <code>with</code> generator-এর ভেতরে resource cleanup-এর জন্য নিরাপদ। কিন্তু CPython ছাড়া অন্য implementation-এ (PyPy) timing ভিন্ন, তাই গুরুত্বপূর্ণ resource-এ <code>contextlib.closing(gen)</code> ব্যবহার করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>"Priming" কেন লাগে? (প্রথম <code>yield</code>-এ না পৌঁছালে value receive করার জায়গাই নেই)</li>
+    <li>এই মুহূর্তে generator state দেখার উপায়? (<code>inspect.getgeneratorstate</code>, <code>g.gi_running</code>, <code>g.gi_frame</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2><code>yield from</code> — subgenerator delegation</h2>
+  <div class="say">
+    <p><code>yield from sub</code> মানে: <code>sub</code> থেকে সব মান outer generator-এর caller-কে সরাসরি দাও, আর caller-এর <code>send()</code>/<code>throw()</code>/<code>close()</code> সরাসরি <code>sub</code>-এ forward করো; <code>sub</code> শেষ হলে তার <code>return</code>-মান <code>yield from</code> expression-এর মান হয়। এটা <code>for x in sub: yield x</code>-এর চেয়ে বেশি — দ্বিমুখী channel ও return value সহ।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def inner():
+    x = yield 1
+    print("  inner পেল:", x)
+    yield 2
+    return "inner-এর return"       # StopIteration.value
+
+def outer():
+    r = yield from inner()          # delegation
+    print("  outer পেল:", r)
+    yield 3
+
+g = outer()
+print(next(g))          # 1  (inner থেকে)
+print(g.send("hello"))  # inner পেল: hello  → 2
+print(next(g))          # outer পেল: inner-এর return → 3
+
+# flatten — সবচেয়ে সাধারণ ব্যবহার
+def flatten(items):
+    for it in items:
+        if isinstance(it, (list, tuple)):
+            yield from flatten(it)  # recursion + lazy
+        else:
+            yield it
+print(list(flatten([1, [2, [3, 4]], 5])))</code></pre>
+
+  <div class="why">
+    <p>PEP 380 (3.3) <code>yield from</code> এনেছে। এটাই <code>await</code>-এর পূর্বসূরি — প্রাথমিক asyncio (<code>@asyncio.coroutine</code> + <code>yield from</code>) ঠিক এভাবেই কাজ করত; 3.5-এ <code>async/await</code> আলাদা syntax হয়েছে, 3.11-এ generator-based coroutine <code>@asyncio.coroutine</code> সম্পূর্ণ সরানো হয়েছে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>yield from</code> ও <code>for … yield</code> loop-এর পার্থক্য? (send/throw forward, return value)</li>
+    <li><code>yield from</code> কি list/range-এর সাথেও চলে? (হ্যাঁ, যেকোনো iterable)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Coroutine কী এবং Generator থেকে কীভাবে আলাদা?</h2>
+  <div class="say">
+    <p><b>Generator</b> সাধারণত data <i>produce</i> করে (consumer টেনে নেয়, pull-model)। <b>Coroutine</b> হলো suspend/resume-যোগ্য function যা data <i>consume</i>ও করে, এবং মূলত <b>cooperative multitasking</b>-এর জন্য — <code>await</code>-এ control ছেড়ে দেয়। Python-এ দুই ধরন: (১) পুরনো <b>generator-based coroutine</b> (<code>yield</code> + <code>send()</code>, <code>@types.coroutine</code>), (২) আধুনিক <b>native coroutine</b> (<code>async def</code>, <code>await</code>, 3.5+)। দুটোর ভিত্তিই একই suspend/resume machinery।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Generator</th><th>Generator-based coroutine</th><th>Native coroutine (<code>async def</code>)</th></tr>
+    <tr><td>Syntax</td><td><code>def</code> + <code>yield</code></td><td><code>def</code> + <code>x = yield</code> + <code>send</code></td><td><code>async def</code> + <code>await</code></td></tr>
+    <tr><td>মূল কাজ</td><td>Value produce (iteration)</td><td>Value consume/process (pipeline sink)</td><td>I/O-র জন্য cooperative concurrency</td></tr>
+    <tr><td><code>for</code>-এ ব্যবহার</td><td>হ্যাঁ</td><td>সাধারণত না</td><td><b>না</b> (iterable না)</td></tr>
+    <tr><td>Drive করে</td><td><code>next()</code>/<code>for</code></td><td><code>send()</code> (নিজে)</td><td>Event loop (<code>asyncio.run</code>)</td></tr>
+    <tr><td>Type</td><td><code>generator</code></td><td><code>generator</code></td><td><code>coroutine</code></td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import inspect
+
+# --- native coroutine-কে হাতেই drive করে দেখি (event loop ছাড়া) ---
+async def native():
+    return 42
+
+c = native()
+print(type(c).__name__, inspect.iscoroutine(c), hasattr(c, "__iter__"))   # coroutine True False
+try:
+    c.send(None)                 # প্রথম resume
+except StopIteration as e:
+    print("return value:", e.value)   # 42 — StopIteration.value-তে!
+
+# --- await আসলে অন্য awaitable-কে delegate করে (yield from-এর মতো) ---
+class Pause:                     # নিজস্ব awaitable
+    def __await__(self):
+        print("  Pause: loop-কে ফেরত দিচ্ছি")
+        yield "suspended"        # event loop এই সংকেত পায়
+        print("  Pause: resume হলাম")
+        return "done"
+
+async def task():
+    r = await Pause()
+    return r
+
+co = task()
+print("step 1 →", co.send(None))      # 'suspended' — event loop এখানে অন্য task চালাতে পারত
+try:
+    co.send(None)
+except StopIteration as e:
+    print("step 2 → return:", e.value)</code></pre>
+
+  <div class="why">
+    <p>এটাই asyncio-র ভেতরের রহস্য: Event loop আসলে coroutine-কে বারবার <code>send(None)</code> করছে; <code>await future</code> একটি Future yield করে উপরে পাঠায়; loop সেই Future-এর completion-এ callback বসায়, আর complete হলে আবার <code>send()</code>। (<a href="py-concurrency.html">Concurrency পেজ</a> দেখুন।) Native coroutine আলাদা type রাখা হয়েছে যাতে ভুল করে <code>for</code> loop-এ বা generator-এর সাথে মিশে না যায় এবং "never awaited" warning দেওয়া যায়।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Coroutine = generator" — আংশিক সত্য, ইতিহাসগতভাবে। কিন্তু modern Python-এ <code>async def</code> function-এর object <b>generator নয়</b> (<code>isinstance(c, types.GeneratorType)</code> False), <code>__iter__</code>/<code>__next__</code> নেই, <code>for</code> চলে না। আর "generator-এ <code>yield</code>-এর বদলে <code>await</code> লিখলে চলবে" — না; <code>await</code> শুধু <code>async def</code>-এর ভেতরে। Async generator (<code>async def</code> + <code>yield</code>) আলাদা জিনিস — <code>async for</code> দিয়ে চলে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Async generator কী? (<code>async def</code> + <code>yield</code>; <code>__aiter__</code>/<code>__anext__</code>; <code>async for</code>)</li>
+    <li>Coroutine-এর "never awaited" warning কেন? (object তৈরি হলো কিন্তু কেউ চালায়নি)</li>
+    <li>Thread vs coroutine switching খরচ? (coroutine = user-space function resume; thread = kernel context switch)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>itertools — গুরুত্বপূর্ণ function ও তাদের trap</h2>
+  <div class="say">
+    <p><code>itertools</code> হলো C-তে লেখা, memory-efficient, <b>lazy</b> iterator-এর "algebra"। বেশিরভাগই iterator ফেরত দেয় (একবার-ব্যবহারযোগ্য)। Interview-তে প্রিয়: <code>chain</code>, <code>islice</code>, <code>groupby</code> (sorted-requirement trap), <code>product/permutations/combinations</code>, <code>accumulate</code>, <code>tee</code>, <code>zip_longest</code>, <code>batched</code> (3.12)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from itertools import (chain, cycle, islice, count, product, permutations,
+                       combinations, accumulate, zip_longest, repeat, starmap, takewhile, dropwhile)
+
+print("chain      :", list(chain([1, 2], "ab", (9,))))          # একাধিক iterable জুড়ে
+print("chain.from :", list(chain.from_iterable([[1, 2], [3]]))) # flatten এক স্তর
+print("cycle+islice:", list(islice(cycle("AB"), 5)))            # অসীম, তাই islice
+print("count      :", list(islice(count(10, 5), 4)))            # 10,15,20,25
+print("product    :", list(product("ab", [1, 2])))              # cartesian product
+print("permutations:", list(permutations("abc", 2)))            # ক্রম গুরুত্বপূর্ণ
+print("combinations:", list(combinations("abc", 2)))            # ক্রম নয়
+print("accumulate :", list(accumulate([1, 2, 3, 4])))           # running sum
+print("accumulate max:", list(accumulate([3, 1, 4, 1, 5], max)))
+print("zip_longest:", list(zip_longest("ab", [1, 2, 3], fillvalue="-")))
+print("starmap    :", list(starmap(pow, [(2, 3), (3, 2)])))     # f(*args)
+print("takewhile  :", list(takewhile(lambda x: x &lt; 3, [1, 2, 5, 1])))  # প্রথম ব্যর্থতায় থামে
+print("dropwhile  :", list(dropwhile(lambda x: x &lt; 3, [1, 2, 5, 1])))  # [5, 1]</code></pre>
+
+  <h3><code>groupby</code> — সবচেয়ে বড় trap</h3>
+  <p><code>groupby</code> শুধু <b>পাশাপাশি থাকা</b> সমান key-কে group করে (Unix <code>uniq</code>-এর মতো)। Data sort না থাকলে একই key বারবার আলাদা group হয়ে আসে। এছাড়া group-টাও lazy iterator — পরের group-এ গেলে আগের group শেষ হয়ে যায়।</p>
+<pre><code class="language-python" data-run>from itertools import groupby
+
+data = ["apple", "avocado", "banana", "blueberry", "apricot", "cherry"]
+
+print("sort ছাড়া (ভুল):")
+for k, grp in groupby(data, key=lambda s: s[0]):
+    print(" ", k, list(grp))        # 'a' দুইবার আসে!
+
+print("sorted করে (ঠিক):")
+for k, grp in groupby(sorted(data), key=lambda s: s[0]):
+    print(" ", k, list(grp))
+
+# trap: group iterator পরে ব্যবহার
+groups = [(k, g) for k, g in groupby(sorted(data), key=lambda s: s[0])]
+print([(k, list(g)) for k, g in groups])   # সব খালি — group গুলো আগেই exhausted</code></pre>
+
+  <h3><code>tee</code>, <code>batched</code> (3.12+), <code>pairwise</code> (3.10+)</h3>
+<pre><code class="language-python" data-run>from itertools import tee, pairwise
+import sys
+
+src = iter([1, 2, 3, 4])
+a, b = tee(src, 2)                  # একটি iterator → দুটি স্বাধীন
+print(list(a), list(b))             # [1,2,3,4] [1,2,3,4]
+# ⚠️ tee-র পরে মূল src আর ব্যবহার করবেন না; a অনেক এগিয়ে গেলে ফাঁকের data memory-তে buffer হয়
+
+print(list(pairwise([1, 4, 9, 16])))   # [(1,4),(4,9),(9,16)] — পাশাপাশি জোড়া
+
+if sys.version_info &gt;= (3, 12):
+    from itertools import batched
+    print(list(batched("ABCDEFG", 3)))   # [('A','B','C'), ('D','E','F'), ('G',)]
+else:
+    print("batched 3.12+ থেকে (এখানে ব্যবহার করা যাবে না)")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Function</th><th>কাজ</th><th>সাবধান</th></tr>
+    <tr><td><code>chain</code></td><td>iterable জোড়া</td><td><code>chain.from_iterable</code> lazy flatten</td></tr>
+    <tr><td><code>islice(it, a, b, step)</code></td><td>iterator slicing</td><td>negative index নেই; consume হয়</td></tr>
+    <tr><td><code>cycle</code>, <code>count</code>, <code>repeat</code></td><td>অসীম</td><td>সবসময় <code>islice</code>/<code>takewhile</code> দিয়ে থামান</td></tr>
+    <tr><td><code>groupby</code></td><td>পাশাপাশি সমান key</td><td><b>আগে sort</b>; group lazy</td></tr>
+    <tr><td><code>product/permutations/combinations</code></td><td>Combinatorics</td><td>সংখ্যা বিস্ফোরণ: n! — list() করবেন না</td></tr>
+    <tr><td><code>accumulate</code></td><td>running total/function</td><td>3.8+ <code>initial=</code></td></tr>
+    <tr><td><code>tee</code></td><td>iterator কপি</td><td>memory buffer; thread-safe না</td></tr>
+    <tr><td><code>zip_longest</code></td><td>অসমান দৈর্ঘ্য</td><td>বনাম <code>zip(strict=True)</code> 3.10+</td></tr>
+    <tr><td><code>batched</code> (3.12)</td><td>n-টি করে chunk</td><td>শেষ chunk ছোট হতে পারে; 3.13-এ <code>strict=</code></td></tr>
+  </table></div>
+
+  <div class="follow"><ul>
+    <li><code>zip</code> অসমান দৈর্ঘ্যে কী করে? (ছোটটির সাথে থামে; 3.10+ <code>strict=True</code> error দেয়)</li>
+    <li><code>permutations</code>-এর output-সংখ্যা কত? (n!/(n-r)!)</li>
+    <li>Python 3.11-এ <code>batched</code> না থাকলে কীভাবে লিখবেন? (<code>islice</code> loop)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Generator pipeline pattern — real-world উদাহরণ</h2>
+  <div class="say">
+    <p>ছোট ছোট generator stage একটির output আরেকটির input হিসেবে জুড়ে <b>lazy pipeline</b> বানানো যায় (Unix pipe-এর মতো)। প্রতিটি stage একবারে একটি item নেয়, তাই ১০ GB log file-ও কয়েক KB memory-তে process করা যায়। প্রতিটি stage আলাদাভাবে test করা যায়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import io
+
+# log file-এর ভান (বাস্তবে: open("app.log"))
+LOG = io.StringIO("""\
+2024-01-01 INFO  user=1 login
+2024-01-01 ERROR user=2 payment failed
+2024-01-02 ERROR user=1 timeout
+2024-01-02 INFO  user=3 login
+2024-01-03 ERROR user=2 disk full
+""")
+
+def read_lines(f):                      # stage 1: source
+    for line in f:
+        yield line.rstrip("\n")
+
+def only_errors(lines):                 # stage 2: filter
+    for line in lines:
+        if " ERROR " in line:
+            yield line
+
+def parse(lines):                       # stage 3: transform
+    for line in lines:
+        date, level, user, *msg = line.split()
+        yield {"date": date, "user": user.split("=")[1], "msg": " ".join(msg)}
+
+def take(n, it):                        # stage 4: limit (early stop)
+    for i, x in enumerate(it):
+        if i &gt;= n: return
+        yield x
+
+pipeline = take(2, parse(only_errors(read_lines(LOG))))
+for rec in pipeline:                    # এখানেই প্রথমবার কাজ শুরু (lazy)
+    print(rec)
+# পুরো file কখনো memory-তে আসেনি; ২টি পেয়েই থেমে গেছে</code></pre>
+
+  <div class="tip">
+    <p><b>Production use:</b> ETL/log processing, DB cursor-এ <code>fetchmany</code> chunking, paginated API থেকে stream (<code>yield from</code> page-wise), CSV streaming (<code>csv.reader</code> আসলেই iterator), Django <code>queryset.iterator()</code>, FastAPI <code>StreamingResponse</code>। Pipeline-এর শেষে resource (file/connection) বন্ধ করতে <code>with</code> বা <code>try/finally</code> generator-এর ভেতরে রাখুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Pipeline-এর debugging কঠিন কেন? (traceback consume-এর জায়গায় আসে, producer-এ না; lazy হওয়ায় error দেরিতে)</li>
+    <li>Pipeline parallel করবেন কীভাবে? (generator thread-safe না; chunk করে <code>ProcessPoolExecutor</code>, বা asyncio async generator)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2>Generator-এর common pitfalls ও interview trap</h2>
+  <div class="say">
+    <p>Generator <b>একবার-ব্যবহারযোগ্য</b>, <b>rewind করা যায় না</b>, <code>len()</code>/indexing নেই, boolean-এ সবসময় truthy, আর exception দেরিতে (consume-এর সময়) আসে। এগুলো জানা থাকলে বেশিরভাগ bug এড়ানো যায়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>g = (x for x in range(3))
+
+# 1) exhaustion
+print(list(g), list(g))          # [0, 1, 2] []
+
+# 2) empty generator-ও truthy — emptiness test করা যায় না
+print(bool(x for x in []))       # True !
+
+# 3) len / index নেই
+try:
+    len(g)
+except TypeError as e:
+    print("TypeError:", e)
+
+# 4) এক stream দুইবার দরকার? → list() করুন, বা tee, বা generator আবার তৈরি করুন
+def make():
+    return (x * 2 for x in range(3))
+print(sum(make()), max(make()))
+
+# 5) generator-এর ভেতর return + StopIteration
+def gen():
+    yield 1
+    return "bye"
+it = gen(); next(it)
+try: next(it)
+except StopIteration as e: print("StopIteration.value =", e.value)
+
+# 6) generator function body-তে exception দেরিতে আসে
+def bad():
+    raise ValueError("boom")
+    yield                         # ← এটা থাকায় এটি generator
+b = bad()                         # এখনো error নেই!
+try: next(b)
+except ValueError as e: print("error আসল next()-এ:", e)</code></pre>
+
+  <div class="trap">
+    <p><b>"Generator function-এ argument validation"</b>: <code>def f(n): if n &lt; 0: raise ValueError; yield ...</code> — validation <code>f(-1)</code> call-এ নয়, প্রথম <code>next()</code>-এ ধরা পড়ে। সমাধান: validate করে তারপর ভেতরের generator-টি return করা (<code>def f(n): check(n); return _gen(n)</code>)।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Generator ব্যবহার করে file বন্ধ হওয়া:</b> <code>def lines(): with open(p) as f: yield from f</code> — consumer শেষ পর্যন্ত না গেলে (<code>break</code>) file তখনই বন্ধ হয় যখন generator close/GC হয়। CPython-এ সাধারণত তাৎক্ষণিক, কিন্তু নিশ্চয়তার জন্য <code>with contextlib.closing(lines()) as g:</code>।</p>
+  </div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) নিচের code-এ output কী?<br><code>g = (x for x in range(3)); print(sum(g)); print(sum(g))</code></p>
+  <ul>
+    <li><code>3</code> তারপর <code>3</code></li>
+    <li data-correct><code>3</code> তারপর <code>0</code></li>
+    <li><code>3</code> তারপর <code>TypeError</code></li>
+    <li><code>0</code> তারপর <code>0</code></li>
+  </ul>
+  <div class="explain">Generator expression একটি iterator; প্রথম <code>sum</code> সব consume করে ফেলে। দ্বিতীয়বার খালি iterator — <code>sum([])</code> = 0, কোনো error নেই। এজন্যই bug নীরব।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>itertools.groupby</code> দিয়ে unsorted list <code>["a1","b1","a2"]</code>-কে প্রথম অক্ষর দিয়ে group করলে কয়টি group আসে?</p>
+  <ul>
+    <li>২টি (a ও b)</li>
+    <li data-correct>৩টি (a, b, a) — শুধু পাশাপাশি সমান key group হয়</li>
+    <li>১টি</li>
+    <li>Error</li>
+  </ul>
+  <div class="explain"><code>groupby</code> Unix <code>uniq</code>-এর মতো; আগে <code>sorted(data, key=keyfunc)</code> করতে হয় (একই key function দিয়ে)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) নিচের কোনটি generator function?</p>
+  <ul>
+    <li><code>def f(): return [1, 2, 3]</code></li>
+    <li><code>def f(): return (x for x in range(3))</code></li>
+    <li data-correct><code>def f(): print("hi"); yield 1</code></li>
+    <li><code>def f(): return iter([1, 2, 3])</code></li>
+  </ul>
+  <div class="explain">Generator function চেনার একমাত্র উপায় body-তে <code>yield</code>। বাকিগুলো সাধারণ function যারা iterable/iterator <i>return</i> করে — "iterable return করলেই generator" notes-এর এই ধারণা ভুল। (দ্বিতীয়টি generator <i>object</i> ফেরত দেয়, কিন্তু নিজে generator function নয়।)</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>g = my_gen(); g.send(5)</code> — প্রথমবারেই <code>send(5)</code> দিলে কী হয়?</p>
+  <ul>
+    <li>5 প্রথম yield-এর মান হয়ে যায়</li>
+    <li>5 হারিয়ে যায়, generator চলতে থাকে</li>
+    <li data-correct><code>TypeError: can't send non-None value to a just-started generator</code></li>
+    <li>StopIteration</li>
+  </ul>
+  <div class="explain">প্রথমে <code>next(g)</code> (বা <code>send(None)</code>) দিয়ে প্রথম <code>yield</code> পর্যন্ত নিয়ে যেতে হয় — একে priming বলে; তারপর <code>send(value)</code> ঐ yield expression-এর মান হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) 10 GB log file থেকে প্রথম ৫টি ERROR line দরকার। সবচেয়ে ভালো approach?</p>
+  <ul>
+    <li><code>[l for l in f.readlines() if "ERROR" in l][:5]</code></li>
+    <li><code>list(f)</code> করে filter</li>
+    <li data-correct><code>list(islice((l for l in f if "ERROR" in l), 5))</code> — lazy, ৫টি পেলেই থামে</li>
+    <li><code>f.read().split("\n")</code></li>
+  </ul>
+  <div class="explain">প্রথম তিনটি পুরো file RAM-এ আনে। Generator + <code>islice</code> কয়েক line পড়েই থেমে যায়, memory O(1)।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Iterable vs Iterator?</div><div class="b">Iterable: <code>__iter__</code> → নতুন iterator দেয়, বহুবার loop। Iterator: <code>__next__</code> + <code>__iter__</code> (self), state আছে, একবার ব্যবহার।</div></div>
+  <div class="fcard"><div class="f"><code>for x in obj</code> ভেতরে কী?</div><div class="b"><code>it = iter(obj)</code>; loop: <code>next(it)</code>; <code>StopIteration</code>-এ থামা।</div></div>
+  <div class="fcard"><div class="f">Generator function কীভাবে চিনবেন?</div><div class="b">Body-তে <code>yield</code> আছে। Call করলে generator object ফেরত — body চলে না।</div></div>
+  <div class="fcard"><div class="f">Generator state কোথায় থাকে?</div><div class="b"><code>gi_frame</code> (heap-এ সংরক্ষিত frame: locals + instruction pointer)।</div></div>
+  <div class="fcard"><div class="f">Generator-এর ৪ অবস্থা?</div><div class="b">GEN_CREATED, GEN_RUNNING, GEN_SUSPENDED, GEN_CLOSED (<code>inspect.getgeneratorstate</code>)।</div></div>
+  <div class="fcard"><div class="f"><code>yield from</code> কী কী করে?</div><div class="b">Sub-iterator থেকে মান pass, send/throw/close forward, return value <code>yield from</code> expression-এর মান।</div></div>
+  <div class="fcard"><div class="f">Coroutine vs generator?</div><div class="b">Generator data produce (pull); coroutine suspend/resume + data consume, cooperative multitasking (<code>async def</code>/<code>await</code>, event loop চালায়)।</div></div>
+  <div class="fcard"><div class="f"><code>groupby</code> trap?</div><div class="b">শুধু পাশাপাশি সমান key group; আগে <code>sorted</code> করতে হয়; group iterator lazy।</div></div>
+  <div class="fcard"><div class="f">List comp vs generator expr?</div><div class="b">List: eager, O(n) memory, reusable। Generator: lazy, O(1), একবার, early-exit-এ ভালো।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li><b>Iterable</b> = <code>__iter__</code>; <b>Iterator</b> = <code>__next__</code> + <code>__iter__</code>(self); শেষে <code>StopIteration</code>।</li>
+  <li><code>for</code> = <code>iter()</code> একবার + বারবার <code>next()</code> + <code>StopIteration</code> ধরা।</li>
+  <li><b>Generator function</b> = body-তে <code>yield</code>; call করলে generator object; frame suspend/resume।</li>
+  <li>Generator expression = <code>(expr for x in it)</code>; lazy, O(1) memory, exhaustible।</li>
+  <li><code>send(v)</code> yield-এর মান হয় (আগে prime); <code>throw</code>, <code>close</code> (<code>GeneratorExit</code>)।</li>
+  <li><code>yield from</code> = delegation + send/throw forward + return value।</li>
+  <li><code>async def</code> coroutine ≠ generator; event loop <code>send(None)</code> দিয়ে চালায়।</li>
+  <li><b>itertools:</b> chain, islice, cycle/count (অসীম!), product, permutations, combinations, accumulate, tee, zip_longest, batched (3.12), pairwise (3.10)।</li>
+  <li><b>groupby</b> → আগে sort। <b>tee</b> → memory buffer। অসীম iterator-এ <code>list()</code> নয়।</li>
+  <li>Pipeline: ছোট generator stage জোড়া; পুরো data কখনো memory-তে নয়।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var SRC=[
+    "def count_up(n):",
+    "    print('start')",
+    "    i = 1",
+    "    while i <= n:",
+    "        yield i",
+    "        i += 1",
+    "    print('end')"
+  ];
+  var N=2, phase, i, line, state, out, log, closed;
+  var elCode=document.getElementById("genCode"), elFrame=document.getElementById("genFrame"), elOut=document.getElementById("genOut"), elLog=document.getElementById("genLog"), elState=document.getElementById("genState");
+  function reset(){phase=0;i=null;line=-1;state="GEN_CREATED";out=[];log=[];closed=false;draw();elLog.textContent="g = count_up(2) → body এখনো চলেনি (GEN_CREATED)। next(g) চাপুন…";}
+  function draw(){
+    elCode.innerHTML=SRC.map(function(s,k){
+      var hl=(k===line);
+      return '<div style="padding:0 8px;white-space:pre;'+(hl?'background:var(--accent-soft);color:var(--accent);font-weight:700;border-radius:6px':'color:var(--ink-2)')+'">'+s.replace(/&/g,"&amp;").replace(/</g,"&lt;")+'</div>';
+    }).join("");
+    var cls=state==="GEN_SUSPENDED"?"y":state==="GEN_CLOSED"?"r":state==="GEN_RUNNING"?"g":"b";
+    elState.className="pill "+cls; elState.textContent=state;
+    elFrame.innerHTML='n = '+N+'<br>i = '+(i===null?'<span style="color:var(--ink-3)">(এখনো নেই)</span>':i)+'<br>suspended at line: '+(state==="GEN_SUSPENDED"?(line+1):'–');
+    elOut.textContent=out.join("\n");
+  }
+  function say(s){log.push(s);elLog.textContent=log.slice(-8).join("\n");}
+  function next(){
+    if(state==="GEN_CLOSED"){say("next(g) → StopIteration (closed generator সবসময় এটাই দেয়)");return;}
+    var ret=null;
+    if(phase===0){ out.push("start"); i=1; say("next(g) #1: body শুরু → print 'start'; i = 1; while 1 <= 2 → yield 1"); line=4; ret=i; phase=1; state="GEN_SUSPENDED"; }
+    else if(phase===1){ i+=1; say("next(g) #2: resume → yield-এর পরের লাইন i += 1 → i = "+i+"; while "+i+" <= 2 → yield "+i); line=4; ret=i; phase=2; state="GEN_SUSPENDED"; }
+    else if(phase===2){ i+=1; out.push("end"); say("next(g) #3: resume → i = "+i+"; while "+i+" <= 2 ব্যর্থ → print 'end' → body শেষ → StopIteration"); line=6; state="GEN_CLOSED"; phase=3; ret="StopIteration"; }
+    if(ret!==null && ret!=="StopIteration") say("   → value পেলাম: "+ret);
+    draw();
+  }
+  document.getElementById("genNext").onclick=next;
+  document.getElementById("genReset").onclick=reset;
+  document.getElementById("genClose").onclick=function(){
+    if(state==="GEN_CLOSED"){say("g.close() → আগেই closed, কিছু হয় না");return;}
+    state="GEN_CLOSED"; phase=3; line=-1; say("g.close() → GeneratorExit ঢুকল (suspended yield-এ); finally থাকলে চলবে; এখন GEN_CLOSED"); draw();
+  };
+  reset();
+})();
+</script>
+</body>
+</html>

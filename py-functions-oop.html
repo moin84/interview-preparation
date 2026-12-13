@@ -1,0 +1,984 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Functions, Lambda ও OOP Basics — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-functions-oop">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Basic · টপিক ৪</span>
+  <h1>Functions, Lambda ও OOP Basics</h1>
+  <p class="lead">Lambda কী, <code>self</code> কী, <code>__init__</code> কি constructor, <code>@classmethod</code> কখন, name mangling কেন, monkey patching বিপজ্জনক কেন, composition না inheritance — এই প্রশ্নগুলো প্রায় প্রতিটি Python interview-এ আসে। এই পেজে সবই আসবে "কেন এভাবে কাজ করে" ব্যাখ্যাসহ, সাথে গোটা তিনেক জনপ্রিয় trap (late binding, class-variable sharing, mutable default) আর দুটি interactive visualizer।</p>
+  <div class="meta-row"><span>⏱ ~৪৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১১টি প্রশ্ন + ২টি Widget + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Python-এ <b>function ও class দুটোই object</b>। <code>obj.attr</code> লিখলে Python একটি নির্দিষ্ট ক্রমে খোঁজে (instance → class → parent classes), আর method call-এর সময় function "bound method" হয়ে নিজের <code>self</code> পায়। এই দুটো ধারণা বুঝলে নিচের প্রায় সব প্রশ্ন সহজ।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  A["obj.attr / obj.method()"] --> B{"type(obj).__mro__-এ<br/>data descriptor<br/>(property)?"}
+  B -- "হ্যাঁ" --> R1["descriptor.__get__ → ফলাফল"]
+  B -- "না" --> C{"obj.__dict__-এ<br/>আছে?"}
+  C -- "হ্যাঁ" --> R2["instance attribute"]
+  C -- "না" --> D{"class / parent class-এ<br/>আছে? (MRO ক্রমে)"}
+  D -- "function হলে" --> R3["bound method তৈরি<br/>(self জুড়ে দেয়)"]
+  D -- "অন্য মান" --> R4["class attribute ফেরত"]
+  D -- "না" --> E{"__getattr__<br/>আছে?"}
+  E -- "হ্যাঁ" --> R5["__getattr__(name)"]
+  E -- "না" --> R6["AttributeError"]
+</pre>
+
+<!-- =============== Q1 =============== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Lambda কী এবং কেন ব্যবহার করা হয়?</h2>
+  <div class="say">
+    <p><b>Lambda</b> হলো <i>নামহীন (anonymous)</i> ছোট function, যা <b>একটিমাত্র expression</b> দিয়ে লেখা এবং সেই expression-এর মানই ফেরত দেয় (<code>return</code> লিখতে হয় না)। সাধারণত যেখানে অল্প সময়ের জন্য একটি ছোট function লাগে — <code>sorted(key=…)</code>, <code>map</code>, <code>filter</code>, <code>max(key=…)</code>, callback — সেখানে ব্যবহার হয়। বড় বা বহু-লাইনের logic-এ <code>def</code>ই সঠিক।</p>
+  </div>
+
+<pre><code class="language-python" data-run>square = lambda x: x * x                 # (PEP 8: নামে assign করলে def ব্যবহার করুন)
+print(square(5))
+print((lambda a, b=10: a + b)(5))        # সাথে সাথে call (IIFE) + default arg
+
+students = [("Rahim", 82), ("Karim", 91), ("Salma", 77)]
+print(sorted(students, key=lambda s: s[1], reverse=True))
+print(max(students, key=lambda s: s[1]))
+
+nums = [1, 2, 3, 4, 5, 6]
+print(list(map(lambda x: x * 2, nums)))
+print(list(filter(lambda x: x % 2 == 0, nums)))
+print([x * 2 for x in nums if x % 2 == 0])     # comprehension — সাধারণত বেশি পাঠযোগ্য
+
+# conditional expression চলে (এটি expression), if-statement চলে না
+sign = lambda n: "neg" if n < 0 else ("zero" if n == 0 else "pos")
+print([sign(n) for n in (-3, 0, 8)])
+
+# lambda = ঠিক একটি function object; শুধু নাম '&lt;lambda&gt;'
+print(square.__name__, type(square).__name__)
+
+# lambda-র সীমাবদ্ধতা
+try:
+    eval("lambda x: (y = x)")            # statement/assignment নেই
+except SyntaxError:
+    print("lambda-র ভেতরে assignment (statement) চলে না")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>lambda</code></th><th><code>def</code></th></tr>
+    <tr><td>Body</td><td>একটি expression মাত্র</td><td>বহু statement</td></tr>
+    <tr><td>Name</td><td><code>&lt;lambda&gt;</code> (traceback-এ debug কঠিন)</td><td>নির্দিষ্ট নাম</td></tr>
+    <tr><td>Annotation / docstring</td><td>নেই</td><td>আছে</td></tr>
+    <tr><td>Decorator</td><td>সরাসরি লাগানো যায় না</td><td>যায়</td></tr>
+    <tr><td>ব্যবহার</td><td>inline, ছোট key/callback</td><td>reuse, test, document</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>লম্বা বিতর্ক: <b>কেন statement নেই?</b> Lambda expression হিসেবে অন্য expression-এর ভেতরে বসে (যেমন function argument)। Python-এর indentation-ভিত্তিক syntax-এ expression-এর ভেতরে multi-line block বসানো কঠিন, তাই Guido ইচ্ছা করে সীমিত রেখেছেন। Bytecode-এ <code>lambda</code> ও <code>def</code> একই code object তৈরি করে — কোনো performance পার্থক্য নেই।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note: "Lambda is typically used where an anonymous function is required for a short period — assigning to a variable বা function-এ wrap করে" — "assign to a variable" PEP 8-এ <b>নিরুৎসাহিত</b> (<code>f = lambda x: 2*x</code> → <code>def f(x): return 2*x</code> লিখুন)। কারণ নামযুক্ত function-এর traceback ও <code>__name__</code> কাজে লাগে। আর <code>map(lambda ...)</code>-এর চেয়ে comprehension সাধারণত বেশি Pythonic।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Lambda কি সবসময় anonymous? (নাম না থাকলেও function object; variable-এ রাখলে নাম থাকে শুধু binding হিসেবে)</li>
+    <li>কখন lambda, কখন <code>operator.itemgetter</code>/<code>attrgetter</code>? (দ্বিতীয়টি দ্রুত ও পরিষ্কার)</li>
+    <li>Lambda দিয়ে recursion সম্ভব? (সম্ভব কিন্তু অপ্রয়োজনীয় জটিল — <code>def</code> ব্যবহার করুন)</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q2 =============== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Late Binding Closure Trap — loop-এ lambda কেন সবাই একই মান দেয়?</h2>
+  <div class="say">
+    <p>Closure variable-এর <b>মান</b> নয়, <b>variable (cell)</b> ধরে রাখে, আর lookup হয় <i>call করার সময়</i> (late binding)। তাই <code>[lambda: i for i in range(3)]</code>-এর সব lambda একই <code>i</code> cell দেখে, এবং loop শেষে <code>i = 2</code> বলে সবাই <code>2</code> ফেরত দেয়। সমাধান: default argument (<code>lambda i=i: i</code>, define-time-এ bind), <code>functools.partial</code>, বা factory function।</p>
+  </div>
+
+<pre><code class="language-python" data-run>funcs = [lambda: i for i in range(3)]
+print("ভুল        :", [f() for f in funcs])            # [2, 2, 2]
+
+funcs = [lambda i=i: i for i in range(3)]               # default arg → define-time bind
+print("default arg:", [f() for f in funcs])            # [0, 1, 2]
+
+from functools import partial
+def show(i): return i
+funcs = [partial(show, i) for i in range(3)]
+print("partial    :", [f() for f in funcs])
+
+def make(i):                                            # factory — প্রতিবার নতুন scope
+    return lambda: i
+funcs = [make(i) for i in range(3)]
+print("factory    :", [f() for f in funcs])
+
+# cell দেখা যায়
+bad = [lambda: i for i in range(3)]
+print("\nclosure cells একই?:", bad[0].__closure__[0] is bad[1].__closure__[0])
+print("cell_contents      :", bad[0].__closure__[0].cell_contents)</code></pre>
+
+  <div class="why">
+    <p><code>for i in range(3)</code>-এ <code>i</code> একটাই variable (comprehension-এর scope-এ) যেটা প্রতি iteration-এ rebind হয়। Lambda body-র <code>i</code> আসে enclosing scope থেকে — compile-time-এ "free variable" হিসেবে চিহ্নিত, runtime-এ cell থেকে read। Default argument define-time-এ evaluate হয় (আগের পেজের mutable default-এর একই নিয়ম — এখানে সেটাই কাজে লাগছে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Thread/async callback-এ loop variable নিয়ে একই সমস্যা কীভাবে হয়?</li>
+    <li>Decorator-এর ভেতরে loop থাকলে? (সবসময় factory বা <code>partial</code> ব্যবহার)</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q3 =============== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Function first-class object, <code>*args</code>/<code>**kwargs</code>, keyword-only ও positional-only parameter, closure</h2>
+  <div class="say">
+    <p>Python-এ function হলো object — variable-এ রাখা, argument হিসেবে পাঠানো, return করা, dict-এ রাখা যায়, তার attribute থাকে (<code>__name__</code>, <code>__doc__</code>, <code>__defaults__</code>, <code>__closure__</code>)। <code>*args</code> বাড়তি positional argument <b>tuple</b>-এ, <code>**kwargs</code> বাড়তি keyword argument <b>dict</b>-এ ধরে। Parameter-এর ক্রম: <code>positional-only /</code>, সাধারণ, <code>*args</code>, <code>keyword-only</code>, <code>**kwargs</code>। Closure হলো এমন function যা তার enclosing scope-এর variable মনে রাখে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def greet(name): return f"Hello, {name}"
+
+# ১) first-class
+f = greet                                  # নতুন নাম, একই object
+registry = {"hi": greet, "up": str.upper}  # dict-এ function
+print(f("Rahim"), "|", registry["up"]("abc"))
+print(greet.__name__, greet.__defaults__, type(greet).__name__)
+greet.calls = 0                            # function-এ attribute বসানো যায়
+print(greet.calls)
+
+def apply(fn, value): return fn(value)     # higher-order
+def make_multiplier(n):                    # function ফেরত
+    def mult(x): return x * n
+    return mult
+print(apply(make_multiplier(3), 7))
+
+# ২) *args / **kwargs
+def show(*args, **kwargs):
+    print("args:", args, "(type", type(args).__name__ + ")", "| kwargs:", kwargs)
+show(1, 2, 3, a=10, b=20)
+show(*[1, 2], **{"x": 9})                  # call-এ unpack
+
+# ৩) positional-only (/) এবং keyword-only (*)
+def f2(a, b, /, c, *, d, e=5):
+    return (a, b, c, d, e)
+print(f2(1, 2, 3, d=4))
+print(f2(1, 2, c=3, d=4))
+for bad in ("f2(a=1, b=2, c=3, d=4)", "f2(1, 2, 3, 4)"):
+    try:
+        eval(bad)
+    except TypeError as e:
+        print("TypeError:", e)
+
+# ৪) closure + nonlocal
+def counter():
+    count = 0
+    def inc():
+        nonlocal count                     # না দিলে UnboundLocalError
+        count += 1
+        return count
+    return inc
+c = counter()
+print(c(), c(), c())
+print("closure ভেতরে:", [cell.cell_contents for cell in c.__closure__])</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Parameter ধরন</th><th>Syntax</th><th>কীভাবে পাঠানো যায়</th><th>কেন ব্যবহার</th></tr>
+    <tr><td>Positional-only (3.8+)</td><td><code>def f(a, b, /)</code></td><td>শুধু position-এ</td><td>নাম API-র অংশ নয় (পরে rename করা যাবে); built-in-এর মতো</td></tr>
+    <tr><td>Normal</td><td><code>def f(a)</code></td><td>position বা keyword</td><td>ডিফল্ট</td></tr>
+    <tr><td>Keyword-only</td><td><code>def f(*, a)</code></td><td>শুধু <code>a=…</code></td><td>boolean flag পরিষ্কার: <code>f(x, verbose=True)</code></td></tr>
+    <tr><td>Var-positional</td><td><code>*args</code></td><td>বাড়তি positional → tuple</td><td>wrapper/decorator, variadic</td></tr>
+    <tr><td>Var-keyword</td><td><code>**kwargs</code></td><td>বাড়তি keyword → dict</td><td>pass-through, config</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>Closure কীভাবে কাজ করে:</b> Inner function-এ যে নামগুলো outer scope থেকে আসে সেগুলো <i>free variable</i>, compiler সেগুলোকে <b>cell object</b>-এ রাখে এবং function-এর <code>__closure__</code>-এ জমা থাকে। তাই <code>counter()</code> শেষ হলেও <code>count</code> বেঁচে থাকে। Rebinding করতে চাইলে <code>nonlocal</code> লাগে (নইলে Python <code>count</code>-কে local ধরে নেয়)। <code>global</code> module scope-এর জন্য। এটাই decorator, callback, memoization, partial application-এর ভিত্তি।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>args</code> একটি <b>tuple</b> (immutable) আর <code>kwargs</code> <b>dict</b> — ঘুরিয়ে বললে অনেকে ভুল করে। আর <code>*args</code> mutate করা যায় না, তবে তার ভেতরের mutable object (যেমন list) যায়। <code>def f(*args, x)</code>-এ <code>x</code> keyword-only; <code>f(1, 2, 3)</code> চালালে <code>x</code> missing error।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>global</code> আর <code>nonlocal</code> পার্থক্য? (LEGB rule: Local → Enclosing → Global → Built-in)</li>
+    <li>Closure বনাম class — state রাখার দুই উপায়, কখন কোনটা?</li>
+    <li>Decorator-এ <code>functools.wraps</code> কেন? (<code>__name__</code>, <code>__doc__</code> সংরক্ষণ — decorators পেজ দেখুন)</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q4 =============== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>self</code> কী? এটি কি keyword?</h2>
+  <div class="say">
+    <p><code>self</code> হলো instance method-এর <b>প্রথম parameter-এর নাম</b> — যে object-এর উপর method call হচ্ছে, Python সেটাকে স্বয়ংক্রিয়ভাবে ওই parameter-এ পাঠায়। এটি <b>keyword নয়</b>, শুধু শক্তিশালী convention (C++/Java-র <code>this</code>-এর মতো কিন্তু explicit)। অন্য নাম দিলেও চলে — করবেন না। <code>obj.method(x)</code> আসলে <code>Class.method(obj, x)</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Dog:
+    def __init__(this, name):          # 'this' দিলেও চলে — (convention ভাঙা, তবু বৈধ)
+        this.name = name
+    def speak(self):
+        return f"{self.name} says Woof"
+
+d = Dog("Rex")
+print(d.speak())
+print(Dog.speak(d))                    # d.speak() ঠিক এর সমতুল্য
+print(d.speak.__self__ is d, "| function:", d.speak.__func__.__name__)
+
+import keyword
+print("'self' keyword?", keyword.iskeyword("self"))
+
+# self ভুলে গেলে
+class Bad:
+    def hello():                       # self নেই!
+        return "hi"
+try:
+    Bad().hello()
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <div class="why">
+    <p><b>কেন explicit <code>self</code>?</b> "Explicit is better than implicit" (Zen)। Function ও method-এর মধ্যে মিল রাখে: class-এর ভেতরের function আসলে সাধারণ function; attribute access-এর সময় <b>descriptor protocol</b> (function-এর <code>__get__</code>) সেটাকে <i>bound method</i>-এ বদলে instance জুড়ে দেয়। তাই <code>Dog.speak</code> (class থেকে) হলো plain function, <code>d.speak</code> হলো bound method। Metaprogramming, decorator ও unbound call সহজ হয়।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note-এর "<code>self</code> is used to represent the class instance" ঠিক, কিন্তু "it connects attributes to arguments" ধরনের বাক্য বিভ্রান্তিকর। সঠিক: self = instance-এর reference; instance attribute <code>self.x</code> তৈরি/পড়ার মাধ্যম। আর classmethod-এ প্রথম parameter <code>cls</code> (class), <code>@staticmethod</code>-এ কোনোটাই নয়।</p>
+  </div>
+</section>
+
+<!-- =============== Q5 =============== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>__init__</code> কী? এটি কি memory allocate করে? (<code>__init__</code> বনাম <code>__new__</code>)</h2>
+  <div class="say">
+    <p><code>__init__</code> একটি <b>initializer</b> — object <i>ইতিমধ্যে তৈরি হওয়ার পরে</i> তার attribute-গুলো সেট করে, কিছু return করে না (<code>None</code> ছাড়া কিছু ফেরত দিলে <code>TypeError</code>)। Object <b>তৈরি</b> (memory allocate) করে <code>__new__</code> (class-level static-সদৃশ method, ফেরত দেয় নতুন instance)। <code>Class(...)</code> লিখলে প্রথমে <code>__new__(cls, ...)</code>, তারপর সেই instance-এর উপর <code>__init__(self, ...)</code> চলে।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Source note-এর ভুল:</b> "<code>__init__</code> is a constructor... used to allocate memory when a new object is created" — <b>ভুল</b>। Memory allocation করে <code>object.__new__</code> (C-তে, pymalloc দিয়ে)। <code>__init__</code> কেবল initialization। অনেকে এটিকে "constructor" বলে কিন্তু প্রযুক্তিগতভাবে constructor বলতে <code>__new__</code> + <code>__init__</code> মিলিতভাবে (বা <code>type.__call__</code>)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Demo:
+    def __new__(cls, *args, **kwargs):
+        print(f"1) __new__ চলল, cls={cls.__name__}, args={args}")
+        instance = super().__new__(cls)           # আসল allocation এখানে
+        return instance
+    def __init__(self, x):
+        print(f"2) __init__ চলল, self তৈরি-ই আছে; x={x}")
+        self.x = x
+
+d = Demo(10)
+print("ফলাফল:", d.x)
+
+# __new__ অন্য type ফেরত দিলে __init__ চলে না
+class Weird:
+    def __new__(cls):
+        return 42
+    def __init__(self):
+        print("এটি কখনও চলবে না")
+print(Weird(), type(Weird()).__name__)
+
+# কেন __new__ লাগে? ১) immutable subclass, ২) Singleton
+class PositiveInt(int):
+    def __new__(cls, value):
+        return super().__new__(cls, abs(value))   # int immutable → __init__ এ বদলানো যায় না
+print(PositiveInt(-7))
+
+class Singleton:
+    _inst = None
+    def __new__(cls):
+        if cls._inst is None:
+            cls._inst = super().__new__(cls)
+        return cls._inst
+print(Singleton() is Singleton())
+
+# __init__ কিছু return করলে
+class R:
+    def __init__(self): return 1
+try:
+    R()
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>__new__</code></th><th><code>__init__</code></th></tr>
+    <tr><td>কাজ</td><td>Object <b>তৈরি</b> করে ও ফেরত দেয়</td><td>তৈরি-হওয়া object <b>initialize</b> করে</td></tr>
+    <tr><td>প্রথম parameter</td><td><code>cls</code></td><td><code>self</code></td></tr>
+    <tr><td>Return</td><td>instance (বাধ্যতামূলক)</td><td><code>None</code></td></tr>
+    <tr><td>কখন চলে</td><td>আগে</td><td><code>__new__</code> যদি <code>cls</code>-এর instance ফেরত দেয় তবেই</td></tr>
+    <tr><td>কখন override</td><td>immutable subclass, singleton, object pool, metaclass</td><td>প্রায় সবসময়</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>আসলে <code>Demo(10)</code> = <code>type.__call__(Demo, 10)</code>, যা ভেতরে করে: <code>obj = Demo.__new__(Demo, 10)</code>; <code>if isinstance(obj, Demo): type(obj).__init__(obj, 10)</code>; <code>return obj</code>। <code>int</code>/<code>str</code>/<code>tuple</code> immutable — তাই value <code>__new__</code>-তেই ঠিক করতে হয়, <code>__init__</code>-এ অনেক দেরি। আরও সেরা: singleton-এর জন্য module-level instance বা decorator প্রায়ই সহজ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Python-এ constructor overloading কীভাবে? (default/keyword args বা <code>@classmethod</code> factory)</li>
+    <li><code>__del__</code> কী destructor? (finalizer — memory পেজ)</li>
+    <li>Dataclass-এ <code>__init__</code> কীভাবে তৈরি হয়? (code generation)</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q6 =============== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Instance method, Class method ও Static method — পার্থক্য কী?</h2>
+  <div class="say">
+    <p><b>Instance method</b> প্রথম argument <code>self</code> (instance) পায় — instance ও class উভয় data-তে পৌঁছাতে পারে। <b>Class method</b> (<code>@classmethod</code>) পায় <code>cls</code> (class নিজে, subclass থেকে call করলে subclass) — class-level state বা <b>alternative constructor/factory</b>-এর জন্য। <b>Static method</b> (<code>@staticmethod</code>) কিছুই পায় না — class-এর namespace-এ রাখা সাধারণ function, utility হিসেবে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Employee:
+    company = "Acme"                    # class variable
+    count = 0
+
+    def __init__(self, name, salary):
+        self.name, self.salary = name, salary
+        Employee.count += 1
+
+    def raise_pay(self, pct):           # instance method — instance state
+        self.salary *= 1 + pct / 100
+        return self.salary
+
+    @classmethod
+    def from_string(cls, s):            # factory / alternative constructor
+        name, salary = s.split("-")
+        return cls(name, int(salary))   # cls — subclass-friendly!
+
+    @classmethod
+    def total(cls):                     # class state
+        return cls.count
+
+    @staticmethod
+    def is_valid_salary(x):             # না self, না cls — pure utility
+        return x > 0
+
+class Manager(Employee):
+    pass
+
+e = Employee("Rahim", 1000)
+m = Manager.from_string("Karim-2000")   # cls = Manager !
+print(type(m).__name__, m.name, m.salary)
+print(Employee.total(), Employee.is_valid_salary(-5), e.is_valid_salary(10))
+print(e.raise_pay(10))
+
+# কীভাবে call করা যায়
+print(Employee.raise_pay(e, 50))        # class থেকে — নিজে instance পাঠাতে হয়
+try:
+    Employee.raise_pay(10)              # 10 নিজেই self হয়ে গেল, pct বাকি
+except TypeError as ex:
+    print("TypeError:", ex)</code></pre>
+
+  <div class="widget" id="mbw">
+    <p><b>Method Binding Explorer:</b> method-এর ধরন ও call করার ধরন বেছে নিন। দেখুন প্রথম argument হিসেবে কী যাচ্ছে (বা কেন error)। <code>class Base: ...</code>, <code>class Sub(Base): ...</code>, <code>obj = Sub()</code>।</p>
+    <div class="row"><b>Method ধরন:</b>
+      <select id="mbwType"><option value="inst">instance method: def m(self)</option><option value="cls">@classmethod: def m(cls)</option><option value="stat">@staticmethod: def m()</option></select>
+      <b>Call:</b>
+      <select id="mbwCall"><option value="obj">obj.m()</option><option value="cls">Sub.m()</option><option value="clsobj">Sub.m(obj)</option></select>
+      <button class="primary" id="mbwRun">Call করুন</button>
+    </div>
+    <div class="stage" id="mbwStage"></div>
+    <div class="log" id="mbwLog">Call করুন চাপুন…</div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Instance method</th><th>Class method</th><th>Static method</th></tr>
+    <tr><td>Decorator</td><td>—</td><td><code>@classmethod</code></td><td><code>@staticmethod</code></td></tr>
+    <tr><td>প্রথম arg</td><td><code>self</code></td><td><code>cls</code></td><td>নেই</td></tr>
+    <tr><td>Instance data</td><td>পায়</td><td>পায় না</td><td>পায় না</td></tr>
+    <tr><td>Class data</td><td>পায় (<code>self.__class__</code>/নাম দিয়ে)</td><td>পায়</td><td>নাম ধরে পাওয়া যায়, তবে coupling</td></tr>
+    <tr><td>Subclass-aware</td><td>হ্যাঁ</td><td>হ্যাঁ (<code>cls</code>)</td><td>না</td></tr>
+    <tr><td>ব্যবহার</td><td>বেশিরভাগ behaviour</td><td>factory, registry, class config</td><td>helper/utility</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>কীভাবে:</b> তিনটিই <b>descriptor</b>। <code>function.__get__</code> bound method (self জুড়ে) বানায়, <code>classmethod.__get__</code> class-কে জুড়ে বানায়, <code>staticmethod.__get__</code> আসল function-টাই ফেরত দেয়। <b>Factory-তে <code>cls(...)</code> কেন, <code>Employee(...)</code> নয়?</b> কারণ <code>Manager.from_string</code> তখন <code>Manager</code>-ই বানায় — inheritance সঠিক থাকে।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note-এর "class method <i>can access only</i> class-level variables" — মোটামুটি ঠিক (instance নেই, তাই instance variable সরাসরি নয়), কিন্তু "instance method can access both" ঠিক হলেও instance method ও <code>self.__class__</code> দিয়ে class variable পড়ে। আরেকটি বিভ্রান্তি: Java-র static method-এর সাথে Python <code>@staticmethod</code>-এর পার্থক্য — Python-এ এটি শুধু namespacing, প্রায়ই module-level function-ই ভালো।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Singleton/Factory/Registry pattern-এ <code>@classmethod</code> কীভাবে লাগে?</li>
+    <li><code>@property</code> কোথায় পড়ে? (descriptor — attribute-এর মতো দেখতে method; validation/computed value)</li>
+    <li><code>@staticmethod</code> ও module-level function — কোনটি কখন?</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q7 =============== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Class variable বনাম Instance variable ও attribute lookup order</h2>
+  <div class="say">
+    <p><b>Class variable</b> class-এ define হয়, সব instance share করে। <b>Instance variable</b> <code>self.x = …</code> দিয়ে instance-এর <code>__dict__</code>-এ থাকে, প্রত্যেকের আলাদা। <code>obj.x</code> পড়লে Python আগে instance → তারপর class → তারপর parent class (MRO ক্রমে) খোঁজে। <b>পড়া</b> shared-কে দেখতে পায়, কিন্তু <b>লেখা (<code>obj.x = …</code>)</b> সবসময় instance-এ নতুন attribute বানায় (class-টা অক্ষত)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Counter:
+    total = 0             # class variable (immutable)
+    tags = []             # class variable (mutable!) — trap
+
+    def __init__(self):
+        self.mine = 0
+
+a, b = Counter(), Counter()
+a.total += 1                           # a.total = a.total + 1 → instance-এ নতুন attribute!
+print("a.total:", a.total, "| b.total:", b.total, "| Counter.total:", Counter.total)
+print("a.__dict__:", a.__dict__)       # 'total' এখন instance-এ
+
+a.tags.append("x")                     # mutate — class-এর list-ই বদলাল
+print("b.tags:", b.tags, "| Counter.tags:", Counter.tags)
+
+Counter.total = 100                    # class-এ বদলালে
+print("b.total:", b.total, "| a.total (instance shadow):", a.total)
+
+# সঠিক: instance state __init__-এ
+class Safe:
+    def __init__(self):
+        self.tags = []                 # প্রতি instance-এ আলাদা list
+x, y = Safe(), Safe()
+x.tags.append(1)
+print("Safe:", x.tags, y.tags)
+
+# class-level counter ঠিকভাবে বাড়ানো
+class C:
+    n = 0
+    def __init__(self): C.n += 1       # type(self).n += 1 ও চলে (subclass-aware)
+C(); C()
+print("C.n =", C.n)</code></pre>
+
+  <div class="widget" id="alw">
+    <p><b>Attribute Lookup Visualizer:</b> <code>class Animal</code> ← <code>class Dog(Animal)</code> ← <code>rex = Dog()</code>। একটি attribute বেছে নিন, দেখুন Python কোন ক্রমে কোথায় খুঁজছে। Checkbox দিয়ে instance বা class-এর data বদলে আবার চেষ্টা করুন।</p>
+    <div class="row">
+      <b>rex.</b>
+      <select id="alwAttr">
+        <option>name</option><option>sound</option><option>speak</option><option>legs</option><option>kind</option><option>wings</option>
+      </select>
+      <button class="primary" id="alwRun">Lookup</button>
+      <label><input type="checkbox" id="alwInst"> rex.sound = "ruff" (instance-এ)</label>
+      <label><input type="checkbox" id="alwOver" checked> Dog.sound = "Woof" (override)</label>
+      <label><input type="checkbox" id="alwGA"> Animal.__getattr__ আছে</label>
+    </div>
+    <div class="stage" id="alwStage"></div>
+    <div class="log" id="alwLog">Lookup চাপুন…</div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধাপ</th><th>কোথায় দেখে</th><th>নোট</th></tr>
+    <tr><td>১</td><td><code>type(obj).__mro__</code>-এ <b>data descriptor</b> (<code>property</code>, <code>__set__</code> আছে)</td><td>instance dict-এর চেয়ে অগ্রাধিকার</td></tr>
+    <tr><td>২</td><td><code>obj.__dict__</code></td><td>instance attribute</td></tr>
+    <tr><td>৩</td><td>MRO-র class-গুলো (Dog → Animal → object)</td><td>function হলে bound method</td></tr>
+    <tr><td>৪</td><td><code>__getattr__</code> (শেষ ভরসা)</td><td>না থাকলে <code>AttributeError</code></td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"<code>self.count += 1</code> class variable বাড়াবে" — ভুল! এটি <code>self.count = self.count + 1</code>; ডান দিকে class থেকে পড়ে, বাঁ দিকে <b>instance-এ</b> লেখে। ফলে প্রথম <code>+=</code>-এ instance-এ shadow তৈরি হয়। Class counter বাড়াতে <code>Class.count += 1</code> লিখুন। আর mutable class variable (<code>[]</code>, <code>{}</code>) সব instance share করে — আগের পেজের mutable default-এর ভাই।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__slots__</code> থাকলে <code>__dict__</code> থাকে না — তখন lookup কেমন?</li>
+    <li><code>__getattr__</code> বনাম <code>__getattribute__</code>? (প্রথমটি কেবল না পেলে; দ্বিতীয়টি প্রতিটি access-এ)</li>
+    <li>MRO কী ও multiple inheritance-এ কীভাবে নির্ধারিত? (C3 linearization — Advanced OOP পেজে)</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q8 =============== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Name Mangling কী? Single ও double underscore convention</h2>
+  <div class="say">
+    <p>Class body-র ভেতরে <code>__x</code> (দুই leading underscore, শেষে দুই underscore <i>নয়</i>) লিখলে Python তা স্বয়ংক্রিয়ভাবে <code>_ClassName__x</code> নামে বদলে দেয়। <b>আসল উদ্দেশ্য:</b> subclass-এ ঘটনাক্রমে একই নামের attribute বানালে parent-এর internal attribute যেন <b>accidentally override না হয়</b>। এটি <b>access control/security নয়</b> — <code>obj._ClassName__x</code> লিখে বাইরে থেকে এখনও পাওয়া যায়।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Source note-এর ভুল:</b> "name mangling helps to access the class variables from outside the class" — <b>উল্টো ও ভুল</b>। Mangling বাইরে থেকে access <i>কঠিন/অসুবিধাজনক</i> করে (নাম বদলে) এবং subclass-এর সাথে নামের সংঘর্ষ ঠেকায়। এটি Java-র <code>private</code> নয়। Python-এর দর্শন: "we are all consenting adults" — convention দিয়ে বোঝানো হয়, force দিয়ে নয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Base:
+    def __init__(self):
+        self.public = 1
+        self._protected = 2          # convention: internal, subclass/ভেতরের ব্যবহারের জন্য
+        self.__private = 3           # mangled → _Base__private
+    def reveal(self):
+        return self.__private
+
+class Child(Base):
+    def __init__(self):
+        super().__init__()
+        self.__private = "child-এর নিজস্ব"     # mangled → _Child__private (সংঘর্ষ নেই!)
+
+c = Child()
+print("Base.reveal():", c.reveal())            # 3 — parent-এর অক্ষত
+print("keys:", [k for k in vars(c)])
+print("সরাসরি:", c._Base__private, "|", c._Child__private)
+
+try:
+    c.__private
+except AttributeError as e:
+    print("AttributeError:", e)
+
+# dunder নাম (শেষেও __) mangle হয় না
+class D:
+    def __init__(self): self.__magic__ = 1
+print("dunder:", vars(D()))
+
+# name mangling ছাড়া হলে কী হতো?
+class B2:
+    def __init__(self): self._v = "base"
+    def show(self): return self._v
+class C2(B2):
+    def __init__(self):
+        super().__init__()
+        self._v = "child"         # accidentally override!
+print("সংঘর্ষ:", C2().show())</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>নাম</th><th>অর্থ</th><th>Interpreter-এর আচরণ</th></tr>
+    <tr><td><code>name</code></td><td>public</td><td>কিছু না</td></tr>
+    <tr><td><code>_name</code></td><td>"internal, বাইরে ব্যবহার করবেন না" (PEP 8)</td><td>শুধু convention; <code>from m import *</code> এটি import করে না (<code>__all__</code> না থাকলে)</td></tr>
+    <tr><td><code>__name</code></td><td>class-private: subclass-এর সাথে সংঘর্ষ এড়াতে</td><td>name mangling → <code>_Class__name</code></td></tr>
+    <tr><td><code>__name__</code></td><td>special (dunder) method/attribute — নিজে বানাবেন না</td><td>কোনো mangling নয়; protocol-এর অংশ</td></tr>
+    <tr><td><code>name_</code></td><td>keyword-এর সাথে সংঘর্ষ এড়াতে (<code>class_</code>)</td><td>কিছু না</td></tr>
+    <tr><td><code>_</code></td><td>"ফেলে দেওয়া মান" / REPL-এর শেষ ফল / i18n <code>_()</code></td><td>—</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Compile-time-এ ঘটে: class body-র ভেতরের যেকোনো <code>__x</code> identifier (attribute, method, parameter) <code>_Class__x</code> হয় (class name-এর leading underscore বাদ দিয়ে)। Class-এর বাইরে লিখলে mangling হয় না। এই কারণে <code>setattr(obj, "__x", …)</code> বা string key-তে mangle হয় না — আর method override-এর বিরুদ্ধে সুরক্ষা দেওয়াই এর মূল use-case (mixin/framework class)। বেশিরভাগ ক্ষেত্রে <code>_single</code> underscore-ই যথেষ্ট ও পছন্দনীয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Python-এ true private আছে কি? (না; <code>__slots__</code>/closure/C extension দিয়ে কিছুটা লুকানো যায়)</li>
+    <li>Mangling কেন framework/library-তে দেখা যায়, application code-এ কম?</li>
+    <li><code>@property</code> + <code>_x</code> দিয়ে encapsulation কীভাবে?</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q9 =============== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Monkey Patching কী? কখন ব্যবহার করবেন, ঝুঁকি কী?</h2>
+  <div class="say">
+    <p><b>Monkey patching</b> হলো <b>runtime-এ</b> কোনো class, module বা object-এর attribute/method বদলে দেওয়া বা যোগ করা — মূল source পরিবর্তন না করে। Python dynamic বলে সহজ: <code>Dog.bark = new_bark</code>। বাস্তব ব্যবহার: <b>test-এ mock/stub</b> (<code>unittest.mock.patch</code>, pytest <code>monkeypatch</code>), তৃতীয় পক্ষ library-র <b>hot-fix</b>, <code>gevent.monkey.patch_all()</code>-এর মতো compatibility। ঝুঁকি: global প্রভাব, hidden coupling, version upgrade-এ ভাঙা, debug কঠিন।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import types
+
+# উদাহরণ ১ — class method patch
+class Dog:
+    def bark(self):
+        return "Woof!"
+
+dog = Dog()
+print(dog.bark())
+
+def new_bark(self):
+    return "Meow!"
+
+Dog.bark = new_bark                  # class-এ — আগে-তৈরি instance-ও প্রভাবিত
+print(dog.bark(), "|", Dog().bark())
+
+# শুধু একটি instance patch (class অক্ষত) — self নিজে বাঁধতে হয়
+other = Dog.__new__(Dog)
+other.bark = types.MethodType(lambda self: "Quack!", other)
+print(other.bark(), "|", Dog().bark())
+
+# উদাহরণ ২ — module function patch (math_module simulate)
+math_module = types.ModuleType("math_module")
+exec("def add(a, b):\n    return a + b", math_module.__dict__)
+print(math_module.add(2, 3))
+math_module.add = lambda a, b: a - b
+print(math_module.add(2, 3))         # যেখানেই math_module.add ডাকা হয়, সেখানেই বদলে গেছে
+
+# ⚠️ from-import করলে নামের আলাদা binding থাকে — module patch করলে সেটা দেখা যায় না!
+import sys
+shapes = types.ModuleType("shapes")
+exec("def area(w, h):\n    return w * h", shapes.__dict__)
+sys.modules["shapes"] = shapes
+from shapes import area as area_copy          # এই নামটি আলাদা binding
+shapes.area = lambda w, h: "patched"
+print("shapes.area  :", shapes.area(2, 3))
+print("area_copy    :", area_copy(2, 3), "← আগের function-ই চলছে")
+</code></pre>
+
+  <h3>Test-এ নিরাপদ patching (restore হয়)</h3>
+<pre><code class="language-python" data-run>import time
+from unittest import mock
+
+def slow_greeting():
+    time.sleep(2)                    # test-এ ২ সেকেন্ড অপেক্ষা চাই না
+    return "done"
+
+real_sleep = time.sleep
+with mock.patch("time.sleep") as fake_sleep:     # বেরোলেই আগের অবস্থায়
+    print(slow_greeting(), "| sleep ডাকা হয়েছে:", fake_sleep.call_count, "বার")
+
+print("sleep restore হয়েছে?", time.sleep is real_sleep)
+
+class Payment:
+    def charge(self): return "REAL CHARGE!"
+
+with mock.patch.object(Payment, "charge", return_value="fake ok"):
+    print(Payment().charge())
+print(Payment().charge())            # scope শেষ → আসল</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>ব্যবহার</th><th>ঝুঁকি / সতর্কতা</th></tr>
+    <tr><td>Unit test mock (<code>patch</code>)</td><td>"যেখানে ব্যবহার হচ্ছে সেখানে patch করুন" (<code>mod.func</code> — যেখানে import হয়েছে, যেখানে define নয়)</td></tr>
+    <tr><td>Third-party bug hot-fix</td><td>Library upgrade-এ ভেঙে যেতে পারে; upstream-এ PR দিন, patch-এর সাথে version pin ও comment রাখুন</td></tr>
+    <tr><td>Library compat (gevent, eventlet, newrelic instrument)</td><td>Global side-effect; import order-সংবেদী</td></tr>
+    <tr><td>Production hacking</td><td>অন্য কেউ বোঝে না; static analyzer/IDE ধরতে পারে না; thread-safety নেই (global mutation)</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Class attribute dict মূলত একটা mutable <code>dict</code> (<code>Dog.__dict__</code> — আসলে mappingproxy, তবে <code>setattr</code> চলে); method lookup প্রতিবার runtime-এ হয়, তাই বদলালে সব instance সাথে সাথে নতুনটা দেখে। Built-in type (<code>str</code>, <code>list</code>) patch করা যায় না (C-defined; <code>TypeError: cannot set ... attribute of immutable type</code>) — ইচ্ছা করেই; <code>forbiddenfruit</code> জাতীয় hack আছে, কিন্তু এড়িয়ে চলুন।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Monkey patching = bad practice" একপেশে উত্তর। Interview-এ বলুন: <b>test-এ অপরিহার্য, production-এ শেষ উপায়</b>। বিকল্প: subclass/composition, dependency injection, wrapper/adapter, decorator, config hook। আর patch করার সময় <i>scope</i> সীমিত রাখুন (context manager) এবং আগের মান restore করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>mock.patch</code> কোথায় patch করতে হয়, কেন "where it's used, not where it's defined"?</li>
+    <li>Monkey patch ও decorator/subclass override-এর পার্থক্য?</li>
+    <li>Multi-thread/async code-এ patch করলে কী সমস্যা?</li>
+  </ul></div>
+</section>
+
+<!-- =============== Q10 =============== -->
+<section class="qa" data-level="mid">
+  <h2><code>pass</code> statement-এর উদ্দেশ্য কী?</h2>
+  <div class="say">
+    <p><code>pass</code> একটি <b>null operation</b> — কিছুই করে না। যেখানে syntax-গতভাবে একটি statement লাগে কিন্তু কোনো কাজ করার নেই (খালি function/class/<code>if</code>/<code>except</code> body), সেখানে placeholder হিসেবে বসে। Python blank block অনুমোদন করে না, তাই <code>pass</code> দরকার।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def todo():          # এখন implement করছি না
+    pass
+
+class MarkerError(Exception):    # শুধু নামের জন্য class
+    pass
+
+for i in range(3):
+    if i == 1:
+        pass                     # পরে কিছু লিখব
+    else:
+        print("i =", i)
+
+# বিকল্প placeholder: ... (Ellipsis) এবং docstring
+def stub1(): ...
+def stub2():
+    """শুধু docstring দিলেও body বৈধ"""
+
+# ⚠️ except: pass — error গিলে ফেলা
+try:
+    int("abc")
+except ValueError:
+    pass                         # নীরবে ignore! লগ করুন
+print("দেখে বোঝা যায় না কিছু ভুল হয়েছিল")
+
+# unfinished feature-এ NotImplementedError বেশি নিরাপদ
+def not_ready():
+    raise NotImplementedError("এটি এখনও বানানো হয়নি")
+try:
+    not_ready()
+except NotImplementedError as e:
+    print("NotImplementedError:", e)</code></pre>
+
+  <div class="tip">
+    <p><code>pass</code> vs <code>continue</code> vs <code>break</code>: <code>pass</code> কিছুই করে না (loop চলতে থাকে, নিচের statement-ও চলে); <code>continue</code> বাকি body ছেড়ে পরের iteration-এ যায়; <code>break</code> loop ছাড়ে। আর <code>except: pass</code> একটি code smell — অন্তত <code>logging.exception</code> বা নির্দিষ্ট exception ধরুন।</p>
+  </div>
+</section>
+
+<!-- =============== Q11 =============== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Composition বনাম Inheritance — পার্থক্য ও কখন কোনটা?</h2>
+  <div class="say">
+    <p><b>Inheritance</b> = <i>is-a</i> সম্পর্ক (<code>Dog</code> is an <code>Animal</code>); subclass parent-এর implementation উত্তরাধিকার পায়, কিন্তু tight coupling। <b>Composition</b> = <i>has-a</i> সম্পর্ক (<code>Car</code> has an <code>Engine</code>); object অন্য object ধরে রেখে কাজ <b>delegate</b> করে, ফলে loose coupling, runtime-এ বদল সহজ, test সহজ। নীতি: <b>"Favor composition over inheritance"</b> (GoF) — inheritance শুধু সত্যিকারের is-a ও <i>Liskov substitution</i> মানলে।</p>
+  </div>
+
+  <pre class="mermaid">
+classDiagram
+  direction LR
+  class Animal {
+    +name
+    +speak()
+  }
+  class Dog {
+    +speak()
+  }
+  class Cat {
+    +speak()
+  }
+  Animal &lt;|-- Dog : is-a
+  Animal &lt;|-- Cat : is-a
+  class Car {
+    +engine
+    +start()
+  }
+  class Engine {
+    +start()
+  }
+  class ElectricMotor {
+    +start()
+  }
+  Car o-- Engine : has-a
+  Engine &lt;|-- ElectricMotor
+  </pre>
+
+<pre><code class="language-python" data-run># ❌ Inheritance-এর অপব্যবহার: Stack is-a list? না!
+class BadStack(list):
+    def push(self, x): self.append(x)
+    def pop_top(self): return self.pop()
+
+s = BadStack()
+s.push(1); s.push(2)
+s.insert(0, 99)                     # stack-এ এটা বৈধ নয়, কিন্তু list-এর সব method leak হলো!
+print("BadStack:", s)
+
+# ✅ Composition: শুধু যা দরকার, তাই expose
+class Stack:
+    def __init__(self):
+        self._items = []            # has-a list
+    def push(self, x): self._items.append(x)
+    def pop(self):
+        if not self._items:
+            raise IndexError("empty stack")
+        return self._items.pop()
+    def __len__(self): return len(self._items)
+
+st = Stack(); st.push(1); st.push(2)
+print("Stack pop:", st.pop(), "| len:", len(st), "| insert আছে?", hasattr(st, "insert"))
+
+# ✅ Composition + dependency injection: runtime-এ আচরণ বদল, test সহজ
+class FakeEngine:
+    def start(self): return "silent start (fake)"
+class PetrolEngine:
+    def start(self): return "vroom"
+class ElectricEngine:
+    def start(self): return "whirr"
+
+class Car:
+    def __init__(self, engine):
+        self.engine = engine        # has-a, inject করা
+    def start(self):
+        return f"Car: {self.engine.start()}"
+
+print(Car(PetrolEngine()).start())
+print(Car(ElectricEngine()).start())
+print(Car(FakeEngine()).start())    # test-এ সহজে mock
+
+# Inheritance-এর "fragile base class" সমস্যা
+class Base:
+    def add_all(self, items):
+        for i in items: self.add(i)
+    def add(self, i): self.count = getattr(self, "count", 0) + 1
+
+class Counting(Base):
+    def add_all(self, items):
+        super().add_all(items)      # add_all ভেতরে self.add() ডাকে
+        self.count += len(items)    # ❌ double count — parent-এর internal detail জানতে হচ্ছে
+c = Counting(); c.add_all([1, 2, 3])
+print("expected 3, got", c.count)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Inheritance</th><th>Composition</th></tr>
+    <tr><td>সম্পর্ক</td><td>is-a</td><td>has-a</td></tr>
+    <tr><td>Coupling</td><td>tight (parent বদলালে child ভাঙতে পারে)</td><td>loose (interface-নির্ভর)</td></tr>
+    <tr><td>Reuse</td><td>compile-time (class hierarchy)</td><td>runtime (object সাজানো)</td></tr>
+    <tr><td>Testability</td><td>কঠিন (বাবা-মা টেনে আনে)</td><td>সহজ (fake inject)</td></tr>
+    <tr><td>Multiple behavior</td><td>diamond/MRO জটিলতা</td><td>একাধিক component সহজে</td></tr>
+    <tr><td>উপযুক্ত</td><td>সত্যিকারের "is-a", polymorphism, framework base (<code>Exception</code>, ABC)</td><td>বেশিরভাগ business logic, policy/strategy swap</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>কেন inheritance ঝুঁকিপূর্ণ?</b> Subclass parent-এর <i>implementation detail</i>-এর উপর নির্ভর করে (fragile base class) — parent যেভাবে নিজের method internally ডাকে সেটা বদলালে child ভাঙে। Python-এ multiple inheritance যোগ হলে MRO জটিল হয়। <b>Inheritance কখন ঠিক:</b> Exception hierarchy, ABC/Protocol-ভিত্তিক interface, framework-এর designed extension point (Django <code>Model</code>/<code>View</code>), mixin (ছোট, state-less)। Python-এ <i>duck typing</i> ও <code>Protocol</code> থাকায় interface পেতে inheritance জরুরি নয়।</p>
+  </div>
+
+  <div class="trap">
+    <p>Interview-এ "composition সবসময় ভালো" বলবেন না — বলুন "default হিসেবে composition; inheritance কেবল সত্যিকারের is-a ও substitutability থাকলে।" <code>class Stack(list)</code>, <code>class Logger(dict)</code> — এই ধরনের "reuse-এর জন্য inherit" হলো anti-pattern। Mixin ও <code>__getattr__</code>-ভিত্তিক delegation দুটোই composition-ঘেঁষা কৌশল।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Delegation কীভাবে লিখবেন? (<code>__getattr__</code> দিয়ে inner object-এ forward — সতর্কতা: infinite recursion)</li>
+    <li>Strategy/Decorator pattern কি composition? (হ্যাঁ)</li>
+    <li>Mixin কী ও কখন inheritance সঠিক?</li>
+    <li>LSP (Liskov Substitution) কী? (subclass-কে parent-এর জায়গায় বসালে program-এর সঠিকতা অক্ষুণ্ণ থাকবে)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>fs = [lambda: i for i in range(3)]; print([f() for f in fs])</code> কী ছাপে?</p>
+  <ul>
+    <li><code>[0, 1, 2]</code></li>
+    <li data-correct><code>[2, 2, 2]</code></li>
+    <li><code>[3, 3, 3]</code></li>
+    <li><code>NameError</code></li>
+  </ul>
+  <div class="explain">Late binding: সব lambda একই <code>i</code> cell দেখে; loop শেষে <code>i = 2</code>। সমাধান <code>lambda i=i: i</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) নিচের code-এর output কী?</p>
+<pre><code class="language-python">class A:
+    n = 0
+    def inc(self): self.n += 1
+a, b = A(), A()
+a.inc(); a.inc()
+print(a.n, b.n, A.n)</code></pre>
+  <ul>
+    <li><code>2 2 2</code></li>
+    <li data-correct><code>2 0 0</code></li>
+    <li><code>2 0 2</code></li>
+    <li><code>0 0 2</code></li>
+  </ul>
+  <div class="explain"><code>self.n += 1</code> = <code>self.n = self.n + 1</code>: পড়ে class-এর 0, লেখে instance-এ। প্রথম call-এই <code>a</code>-তে instance attribute তৈরি; <code>b</code> ও <code>A</code> অপরিবর্তিত।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>Demo()</code> call করলে কোন ক্রমে কী চলে?</p>
+  <ul>
+    <li><code>__init__</code> তারপর <code>__new__</code></li>
+    <li><code>__init__</code> একাই memory allocate করে, <code>__new__</code> ঐচ্ছিক</li>
+    <li data-correct><code>__new__</code> (object তৈরি) তারপর <code>__init__</code> (initialize)</li>
+    <li>শুধু <code>__init__</code> চলে</li>
+  </ul>
+  <div class="explain"><code>type.__call__</code> আগে <code>__new__</code> ডাকে; ফলাফল class-এর instance হলে তবেই <code>__init__</code>। Source-এর "init allocates memory" ভুল।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>class P: def __init__(self): self.__x = 1</code> — বাইরে থেকে <code>P().__x</code> লিখলে কী হয়, আর mangling-এর আসল উদ্দেশ্য কী?</p>
+  <ul>
+    <li>কাজ করে; উদ্দেশ্য বাইরে থেকে access দেওয়া</li>
+    <li data-correct><code>AttributeError</code>; উদ্দেশ্য subclass-এ ঘটনাক্রমে override ঠেকানো (access সম্পূর্ণ বন্ধ নয় — <code>_P__x</code> কাজ করে)</li>
+    <li><code>AttributeError</code>; উদ্দেশ্য সম্পূর্ণ security</li>
+    <li><code>SyntaxError</code></li>
+  </ul>
+  <div class="explain">নাম <code>_P__x</code> হয়ে যায়। এটি সুরক্ষা নয় — নামের সংঘর্ষ এড়ানো।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>@classmethod def create(cls): return cls()</code> — <code>class Sub(Base): pass</code>; <code>Sub.create()</code> কোন class-এর object ফেরত দেয়?</p>
+  <ul>
+    <li><code>Base</code></li>
+    <li data-correct><code>Sub</code></li>
+    <li><code>type</code></li>
+    <li>error</li>
+  </ul>
+  <div class="explain"><code>cls</code> হলো যে class-এ call করা হয়েছে — তাই factory subclass-friendly। Hard-coded <code>Base()</code> লিখলে সবসময় Base হতো।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>service.py</code>-তে <code>from emails import send_email</code> আছে এবং <code>service.notify()</code> সেই <code>send_email</code>-কে ডাকে। Test-এ আসল email বন্ধ করতে সঠিক patch target কোনটি?</p>
+  <ul>
+    <li><code>mock.patch("emails.send_email")</code></li>
+    <li data-correct><code>mock.patch("service.send_email")</code></li>
+    <li><code>mock.patch("builtins.send_email")</code></li>
+    <li><code>mock.patch("service.notify.send_email")</code></li>
+  </ul>
+  <div class="explain"><code>from emails import send_email</code> করলে <code>service</code> module-এর namespace-এ আলাদা একটি binding তৈরি হয়। <code>notify()</code> সেই binding দিয়ে lookup করে, তাই <b>যেখানে name ব্যবহার হচ্ছে সেখানে</b> patch করতে হবে। <code>emails.send_email</code> patch করলে <code>service</code>-এর পুরোনো reference অক্ষত থেকে যায়।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Lambda-র সীমা?</div><div class="b">একটিমাত্র expression; statement/assignment/annotation নেই; নাম <code>&lt;lambda&gt;</code>। বহু-লাইনের কাজে <code>def</code>।</div></div>
+  <div class="fcard"><div class="f">Late binding trap-এর সমাধান?</div><div class="b"><code>lambda i=i: i</code> (default arg), <code>functools.partial</code>, বা factory function।</div></div>
+  <div class="fcard"><div class="f"><code>self</code> কি keyword?</div><div class="b">না — শুধু convention। প্রথম parameter-এর নাম; <code>obj.m()</code> = <code>Class.m(obj)</code>।</div></div>
+  <div class="fcard"><div class="f"><code>__new__</code> vs <code>__init__</code>?</div><div class="b"><code>__new__</code> object তৈরি করে (cls, instance ফেরত); <code>__init__</code> তৈরি-হওয়া object initialize করে (self, None ফেরত)।</div></div>
+  <div class="fcard"><div class="f">classmethod কখন?</div><div class="b">Alternative constructor/factory (<code>cls(...)</code> — subclass-friendly), class-level state/registry।</div></div>
+  <div class="fcard"><div class="f">staticmethod কী?</div><div class="b">self/cls ছাড়া, class namespace-এ থাকা utility function। প্রায়ই module-level function-ই ভালো।</div></div>
+  <div class="fcard"><div class="f">Name mangling কী করে?</div><div class="b"><code>__x</code> → <code>_Class__x</code>। উদ্দেশ্য: subclass-এ accidental override ঠেকানো; access control নয়।</div></div>
+  <div class="fcard"><div class="f"><code>self.n += 1</code> class var বাড়ায়?</div><div class="b">না — পড়ে class থেকে, লেখে instance-এ (shadow)। <code>ClassName.n += 1</code> লিখুন।</div></div>
+  <div class="fcard"><div class="f">Monkey patching কেন ঝুঁকিপূর্ণ?</div><div class="b">Global runtime mutation; hidden coupling; upgrade-এ ভাঙে; test-এ <code>mock.patch</code> ব্যবহার করুন (auto-restore)।</div></div>
+  <div class="fcard"><div class="f">Composition কখন inheritance-এর চেয়ে ভালো?</div><div class="b">যখন সম্পর্ক has-a, reuse চাই কিন্তু coupling নয়, runtime-এ আচরণ বদল/test-এ fake inject চাই। Inheritance শুধু সত্যিকারের is-a + LSP-তে।</div></div>
+  <div class="fcard"><div class="f">Parameter-এর ক্রম?</div><div class="b"><code>def f(pos_only, /, normal, *args, kw_only, **kwargs)</code></div></div>
+  <div class="fcard"><div class="f"><code>nonlocal</code> কেন?</div><div class="b">Inner function-এ enclosing scope-এর variable rebind করতে; না দিলে সেটি local ধরা হয় (UnboundLocalError)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Function ও class — দুটোই first-class object। <code>*args</code> = tuple, <code>**kwargs</code> = dict।</li>
+  <li>Lambda = একটি expression; <code>sorted(key=…)</code>-এ চমৎকার, বড় logic-এ <code>def</code>। loop-এ late binding → <code>i=i</code>।</li>
+  <li><code>self</code> keyword নয়; <code>obj.m(x)</code> ≡ <code>Class.m(obj, x)</code>; function descriptor বানায় bound method।</li>
+  <li><code>__new__</code> allocate/তৈরি → <code>__init__</code> initialize। Immutable subclass/Singleton → <code>__new__</code>।</li>
+  <li>instance method (self) · <code>@classmethod</code> (cls, factory) · <code>@staticmethod</code> (utility)।</li>
+  <li>Lookup: data descriptor → <code>obj.__dict__</code> → class MRO → <code>__getattr__</code>। <code>self.x += 1</code> shadow বানায়।</li>
+  <li><code>_x</code> = internal convention; <code>__x</code> = mangled (<code>_C__x</code>) override ঠেকাতে; <code>__x__</code> = special।</li>
+  <li>Monkey patch = runtime বদল; test-এ <code>mock.patch</code> (use-site-এ); production-এ শেষ উপায়।</li>
+  <li><code>pass</code> = null statement; <code>except: pass</code> এড়ান; <code>...</code> ও <code>NotImplementedError</code> বিকল্প।</li>
+  <li>Composition (has-a, DI, loose) default; inheritance শুধু is-a + LSP; <code>class Stack(list)</code> anti-pattern।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=function(i){return document.getElementById(i);};
+
+  /* ===== Widget 1: method binding explorer ===== */
+  function mbRun(){
+    var t=$("mbwType").value, c=$("mbwCall").value, out, ok=true, first="", note="";
+    var sig={inst:"def m(self)",cls:"@classmethod  def m(cls)",stat:"@staticmethod  def m()"}[t];
+    var callS={obj:"obj.m()",cls:"Sub.m()",clsobj:"Sub.m(obj)"}[c];
+    if(t==="inst"){
+      if(c==="obj"){first="self = obj (instance)"; note="function.__get__(obj, Sub) → bound method; self স্বয়ংক্রিয়ভাবে বাঁধা।"; out="OK";}
+      if(c==="cls"){ok=false; out="TypeError: m() missing 1 required positional argument: 'self'"; note="Sub.m শুধু plain function (unbound) — instance কেউ দেয়নি।";}
+      if(c==="clsobj"){first="self = obj (আপনি নিজে পাঠালেন)"; note="এটাই obj.m()-এর আসল রূপ।"; out="OK";}
+    } else if(t==="cls"){
+      if(c==="obj"){first="cls = Sub (type(obj))"; note="classmethod.__get__ instance থেকে ডাকলেও class বাঁধে।"; out="OK";}
+      if(c==="cls"){first="cls = Sub"; note="Base নয়, যে class-এ call করা হলো সে-ই cls — factory subclass-friendly।"; out="OK";}
+      if(c==="clsobj"){ok=false; out="TypeError: m() takes 1 positional argument but 2 were given"; note="cls আগেই বাঁধা; obj অতিরিক্ত argument হয়ে গেল।";}
+    } else {
+      if(c==="obj"){first="(কিছু নয়)"; note="staticmethod.__get__ আসল function-টাই ফেরত দেয় — কিছু জোড়া হয় না।"; out="OK";}
+      if(c==="cls"){first="(কিছু নয়)"; note="class থেকে call করলেও একই।"; out="OK";}
+      if(c==="clsobj"){ok=false; out="TypeError: m() takes 0 positional arguments but 1 was given"; note="static method কিছু আশা করে না।";}
+    }
+    $("mbwStage").innerHTML='<div style="margin:4px 0"><b>Definition:</b> <code>'+sig+'</code></div>'
+      +'<div style="margin:4px 0"><b>Call:</b> <code>'+callS+'</code></div>'
+      +'<div style="margin:8px 0"><span class="pill '+(ok?'g':'r')+'">'+(ok?'কাজ করে':'Error')+'</span> '+(ok?'<span class="pill b">প্রথম argument → '+first+'</span>':'')+'</div>';
+    $("mbwLog").textContent=out+"\n"+note;
+  }
+  $("mbwRun").onclick=mbRun;
+  $("mbwType").onchange=mbRun; $("mbwCall").onchange=mbRun;
+  mbRun();
+
+  /* ===== Widget 2: attribute lookup visualizer ===== */
+  function alRun(){
+    var attr=$("alwAttr").value, inst=$("alwInst").checked, over=$("alwOver").checked, ga=$("alwGA").checked;
+    var rexDict={name:"'Rex'"}; if(inst) rexDict.sound="'ruff'";
+    var dogDict={kind:"'dog'", speak:"<function Dog.speak>"}; if(over) dogDict.sound="'Woof'";
+    var aniDict={sound:"'...'", legs:"4", speak:"<function Animal.speak>"};
+    var layers=[
+      {title:"① instance: rex.__dict__", d:rexDict},
+      {title:"② class: Dog.__dict__", d:dogDict},
+      {title:"③ parent: Animal.__dict__", d:aniDict},
+      {title:"④ object.__dict__", d:{}}
+    ];
+    var html="", steps=[], found=false;
+    layers.forEach(function(l,i){
+      var has=Object.prototype.hasOwnProperty.call(l.d,attr);
+      var hit=has&&!found;
+      var shadow=has&&found;
+      var cls=hit?"g":(shadow?"y":"");
+      var keys=Object.keys(l.d).map(function(k){return k===attr?"<b>"+k+"</b>":k;}).join(", ")||"(খালি)";
+      html+='<div style="margin:6px 0;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span class="pill '+cls+'">'+(hit?"✔ পাওয়া গেল":(shadow?"ঢাকা পড়েছে":(found?"—":"✘ নেই")))+'</span> <b>'+l.title+'</b> <span style="font:13px var(--mono);color:var(--ink-2)">{'+keys+'}</span></div>';
+      if(!found){
+        steps.push(l.title+(has?" → পেয়েছি: "+l.d[attr]:" → নেই"));
+        if(has) found=l.d[attr];
+      }
+    });
+    var res;
+    if(found){
+      var isFn=String(found).indexOf("<function")===0;
+      res=isFn?"bound method (rex জুড়ে গেছে): "+found:found;
+    } else if(ga){
+      html+='<div style="margin:6px 0"><span class="pill g">✔ fallback</span> <b>⑤ __getattr__("'+attr+'")</b></div>';
+      steps.push("⑤ __getattr__ চলল → fallback value ফেরত"); res="__getattr__ থেকে fallback মান";
+    } else {
+      steps.push("কোথাও নেই এবং __getattr__ ও নেই"); res="AttributeError: 'Dog' object has no attribute '"+attr+"'";
+    }
+    $("alwStage").innerHTML=html;
+    $("alwLog").textContent="rex."+attr+"\n"+steps.join("\n")+"\n= "+res;
+  }
+  $("alwRun").onclick=alRun;
+  ["alwAttr","alwInst","alwOver","alwGA"].forEach(function(id){$(id).onchange=alRun;});
+  alRun();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1163 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Advanced OOP — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-oop-advanced">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · OOP</span>
+  <h1>Advanced OOP: MRO, ABC, Dunder, Metaclass, Design Patterns</h1>
+  <p class="lead">Python-এ OOP মানে শুধু <code>class</code> আর <code>self</code> না — data model (<code>__dunder__</code> protocol), MRO, ABC/Protocol, metaclass, dataclass, আর design pattern-এর Pythonic রূপ। Senior interview-তে "MRO কীভাবে হিসাব হয়", "<code>__eq__</code> দিলে <code>__hash__</code> কেন যায়", "metaclass কখন লাগে" — এই প্রশ্নগুলোই বেছে নেয় কে সত্যিই Python জানে।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১৩টি প্রশ্ন + MRO Calculator + Class-creation Stepper + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Python-এ <b>সবকিছুই object</b> — এমনকি class-ও। Class একটি <b>metaclass</b>-এর (default <code>type</code>) instance। আর object-এর আচরণ নিয়ন্ত্রিত হয় <b>dunder method</b> দিয়ে — এটাই Python data model।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  M["metaclass: type<br/>(class-এর class)"] -- "instance of" --> C["class Dog"]
+  C -- "instance of" --> O["object: dog = Dog()"]
+  C -- "inherits (MRO)" --> P["class Animal"]
+  P -- "inherits" --> OB["object"]
+  O -. "dunder protocol<br/>__repr__ __eq__ __len__ ..." .-> B["built-in functions &amp; operators<br/>repr() == len() +"]
+  ABC["ABC / Protocol"] -. "contract" .-> C
+</pre>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Python-এ OOP-এর চার pillar: Encapsulation, Abstraction, Inheritance, Polymorphism</h2>
+  <div class="say">
+    <p><b>Encapsulation:</b> data ও তার উপর কাজ একসাথে রাখা এবং internal state লুকানো — Python-এ এটা <b>convention</b> দিয়ে (<code>_protected</code>, <code>__private</code> → name mangling), enforcement দিয়ে না ("we are all consenting adults")। <b>Abstraction:</b> জটিলতা লুকিয়ে শুধু interface দেখানো (ABC, Protocol)। <b>Inheritance:</b> parent-এর behaviour পুনর্ব্যবহার (multiple inheritance আছে, MRO দিয়ে নিয়ন্ত্রিত)। <b>Polymorphism:</b> একই interface, ভিন্ন আচরণ — Python-এ <b>duck typing</b> ও operator overloading।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Account:
+    bank = "ABC Bank"                      # class attribute (সবার জন্য এক)
+
+    def __init__(self, owner, balance=0):
+        self.owner = owner                 # public
+        self._audit = []                   # _single: "internal use" convention
+        self.__balance = balance           # __double: name mangling → _Account__balance
+
+    @property                              # controlled access (encapsulation)
+    def balance(self):
+        return self.__balance
+
+    def deposit(self, amt):
+        if amt &lt;= 0:
+            raise ValueError("amount must be positive")
+        self.__balance += amt
+        self._audit.append(("dep", amt))
+
+a = Account("Rafi", 100)
+a.deposit(50)
+print(a.balance)                           # 150
+try:
+    a.__balance
+except AttributeError as e:
+    print("AttributeError:", e)
+print(a._Account__balance)                 # 150 — mangling, আসল security না
+print([k for k in vars(a)])               # ['owner', '_audit', '_Account__balance']</code></pre>
+
+  <div class="trap">
+    <p>Notes-এ লেখা আছে "name mangling class variable-গুলো বাইরে থেকে access করতে সাহায্য করে" — এটা <b>উল্টো</b>। Name mangling-এর উদ্দেশ্য <b>subclass-এর attribute-এর সাথে accidental নামের collision এড়ানো</b> (<code>__x</code> → <code>_ClassName__x</code>); এটা privacy/security feature নয়, আর "বাইরে থেকে access" করার জন্যও নয় (যদিও mangled নামে করা যায়)। Python-এ true private নেই।</p>
+  </div>
+
+  <h3>Polymorphism = Duck typing</h3>
+<pre><code class="language-python" data-run>class Duck:
+    def speak(self): return "Quack"
+class Dog:
+    def speak(self): return "Woof"
+class Robot:                              # কোনো common parent নেই!
+    def speak(self): return "Beep"
+
+for x in (Duck(), Dog(), Robot()):
+    print(x.speak())                      # কেবল speak() আছে কিনা — type কিছু যায় আসে না
+
+# EAFP: Easier to Ask Forgiveness than Permission
+def talk(obj):
+    try:
+        return obj.speak()
+    except AttributeError:
+        return "(silent)"
+print(talk(42))</code></pre>
+
+  <h3>Instance method vs Class method vs Static method</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Instance method</th><th><code>@classmethod</code></th><th><code>@staticmethod</code></th></tr>
+    <tr><td>প্রথম parameter</td><td><code>self</code> (instance)</td><td><code>cls</code> (class)</td><td>নেই</td></tr>
+    <tr><td>Instance state access</td><td>হ্যাঁ</td><td>না (শুধু class state)</td><td>না</td></tr>
+    <tr><td>Class state access</td><td>হ্যাঁ (<code>self.__class__</code>)</td><td>হ্যাঁ</td><td>না</td></tr>
+    <tr><td>সাধারণ ব্যবহার</td><td>সাধারণ behaviour</td><td><b>Alternative constructor</b>, subclass-aware factory</td><td>Utility (namespace-এর জন্য)</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>from datetime import date
+
+class Person:
+    def __init__(self, name, birth_year):
+        self.name, self.birth_year = name, birth_year
+
+    @classmethod
+    def from_string(cls, s):               # cls → subclass-এ ঠিক type তৈরি হয়
+        name, year = s.split("-")
+        return cls(name, int(year))
+
+    @staticmethod
+    def is_adult(age):
+        return age &gt;= 18
+
+    def age(self, today_year=2025):
+        return today_year - self.birth_year
+
+class Student(Person): pass
+
+s = Student.from_string("Nila-2000")
+print(type(s).__name__, s.age(), Person.is_adult(s.age()))   # Student 25 True</code></pre>
+
+  <div class="why">
+    <p><code>@classmethod</code> alternative constructor-এ <code>cls(...)</code> ব্যবহার করলে subclass-এর জন্যও সঠিক type তৈরি হয়; <code>Person(...)</code> hard-code করলে <code>Student.from_string</code> ভুল type দিত — এটাই classmethod-এর আসল মূল্য, static method-এর বদলে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Python-এ interface আছে কি? (ABC, Protocol — নিচে বিস্তারিত)</li>
+    <li>Operator overloading polymorphism-এর অংশ? (হ্যাঁ — <code>+</code> int-এ যোগ, str-এ concat)</li>
+    <li><code>_x</code> ও <code>__x</code>-এর পার্থক্য? <code>from m import *</code>-এ <code>_x</code> আসে না</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>MRO ও C3 Linearization — Diamond problem কীভাবে সমাধান হয়?</h2>
+  <div class="say">
+    <p><b>MRO (Method Resolution Order)</b> হলো attribute/method খোঁজার ক্রম। Python 2.3 থেকে <b>C3 linearization</b> ব্যবহার হয়: class-এর MRO = <code>[C] + merge(MRO(parent₁), MRO(parent₂), …, [parent₁, parent₂, …])</code>। Merge-এর নিয়ম: প্রথম list-গুলোর head নাও যে head <b>অন্য কোনো list-এর tail-এ নেই</b>; এভাবে (১) child আগে parent, (২) base-list-এর ক্রম (বাম থেকে ডান) বজায় থাকে, (৩) প্রতিটি class একবারই আসে। Diamond-এর সাধারণ ক্রম: <code>D, B, C, A, object</code>। দেখতে: <code>D.__mro__</code> বা <code>D.mro()</code>।</p>
+  </div>
+
+  <pre class="mermaid">
+classDiagram
+  class A { +hello() }
+  class B { +hello() }
+  class C { +hello() }
+  class D { +hello() }
+  A &lt;|-- B
+  A &lt;|-- C
+  B &lt;|-- D
+  C &lt;|-- D
+  </pre>
+
+<pre><code class="language-python" data-run>class A:
+    def hello(self): print("A")
+class B(A):
+    def hello(self): print("B"); super().hello()
+class C(A):
+    def hello(self): print("C"); super().hello()
+class D(B, C):
+    def hello(self): print("D"); super().hello()
+
+print([k.__name__ for k in D.__mro__])   # ['D', 'B', 'C', 'A', 'object']
+D().hello()                              # D B C A — A শুধু একবার!
+
+# বাম-থেকে-ডানে ক্রম বদলালে MRO বদলায়
+class E(C, B): pass
+print([k.__name__ for k in E.__mro__])   # ['E', 'C', 'B', 'A', 'object']
+
+# inconsistent হলে error
+try:
+    class X(A, B): pass                  # A আগে চাওয়া কিন্তু B (A-এর subclass) আগে আসা উচিত
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <h3>C3 হাতে হিসাব — <code>D(B, C)</code></h3>
+  <ol>
+    <li>L[A] = [A, object]; L[B] = [B, A, object]; L[C] = [C, A, object]</li>
+    <li>L[D] = [D] + merge([B,A,object], [C,A,object], [B,C])</li>
+    <li>প্রথম head <code>B</code> — অন্য কোনো tail-এ নেই → নিই। এখন: merge([A,object],[C,A,object],[C])</li>
+    <li>head <code>A</code> — <code>[C,A,object]</code>-এর tail-এ আছে → বাদ। পরের list-এর head <code>C</code> — কোনো tail-এ নেই → নিই।</li>
+    <li>এখন [A, object], [A, object] → <code>A</code> নিই, তারপর <code>object</code>।</li>
+    <li>ফলাফল: <b>D, B, C, A, object</b></li>
+  </ol>
+
+  <div class="widget" id="mro">
+    <p><b>MRO Calculator (C3):</b> নিচে class hierarchy লিখুন — প্রতি লাইনে <code>ClassName(Base1, Base2)</code> (base না থাকলে শুধু <code>Name</code>)। তারপর কোন class-এর MRO দেখতে চান নির্বাচন করুন। Base-এর ক্রম বদলে দেখুন কী ঘটে!</p>
+    <div class="row" id="mroPresets"></div>
+    <div class="row"><textarea id="mroSrc" rows="6" style="width:100%;font:14px/1.6 var(--mono);padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--surface-2);color:inherit"></textarea></div>
+    <div class="row"><label>MRO দেখুন: <select id="mroSel"></select></label><button class="primary" id="mroGo">Compute ▶</button></div>
+    <div class="stage" id="mroOut"></div>
+    <div class="log" id="mroLog">Compute চাপুন…</div>
+  </div>
+
+  <div class="why">
+    <p>C3 monotonic — subclass-এর MRO সবসময় parent-এর MRO-র ক্রম মেনে চলে। পুরনো depth-first left-to-right (classic MRO) diamond-এ <code>A</code>-কে <code>C</code>-এর আগেই ধরত — ফলে C-এর override হারিয়ে যেত। <code>super()</code> "parent" না, <b>MRO-তে পরবর্তী class</b> — এটা পরের প্রশ্নে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Diamond problem কী? (দুই পথে একই base — কে কতবার call হবে? Python-এ <code>super()</code> + MRO দিয়ে প্রতি class একবার)</li>
+    <li>Old-style vs new-style class? (Python 3-এ সব class new-style, implicit <code>object</code>)</li>
+    <li>কখন inconsistent MRO error? (base-এর ক্রম MRO-র শর্ত ভাঙলে — উপরের <code>X(A, B)</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>super()</code> আসলে কী? Cooperative multiple inheritance</h2>
+  <div class="say">
+    <p><code>super()</code> "parent class" return করে না — এটা একটি proxy যা <b>বর্তমান object-এর MRO-তে বর্তমান class-এর পরের class</b>-এ attribute খোঁজে। তাই multiple inheritance-এ <code>super().method()</code> ঠিক পরের class-কে ডাকে (যা sibling হতেও পারে)। সবাই <code>super()</code> ডাকলে (cooperative) প্রতিটি class একবার করে চলে। Rule: <b>chain-এর সবাইকে <code>super()</code> ডাকতে হবে, আর method signature compatible (<code>*args, **kwargs</code>) রাখতে হবে।</b></p>
+  </div>
+
+<pre><code class="language-python" data-run>class Base:
+    def __init__(self, **kw):
+        print("Base.__init__", kw)
+        super().__init__()                  # object.__init__ — কোনো kwargs নয়
+
+class Walker(Base):
+    def __init__(self, speed=1, **kw):
+        print("Walker.__init__")
+        super().__init__(**kw)              # বাকি kwargs MRO-তে পরের জনকে
+        self.speed = speed
+
+class Swimmer(Base):
+    def __init__(self, depth=0, **kw):
+        print("Swimmer.__init__")
+        super().__init__(**kw)
+        self.depth = depth
+
+class Duck(Walker, Swimmer):
+    def __init__(self, **kw):
+        print("Duck.__init__")
+        super().__init__(**kw)
+
+d = Duck(speed=3, depth=5)
+print(d.speed, d.depth)
+print([c.__name__ for c in Duck.__mro__])
+# Duck → Walker → Swimmer → Base → object : প্রতিটি একবার
+# ⚠️ Walker যদি Base.__init__ সরাসরি ডাকত (super() ছাড়া) তাহলে Swimmer.__init__ কখনো চলত না</code></pre>
+
+  <div class="trap">
+    <p><b>"super() মানে parent class"</b> — single inheritance-এ সত্যি, multiple inheritance-এ <b>ভুল</b>। <code>Walker</code>-এর ভেতরের <code>super().__init__()</code> <code>Duck</code> object-এ <code>Swimmer</code> কে ডাকে, <code>Base</code>-কে না। আরেকটা ফাঁদ: <code>Parent.__init__(self)</code> সরাসরি লিখলে MRO-সচেতন চেইন ভাঙে এবং diamond-এ base দুইবার init হয়।</p>
+  </div>
+
+  <div class="tip">
+    <p><b>Mixin pattern:</b> ছোট, single-purpose class (<code>JSONMixin</code>, <code>LoggingMixin</code>) যা <code>super()</code> cooperative; সাধারণত state রাখে না, <code>__init__</code> নেই; MRO-তে মূল class-এর <i>আগে</i> বসাতে হয়: <code>class Model(JSONMixin, LoggingMixin, Base)</code>। Django (<code>LoginRequiredMixin, ListView</code>) এভাবেই কাজ করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>super()</code>-এর zero-argument form কীভাবে কাজ করে? (compiler <code>__class__</code> cell বানায়, <code>self</code> প্রথম argument থেকে)</li>
+    <li>Multiple inheritance-কে কেন অনেকে এড়ায়? (জটিল MRO, fragile base) — composition পছন্দ</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Abstract Base Class (ABC), "interface characteristics", virtual subclass ও <code>typing.Protocol</code></h2>
+  <div class="say">
+    <p>Python-এ <code>interface</code> keyword নেই; সমতুল্য পাওয়া যায় <b><code>abc.ABC</code> + <code>@abstractmethod</code></b> দিয়ে — abstract method আছে এমন class instantiate করা যায় না এবং subclass-কে সব abstract method implement করতেই হয় (নইলে <code>TypeError</code>)। <b>Virtual subclass</b> (<code>ABC.register</code>) inheritance ছাড়াই isinstance-সম্মত। আর <b><code>typing.Protocol</code></b> (3.8) <i>structural subtyping</i> — static type checker দেখে "method-গুলো আছে কিনা", inheritance লাগে না (duck typing-এর static রূপ)।</p>
+  </div>
+
+  <pre class="mermaid">
+classDiagram
+  class Shape {
+    &lt;&lt;abstract&gt;&gt;
+    +area()* float
+    +describe() str
+  }
+  class Circle { +area() float }
+  class Square { +area() float }
+  class Triangle { +area() float }
+  Shape &lt;|-- Circle
+  Shape &lt;|-- Square
+  Shape &lt;|.. Triangle : register (virtual)
+  </pre>
+
+<pre><code class="language-python" data-run>from abc import ABC, abstractmethod
+import math
+
+class Shape(ABC):
+    @abstractmethod
+    def area(self) -&gt; float: ...         # subclass-কে দিতেই হবে
+
+    @property
+    @abstractmethod
+    def name(self) -&gt; str: ...           # abstract property
+
+    def describe(self):                  # concrete method — ABC-তেও থাকতে পারে
+        return f"{self.name}: area={self.area():.2f}"
+
+class Circle(Shape):
+    def __init__(self, r): self.r = r
+    name = "circle"
+    def area(self): return math.pi * self.r ** 2
+
+class Bad(Shape):                        # area/name দেয়নি
+    pass
+
+print(Circle(1).describe())
+try:
+    Bad()
+except TypeError as e:
+    print("TypeError:", e)               # (শব্দ-বিন্যাস Python version-ভেদে সামান্য আলাদা)
+try:
+    Shape()
+except TypeError as e:
+    print("TypeError:", type(e).__name__)
+
+# ---- virtual subclass ----
+class Triangle:                          # Shape-এর subclass নয়
+    def area(self): return 0.5
+Shape.register(Triangle)
+print(isinstance(Triangle(), Shape), Shape in Triangle.__mro__)   # True False
+# ⚠️ register করলে abstract method enforcement হয় না; describe()-ও পাবে না
+
+# ---- built-in ABC ও __subclasshook__ ----
+from collections.abc import Sized, Iterable, Mapping
+print(isinstance([], Sized), isinstance(5, Iterable), isinstance({}, Mapping))</code></pre>
+
+<pre><code class="language-python" data-run>from typing import Protocol, runtime_checkable
+
+@runtime_checkable
+class SupportsClose(Protocol):           # inheritance ছাড়াই structural match
+    def close(self) -&gt; None: ...
+
+class Resource:                          # SupportsClose inherit করেনি
+    def close(self): print("closed")
+
+def shutdown(x: SupportsClose):          # mypy: Resource-কে মেনে নেবে
+    x.close()
+
+shutdown(Resource())
+print(isinstance(Resource(), SupportsClose))   # True — runtime_checkable: শুধু method-এর উপস্থিতি দেখে
+print(isinstance(object(), SupportsClose))     # False</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>ABC</th><th>Protocol</th></tr>
+    <tr><td>Typing</td><td><b>Nominal</b> (নাম/inheritance দিয়ে)</td><td><b>Structural</b> (আকৃতি দিয়ে)</td></tr>
+    <tr><td>Runtime enforcement</td><td>হ্যাঁ — instantiate-এ <code>TypeError</code></td><td>না (শুধু static checker; <code>runtime_checkable</code> হলে isinstance, কিন্তু signature দেখে না)</td></tr>
+    <tr><td>শেয়ার্ড implementation</td><td>হ্যাঁ — concrete method দেওয়া যায়</td><td>সাধারণত না (explicit inherit করলে পারে)</td></tr>
+    <tr><td>Third-party class মানানো</td><td><code>register</code> লাগে</td><td>সরাসরি মেলে</td></tr>
+    <tr><td>কখন</td><td>Framework/plugin base, runtime contract</td><td>Library API, callback type, loose coupling</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>ABCMeta</code> metaclass class তৈরির সময় <code>__abstractmethods__</code> frozenset বানায়; <code>object.__new__</code> সেটা খালি না হলে <code>TypeError</code> raise করে। এজন্য ABC-এর enforcement <b>instantiation-সময়ে</b>, class-definition-সময়ে না। আর <code>abstractmethod</code>-এর body-তে implementation থাকলেও subclass <code>super().method()</code> দিয়ে ডাকতে পারে।</p>
+  </div>
+
+  <div class="trap">
+    <p>"ABC-র সব method abstract হতে হবে" — না, concrete method ও state-ও রাখা যায় (template method pattern)। আর "<code>@abstractmethod</code> আছে বলেই overriding signature check হয়" — না, শুধু নামের উপস্থিতি check হয়। ডেকোরেটরের order: <code>@property</code> বাইরে, <code>@abstractmethod</code> ভেতরে (উপরে-নিচে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Duck typing থাকলে ABC কেন দরকার? (early failure, documentation, <code>isinstance</code> check, shared template logic)</li>
+    <li><code>collections.abc.Mapping</code> subclass করলে কয়টি method দিতে হবে? (<code>__getitem__, __iter__, __len__</code>; বাকি <code>get/items/keys/__contains__…</code> বিনামূল্যে — mixin methods)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>গুরুত্বপূর্ণ dunder method (১): <code>__str__</code>/<code>__repr__</code>, <code>__eq__</code>+<code>__hash__</code>, ordering, <code>__bool__</code></h2>
+  <div class="say">
+    <p>Dunder (magic) method Python data model-এর hook — built-in function ও operator তাদের ডাকে। <code>repr(x)</code> → <code>__repr__</code> (developer-এর জন্য, ambiguity-মুক্ত, আদর্শভাবে <code>eval</code>-যোগ্য), <code>str(x)</code>/<code>print</code> → <code>__str__</code> (user-এর জন্য; না থাকলে <code>__repr__</code>)। <b><code>__eq__</code> define করলে Python <code>__hash__</code>-কে <code>None</code> করে দেয</b> (unhashable) — <code>a == b</code> হলে <code>hash(a) == hash(b)</code> হতে হবে এই contract রক্ষা করতে। ordering-এর জন্য একটি comparison + <code>@functools.total_ordering</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from functools import total_ordering
+
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+    def __repr__(self): return f"Point({self.x!r}, {self.y!r})"      # ডেভেলপার
+    def __str__(self):  return f"({self.x}, {self.y})"               # ইউজার
+
+p = Point(1, 2)
+print(p, "|", repr(p), "|", [p])      # list-এর ভেতরে repr ব্যবহার হয়!
+print(f"{p}", f"{p!r}")
+
+# --- eq ও hash ---
+class P1:
+    def __init__(self, x): self.x = x
+    def __eq__(self, o): return isinstance(o, P1) and self.x == o.x
+# __hash__ দেয়নি → None হয়ে গেছে
+try:
+    {P1(1)}
+except TypeError as e:
+    print("TypeError:", e)
+
+class P2(P1):
+    def __hash__(self): return hash(self.x)       # eq-তে যা ব্যবহৃত সেই field দিয়ে hash
+print(len({P2(1), P2(1), P2(2)}))                 # 2 — সমান object একই bucket-এ
+
+# --- total_ordering: __eq__ + একটি অন্তত ---
+@total_ordering
+class Version:
+    def __init__(self, *parts): self.parts = parts
+    def __eq__(self, o): return self.parts == o.parts
+    def __lt__(self, o): return self.parts &lt; o.parts
+    def __repr__(self): return "v" + ".".join(map(str, self.parts))
+
+print(Version(1, 2) &lt;= Version(1, 10), Version(2, 0) &gt; Version(1, 99))
+print(sorted([Version(1, 10), Version(1, 2), Version(0, 9)]))
+
+# --- __bool__ ও __len__: truthiness ---
+class Box:
+    def __init__(self, items): self.items = items
+    def __len__(self): return len(self.items)     # __bool__ না থাকলে len==0 → False
+print(bool(Box([])), bool(Box([1])))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Dunder</th><th>কে ডাকে</th><th>নিয়ম</th></tr>
+    <tr><td><code>__repr__</code></td><td><code>repr()</code>, REPL, debugger, container-এর ভেতর</td><td>সবসময় লিখুন (ন্যূনতম এটাই)</td></tr>
+    <tr><td><code>__str__</code></td><td><code>str()</code>, <code>print</code>, f-string</td><td>না থাকলে <code>__repr__</code></td></tr>
+    <tr><td><code>__eq__</code></td><td><code>==</code></td><td>Default: identity। Override করলে <code>__hash__</code> ভাবুন</td></tr>
+    <tr><td><code>__hash__</code></td><td><code>hash()</code>, set/dict key</td><td>Equal ⇒ same hash; mutable field-এর উপর hash নয়</td></tr>
+    <tr><td><code>__lt__ __le__ __gt__ __ge__</code></td><td><code>&lt; &lt;= &gt; &gt;=</code>, <code>sorted</code></td><td>sorted শুধু <code>__lt__</code> লাগে</td></tr>
+    <tr><td><code>__bool__</code> / <code>__len__</code></td><td><code>bool(x)</code>, <code>if x</code></td><td><code>__bool__</code> আগে; না থাকলে <code>__len__</code>; কিছুই না থাকলে True</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p><b>Hash contract:</b> mutable object-কে hashable করে dict key বানালে, key-এর field বদলালে object "হারিয়ে যায়" (ভুল bucket)। তাই hashable object <b>immutable</b> হওয়া উচিত (<code>@dataclass(frozen=True)</code>, tuple)। আর <code>__eq__</code>-এ <code>NotImplemented</code> ফেরত দেওয়াই সঠিক যখন অন্য type চিনি না (<code>raise</code> নয়, <code>False</code>ও নয়) — Python তখন reflected operation চেষ্টা করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__eq__</code> override না করে <code>__hash__</code> দিলে? (identity-ভিত্তিক eq, তবু hash — নিরাপদ কিন্তু অর্থহীন)</li>
+    <li><code>__repr__</code> vs <code>__str__</code> — কোনটা আগে লিখবেন? (<code>__repr__</code>)</li>
+    <li><code>__format__</code>, <code>__bytes__</code>, <code>__dir__</code> কী?</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>গুরুত্বপূর্ণ dunder (২): object-কে list-এর মতো আচরণ করানো, <code>__call__</code>, operator overloading, <code>__enter__</code></h2>
+  <div class="say">
+    <p>Sequence-এর মতো বানাতে <code>__len__</code> ও <code>__getitem__</code> (int ও slice) লিখলেই <code>len()</code>, indexing, slicing, <code>for</code> (legacy sequence protocol), <code>in</code> (fallback iteration), <code>reversed()</code> কাজ করে। মান ও পারফরম্যান্স বাড়াতে <code>__iter__</code>, <code>__contains__</code>, <code>__setitem__</code>, <code>__delitem__</code> যোগ করুন। <code>__call__</code> instance-কে callable করে। Operator overload: <code>__add__</code>, <code>__radd__</code>, <code>__mul__</code>, <code>__neg__</code>, <code>__abs__</code>, <code>__iadd__</code> ইত্যাদি; অচেনা type-এ <code>NotImplemented</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Deck:
+    ranks = [str(n) for n in range(2, 6)] + list("JQKA")
+    def __init__(self):
+        self._cards = [f"{r}{s}" for s in "♠♥" for r in self.ranks]
+    def __len__(self):                    # len(deck)
+        return len(self._cards)
+    def __getitem__(self, i):             # index + slice + for + in + reversed
+        return self._cards[i]             # slice এলে list slice ফেরত
+    def __setitem__(self, i, v):          # shuffle-এর জন্য লাগে
+        self._cards[i] = v
+
+d = Deck()
+print(len(d), d[0], d[-1], d[:3])         # index, negative, slice
+print("2♠" in d)                          # __contains__ ছাড়াই (__getitem__-এ iteration)
+print(list(reversed(d))[:2])              # __len__ + __getitem__ থাকায় reversed চলে
+for c in d:                               # __iter__ ছাড়াই (0,1,2... IndexError পর্যন্ত)
+    pass
+import random; random.shuffle(d)                    # __setitem__ থাকায় shuffle চলে
+print(len(d), sorted(d[:]) == sorted(Deck()[:]))   # কার্ড একই, শুধু ক্রম বদলেছে</code></pre>
+
+<pre><code class="language-python" data-run>class Vector:
+    def __init__(self, *c): self.c = tuple(c)
+    def __repr__(self): return f"Vector{self.c}"
+    def __add__(self, o):
+        if not isinstance(o, Vector):
+            return NotImplemented                   # raise নয়! Python অন্য দিক চেষ্টা করবে
+        return Vector(*(a + b for a, b in zip(self.c, o.c)))
+    def __mul__(self, k):                           # v * 3
+        if isinstance(k, (int, float)): return Vector(*(a * k for a in self.c))
+        return NotImplemented
+    __rmul__ = __mul__                              # 3 * v  (reflected)
+    def __neg__(self): return Vector(*(-a for a in self.c))
+    def __abs__(self): return sum(a * a for a in self.c) ** 0.5
+    def __bool__(self): return any(self.c)
+    def __iter__(self): return iter(self.c)
+    def __contains__(self, x): return x in self.c
+    def __eq__(self, o): return isinstance(o, Vector) and self.c == o.c
+    def __hash__(self): return hash(self.c)
+
+v, w = Vector(1, 2), Vector(3, 4)
+print(v + w, v * 3, 3 * v, -v, abs(w), bool(Vector(0, 0)))
+print(2 in v, list(v), v == Vector(1, 2))
+try:
+    v + 5
+except TypeError as e:
+    print("TypeError:", e)                         # দুই দিকেই NotImplemented → TypeError
+
+# --- __call__ : callable object (stateful function) ---
+class Multiplier:
+    def __init__(self, k): self.k = k
+    def __call__(self, x): return x * self.k
+double = Multiplier(2)
+print(double(21), callable(double), list(map(double, [1, 2, 3])))</code></pre>
+
+  <div class="why">
+    <p><b>Binary operator কীভাবে কাজ করে:</b> <code>a + b</code> → প্রথমে <code>type(a).__add__(a, b)</code>; যদি <code>NotImplemented</code> আসে তবে <code>type(b).__radd__(b, a)</code>; দুটোই fail হলে <code>TypeError</code>। Right operand যদি left-এর <i>subclass</i> হয় তবে reflected method <b>আগে</b> চেষ্টা হয়। <code>sum([v1, v2])</code>-এ <code>0 + v1</code> হয় — তাই <code>__radd__</code> (বা <code>start=Vector(0,0)</code>) দরকার।</p>
+  </div>
+
+  <div class="warn">
+    <p><code>__getitem__</code>-ভিত্তিক iteration legacy fallback। নতুন code-এ সবসময় <code>__iter__</code> দিন (দ্রুত, স্পষ্ট)। আর in-place operator (<code>+=</code>): <code>__iadd__</code> না থাকলে <code>a = a + b</code>-তে fall back করে (নতুন object); mutable container-এ <code>__iadd__</code> self ফেরত দেওয়া উচিত।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__enter__</code>/<code>__exit__</code>-ও dunder — <a href="py-decorators-cm.html">Context Manager পেজ</a>।</li>
+    <li><code>__getattr__</code> vs <code>__getattribute__</code>? (প্রথমটি কেবল না-পাওয়া attribute-এ; দ্বিতীয়টি প্রতিটি access-এ — infinite recursion সাবধান)</li>
+    <li><code>__missing__</code> কী? (dict subclass-এ missing key hook — <code>defaultdict</code> এভাবেই কাজ করে)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2>Built-in type subclass করা: <code>list</code>/<code>dict</code> vs <code>UserList</code>/<code>UserDict</code></h2>
+  <div class="say">
+    <p><code>list</code>/<code>dict</code> সরাসরি subclass করা সম্ভব, কিন্তু CPython-এর C implementation <b>অনেক method-এ আপনার override ডাকে না</b> (যেমন <code>dict.update</code>, <code>__init__</code> ভেতরে <code>__setitem__</code> না ডেকে সরাসরি C-লেভেলে লেখে)। ফলে validation/transform বাদ পড়ে। <b><code>collections.UserDict</code>/<code>UserList</code></b> pure-Python wrapper (ভেতরে <code>.data</code>), সব method একটি core method-এর (<code>__setitem__</code>) মধ্য দিয়ে যায় — override নিরাপদ। অথবা <code>collections.abc.MutableMapping</code> subclass করুন।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import UserDict
+
+class LoudDict(dict):                       # ❌ built-in subclass
+    def __setitem__(self, k, v):
+        super().__setitem__(k, str(v).upper())
+
+d = LoudDict()
+d["a"] = "x"
+d.update(b="y")                              # __setitem__ এড়িয়ে গেল!
+d2 = LoudDict(c="z")                         # __init__-ও এড়াল
+print(d, d2)                                 # {'a': 'X', 'b': 'y'} {'c': 'z'}
+
+class LoudUserDict(UserDict):               # ✅
+    def __setitem__(self, k, v):
+        super().__setitem__(k, str(v).upper())
+
+u = LoudUserDict(c="z")
+u["a"] = "x"
+u.update(b="y")
+print(u)                                     # সব upper: {'c': 'Z', 'a': 'X', 'b': 'Y'}
+
+# ছোট বিষয়: built-in method subclass-এর বদলে base type-ই ফেরত দেয়
+class MyList(list): pass
+m = MyList([1, 2, 3])
+print(type(m + [4]).__name__, type(m[:2]).__name__, type(m.copy()).__name__)   # list list list</code></pre>
+
+  <div class="tip">
+    <p>কখন direct subclass ঠিক আছে: শুধু <i>নতুন method যোগ</i> করছেন, কোনো existing method override করছেন না (যেমন <code>class Stack(list): def push…</code>)। override করতে হলে <code>UserX</code> বা <b>composition</b> (class-এর ভেতরে <code>self._d = {}</code>) নিন। Exception subclass করা সম্পূর্ণ সাধারণ ও নিরাপদ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কেন CPython built-in override ডাকে না? (C fast path performance-এর জন্য, <code>PyDict_SetItem</code> সরাসরি)</li>
+    <li><code>OrderedDict</code>, <code>defaultdict</code>, <code>Counter</code> — সবই dict subclass</li>
+    <li><code>str</code>/<code>int</code>/<code>tuple</code> subclass করতে <code>__new__</code> লাগে (immutable)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>type()</code> দিয়ে dynamic class তৈরি (three-argument <code>type</code>)</h2>
+  <div class="say">
+    <p><code>type(obj)</code> এক argument-এ class ফেরত দেয়; <b><code>type(name, bases, namespace)</code></b> তিন argument-এ <b>নতুন class তৈরি করে</b> — <code>class</code> statement আসলে এরই syntactic sugar। <code>name</code> = string, <code>bases</code> = tuple, <code>namespace</code> = dict (attribute ও method)। Runtime-এ dynamic class লাগে ORM, serializer, plugin, test factory-তে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def greet(self):
+    return f"Hi, I am {self.name}"
+
+def init(self, name):
+    self.name = name
+
+# এটা...
+Person = type("Person", (object,), {
+    "species": "human",
+    "__init__": init,
+    "greet": greet,
+})
+
+# ...ঠিক এই class statement-এর সমান:
+class Person2:
+    species = "human"
+    def __init__(self, name): self.name = name
+    def greet(self): return f"Hi, I am {self.name}"
+
+p = Person("Rafi")
+print(p.greet(), p.species, type(p), type(Person))   # type(Person) → type
+print(Person.__name__, Person.__mro__)
+
+# inheritance সহ + dynamic factory
+Animal = type("Animal", (), {"sound": lambda self: "..."})
+Dog = type("Dog", (Animal,), {"sound": lambda self: "Woof"})
+print(Dog().sound(), isinstance(Dog(), Animal))
+
+def make_model(name, **fields):             # বাস্তব ব্যবহার: dynamic model factory
+    return type(name, (), {"fields": list(fields), **fields})
+User = make_model("User", id=0, email="")
+print(User.fields, User.__name__)
+
+print(type(type), type(int), type(Person))  # সবই type — type নিজেই নিজের instance</code></pre>
+
+  <div class="why">
+    <p><code>class Foo(Base): body</code> চালালে Python: (১) body-কে একটি namespace dict-এ চালায়, (২) metaclass বের করে (default <code>type</code>), (৩) <code>metaclass(name, bases, namespace)</code> call করে। ফলে class-ও কেবল একটি object, <code>type</code>-এর instance — এজন্যই class-কে function-এ pass করা, runtime-এ বানানো, attribute বদলানো সম্ভব। <code>types.new_class()</code> metaclass ও <code>__prepare__</code> সহ আরও সঠিক উপায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Class বানানোর পর method যোগ করা যায়? (হ্যাঁ — <code>Person.new = func</code>; existing instance-ও পাবে)</li>
+    <li><code>type</code> আর <code>object</code>-এর সম্পর্ক? (<code>type</code> ⊂ <code>object</code> subclass; <code>object</code>-এর type হলো <code>type</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Metaclass কী? <code>__new__</code> vs <code>__init__</code>, <code>__init_subclass__</code>, Singleton ও registry</h2>
+  <div class="say">
+    <p><b>Metaclass = class-এর class</b>: যে callable class তৈরি করে (default <code>type</code>)। Custom metaclass <code>type</code>-কে subclass করে class তৈরির <i>সময়</i> intercept করে: <code>__new__(mcs, name, bases, ns)</code> class <b>বানায়</b> (namespace বদলানো যায়), <code>__init__(cls, name, bases, ns)</code> তৈরি-হওয়া class-কে <b>initialize</b> করে, <code>__call__(cls, *a)</code> instance তৈরি (<code>cls()</code>) নিয়ন্ত্রণ করে — Singleton-এ এটাই override হয়। "Metaclasses are deeper magic than 99% of users should ever worry about" — Tim Peters। <b>Modern বিকল্প:</b> <code>__init_subclass__</code> (3.6), class decorator, <code>__set_name__</code>।</p>
+  </div>
+
+  <div class="widget" id="ccw">
+    <p><b>Class-creation Stepper:</b> <code>class Dog(Animal, metaclass=Meta)</code> লিখলে Python ভেতরে কী কী ধাপে চলে — Next চাপুন।</p>
+    <div class="row"><button class="primary" id="ccNext">Next ▶</button><button id="ccReset">Reset</button></div>
+    <div class="stage" id="ccStage" style="font:14px/2 var(--mono)"></div>
+    <div class="log" id="ccLog">Next চাপুন…</div>
+  </div>
+
+<pre><code class="language-python" data-run>class Meta(type):
+    @classmethod
+    def __prepare__(mcs, name, bases, **kw):            # (ঐচ্ছিক) namespace dict বানায়
+        print(f"1. __prepare__({name})"); return {}
+    def __new__(mcs, name, bases, ns):
+        print(f"2. Meta.__new__ → class {name} বানাচ্ছে; attrs =", sorted(k for k in ns if not k.startswith('__')))
+        ns["created_by"] = "Meta"                       # namespace বদলানো সম্ভব
+        return super().__new__(mcs, name, bases, ns)
+    def __init__(cls, name, bases, ns):
+        print(f"3. Meta.__init__ → class {name} initialize")
+        super().__init__(name, bases, ns)
+    def __call__(cls, *a, **k):
+        print(f"4. Meta.__call__ → {cls.__name__}() instance বানানো হচ্ছে")
+        return super().__call__(*a, **k)
+
+class Animal(metaclass=Meta):
+    legs = 4
+
+obj = Animal()
+print(Animal.created_by, type(Animal).__name__)</code></pre>
+
+  <h3>Singleton — metaclass দিয়ে</h3>
+<pre><code class="language-python" data-run>import threading
+
+class Singleton(type):
+    _instances = {}
+    _lock = threading.Lock()
+    def __call__(cls, *a, **k):
+        if cls not in cls._instances:
+            with cls._lock:                              # thread-safe double-check
+                if cls not in cls._instances:
+                    cls._instances[cls] = super().__call__(*a, **k)
+        return cls._instances[cls]
+
+class Config(metaclass=Singleton):
+    def __init__(self): print("Config তৈরি (একবারই)"); self.debug = True
+
+a, b = Config(), Config()
+print(a is b)</code></pre>
+
+  <h3>Registry ও validation — <code>__init_subclass__</code> (সহজ বিকল্প)</h3>
+<pre><code class="language-python" data-run>class Plugin:
+    registry = {}
+    def __init_subclass__(cls, /, key=None, **kw):       # subclass তৈরির সময় অটো-ডাক
+        super().__init_subclass__(**kw)
+        if not hasattr(cls, "run"):
+            raise TypeError(f"{cls.__name__} must define run()")
+        Plugin.registry[key or cls.__name__.lower()] = cls
+
+class CSV(Plugin, key="csv"):
+    def run(self): return "csv!"
+class JSON(Plugin):
+    def run(self): return "json!"
+
+print(sorted(Plugin.registry))
+try:
+    class Bad(Plugin): pass
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <h3>ORM-style: metaclass দিয়ে field সংগ্রহ</h3>
+<pre><code class="language-python" data-run>class Field:
+    def __init__(self, kind): self.kind = kind
+    def __set_name__(self, owner, name): self.name = name   # descriptor হুক (3.6)
+
+class ModelMeta(type):
+    def __new__(mcs, name, bases, ns):
+        fields = {k: v for k, v in ns.items() if isinstance(v, Field)}
+        cls = super().__new__(mcs, name, bases, ns)
+        cls._fields = fields                                 # Django Model-এর মতো
+        return cls
+
+class Model(metaclass=ModelMeta): pass
+class User(Model):
+    id = Field(int)
+    email = Field(str)
+
+print({k: v.kind.__name__ for k, v in User._fields.items()})   # {'id': 'int', 'email': 'str'}</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>লক্ষ্য</th><th>সবচেয়ে সহজ টুল</th></tr>
+    <tr><td>Subclass-এর register/validate</td><td><code>__init_subclass__</code></td></tr>
+    <tr><td>Class modify (method যোগ)</td><td>Class decorator</td></tr>
+    <tr><td>Descriptor-কে নিজের নাম জানানো</td><td><code>__set_name__</code></td></tr>
+    <tr><td>Instance creation নিয়ন্ত্রণ</td><td><code>__new__</code> বা metaclass <code>__call__</code></td></tr>
+    <tr><td>Class namespace/ordering বদলানো, ABC, Enum, ORM</td><td>Metaclass</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Metaclass-এর <code>__new__</code> ও <code>__init__</code>-এর পার্থক্য: <code>__new__</code> class তৈরি <i>করে</i> ও ফেরত দেয় (name/bases/namespace বদলানো যায় — এটাই সঠিক জায়গা), <code>__init__</code> তৈরি-হওয়া class পায় (শুধু configure)। আর <b>metaclass conflict</b>: দুটি আলাদা metaclass-যুক্ত base থেকে inherit করলে <code>TypeError: metaclass conflict</code> — ABC + অন্য metaclass মেশালে হয়। সমাধান: common derived metaclass।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Metaclass কোথায় বাস্তবে ব্যবহার হয়? (<code>ABCMeta</code>, <code>Enum</code>, Django <code>ModelBase</code>, SQLAlchemy declarative, Pydantic v1)</li>
+    <li>Metaclass vs class decorator vs <code>__init_subclass__</code> — কখন কোনটা? (উপরের table)</li>
+    <li><code>__new__</code> vs <code>__init__</code> (instance-এর জন্য): <code>__new__</code> allocate, <code>__init__</code> initialize।</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Design Pattern-এর Pythonic রূপ: Singleton, Factory, Observer, Strategy, Decorator</h2>
+  <div class="say">
+    <p>Python-এ first-class function, module, duck typing আছে বলে অনেক classic (Java-style) pattern <b>সরল বা অপ্রয়োজনীয়</b>: Strategy = শুধু function pass করা; Singleton = <b>module</b> (module একবারই import হয়); Factory = dict of callables; Observer = callback list; Decorator pattern = wrapper object বা function decorator। Interview-তে "pattern জানি" না বলে "Python-এ এটা কীভাবে সহজ করি" বললে senior মনে হয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from abc import ABC, abstractmethod
+from typing import Callable
+
+# ---------- ১) Singleton: সহজতম = module-level instance ----------
+# config.py  →  settings = Settings()   ; অন্য file: from config import settings
+class Singleton1:                         # __new__ দিয়ে
+    _inst = None
+    def __new__(cls, *a, **k):
+        if cls._inst is None:
+            cls._inst = super().__new__(cls)
+        return cls._inst                  # ⚠️ প্রতিবার __init__ আবার চলে!
+def singleton(cls):                       # decorator দিয়ে
+    inst = {}
+    def get(*a, **k):
+        if cls not in inst: inst[cls] = cls(*a, **k)
+        return inst[cls]
+    return get
+@singleton
+class Logger: pass
+print(Singleton1() is Singleton1(), Logger() is Logger())
+
+# ---------- ২) Factory: dict-registry ----------
+class Notifier(ABC):
+    @abstractmethod
+    def send(self, msg): ...
+class Email(Notifier):
+    def send(self, msg): return f"email: {msg}"
+class SMS(Notifier):
+    def send(self, msg): return f"sms: {msg}"
+
+FACTORY = {"email": Email, "sms": SMS}
+def make_notifier(kind) -&gt; Notifier:
+    try: return FACTORY[kind]()
+    except KeyError: raise ValueError(f"unknown channel {kind!r}")
+print(make_notifier("sms").send("hello"))
+
+# ---------- ৩) Strategy: function-ই strategy ----------
+def percent(price): return price * 0.9
+def flat(price):    return max(price - 50, 0)
+def checkout(price, discount: Callable[[float], float]): return discount(price)
+print(checkout(200, percent), checkout(200, flat), checkout(200, lambda p: p))
+
+# ---------- ৪) Observer: callback list (pub/sub) ----------
+class Event:
+    def __init__(self): self._subs = []
+    def subscribe(self, fn): self._subs.append(fn); return fn   # decorator হিসেবেও চলে
+    def emit(self, *a, **k):
+        for fn in list(self._subs): fn(*a, **k)
+
+on_order = Event()
+@on_order.subscribe
+def send_email(o): print("  email for", o)
+@on_order.subscribe
+def update_stock(o): print("  stock -1 for", o)
+on_order.emit("order#1")
+
+# ---------- ৫) Decorator pattern (wrapper object, interface একই) ----------
+class Coffee:
+    def cost(self): return 100
+class Milk:
+    def __init__(self, base): self.base = base
+    def cost(self): return self.base.cost() + 20
+class Sugar:
+    def __init__(self, base): self.base = base
+    def cost(self): return self.base.cost() + 5
+print(Sugar(Milk(Coffee())).cost())       # 125 — runtime-এ behaviour stack করা</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Pattern</th><th>Java-style</th><th>Pythonic</th></tr>
+    <tr><td>Singleton</td><td>private constructor + static getInstance</td><td>Module-level instance; দরকারে metaclass/decorator</td></tr>
+    <tr><td>Factory</td><td>Factory class hierarchy</td><td>function বা <code>dict[str, type]</code>, <code>@classmethod</code> constructor</td></tr>
+    <tr><td>Strategy</td><td>Strategy interface + implementations</td><td>function/lambda/<code>functools.partial</code></td></tr>
+    <tr><td>Observer</td><td>Subject/Observer interface</td><td>callback list, signals (Django signals, Qt)</td></tr>
+    <tr><td>Decorator</td><td>wrapper class</td><td>function decorator বা wrapper object</td></tr>
+    <tr><td>Iterator</td><td>Iterator class</td><td>generator</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Singleton নিয়ে traps: (১) <code>__new__</code>-ভিত্তিক singleton-এ <code>__init__</code> প্রতিবার আবার চলে, state reset হয়; (২) thread-safety (দুই thread একসাথে প্রথম instance বানানো) → Lock/double-check; (৩) test-এ global state লেগে থাকে — dependency injection ভালো; (৪) multi-process-এ প্রতি process-এ আলাদা "singleton"। অনেক সময় Singleton আসলে <b>global variable-এর ছদ্মবেশ</b> — সতর্ক থাকুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dependency Injection Python-এ কীভাবে? (constructor-এ dependency pass; FastAPI <code>Depends</code>)</li>
+    <li>Pattern-এর অপব্যবহার কখন? (প্রয়োজন ছাড়া — Python-এ function দিয়ে হলে class বানাবেন না)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Composition vs Inheritance — কখন কোনটা?</h2>
+  <div class="say">
+    <p><b>Inheritance</b> = <b>"is-a"</b> সম্পর্ক (<code>Dog is an Animal</code>), compile-time-এর মতো স্থির, tight coupling। <b>Composition</b> = <b>"has-a"</b> (<code>Car has an Engine</code>), runtime-এ বদলানো যায়, loose coupling। Principle: <b>"Favor composition over inheritance"</b> (GoF) — inheritance কেবল তখন যখন সত্যিই is-a এবং Liskov Substitution Principle মানে (subclass যেকোনো জায়গায় parent-এর বদলে নিরাপদে চলে)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class Stack1(list):                      # ❌ inheritance: list-এর সব method (insert, sort...) উন্মুক্ত
+    def push(self, x): self.append(x)
+s = Stack1(); s.push(1); s.insert(0, 99)  # stack-এর নিয়ম ভাঙল!
+print(s)
+
+class Stack2:                            # ✅ composition: শুধু যা দরকার
+    def __init__(self): self._items = []
+    def push(self, x): self._items.append(x)
+    def pop(self): return self._items.pop()
+    def __len__(self): return len(self._items)
+
+# --- runtime-এ strategy বদলানো: composition-এর শক্তি ---
+class Engine:
+    def start(self): return "petrol engine"
+class ElectricEngine:
+    def start(self): return "silent electric motor"
+
+class Car:
+    def __init__(self, engine): self.engine = engine       # has-a (dependency injection)
+    def start(self): return f"Car: {self.engine.start()}"
+
+car = Car(Engine()); print(car.start())
+car.engine = ElectricEngine(); print(car.start())          # inheritance-এ এটা কঠিন
+
+# --- delegation ---
+class LoggedList:
+    def __init__(self): self._data = []
+    def __getattr__(self, name):                           # না-পাওয়া attribute _data-এ forward
+        return getattr(self._data, name)
+ll = LoggedList(); ll.append(5); print(ll._data, len(ll._data))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Inheritance</th><th>Composition</th></tr>
+    <tr><td>সম্পর্ক</td><td>is-a</td><td>has-a</td></tr>
+    <tr><td>Coupling</td><td>শক্ত (fragile base class)</td><td>শিথিল</td></tr>
+    <tr><td>Runtime পরিবর্তন</td><td>না</td><td>হ্যাঁ</td></tr>
+    <tr><td>Reuse</td><td>সব public interface পায় (চাই বা না চাই)</td><td>শুধু যা delegate করেন</td></tr>
+    <tr><td>Testing</td><td>কঠিন (parent state)</td><td>সহজ (mock inject)</td></tr>
+    <tr><td>কখন</td><td>সত্যিকার is-a, framework hook (Django <code>View</code>), ABC contract, mixin</td><td>বেশিরভাগ ক্ষেত্রে ডিফল্ট পছন্দ</td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p>Senior উত্তর: "আমি ডিফল্টে composition দিয়ে শুরু করি। Inheritance নিই ABC/framework extension point-এ, বা Liskov মানে এমন সত্যিকার is-a-এ। Behaviour-মিশ্রণ চাইলে mixin, কিন্তু দুই-তিন স্তরের বেশি hierarchy বা diamond এড়াই।" Classic উদাহরণ: <code>Square(Rectangle)</code> Liskov ভাঙে (width/height স্বাধীনভাবে বদলায় না)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Liskov Substitution Principle কী? Square-Rectangle সমস্যা?</li>
+    <li>Delegation আর inheritance-এর পার্থক্য?</li>
+    <li>Mixin কি composition না inheritance? (inheritance, কিন্তু composition-এর মতো ছোট কাজ ভাগ করে)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>dataclasses — <code>@dataclass</code>, <code>field</code>, <code>frozen</code>, <code>slots</code></h2>
+  <div class="say">
+    <p><code>@dataclass</code> (3.7) type-annotated field থেকে <code>__init__</code>, <code>__repr__</code>, <code>__eq__</code> (এবং ঐচ্ছিক ordering, <code>__hash__</code>) স্বয়ংক্রিয় বানায় — boilerplate বাঁচায়। <code>field(default_factory=list)</code> mutable default-এর জন্য; <code>frozen=True</code> immutable (hashable); <code>order=True</code> comparison; <code>slots=True</code> (3.10) memory সাশ্রয়; <code>kw_only=True</code> (3.10); <code>__post_init__</code> validation।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from dataclasses import dataclass, field, asdict, replace, fields
+
+@dataclass(order=True)
+class Employee:
+    name: str
+    salary: float = 0.0
+    skills: list = field(default_factory=list, compare=False)   # mutable default: factory!
+    id: int = field(init=False, default=0, repr=False)
+
+    def __post_init__(self):                  # __init__-এর পরে validation
+        if self.salary &lt; 0:
+            raise ValueError("salary must be >= 0")
+
+e1 = Employee("Rafi", 100, ["py"])
+e2 = Employee("Nila", 100)
+print(e1)
+print(e1 == Employee("Rafi", 100, ["other"]), e1 &gt; e2)    # eq/order skills ধরে না (compare=False)
+print(asdict(e1), replace(e1, salary=200).salary)
+print([f.name for f in fields(Employee)])
+
+# mutable default সরাসরি দিলে ValueError (শেখার জন্য)
+try:
+    @dataclass
+    class Bad:
+        xs: list = []
+except ValueError as e:
+    print("ValueError:", e)
+
+# frozen → immutable + hashable
+@dataclass(frozen=True, slots=True)
+class Point:
+    x: int
+    y: int
+p = Point(1, 2)
+try:
+    p.x = 5
+except Exception as e:
+    print(type(e).__name__)                  # FrozenInstanceError
+print({p: "ok"}, hasattr(p, "__dict__"))     # hashable; slots → __dict__ নেই</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Option</th><th>ফল</th></tr>
+    <tr><td><code>eq=True</code> (default)</td><td><code>__eq__</code> field tuple তুলনা করে; <code>__hash__</code> <b>None</b> হয় (mutable হলে)</td></tr>
+    <tr><td><code>frozen=True</code></td><td>Assignment ব্যর্থ; <code>eq=True</code> + frozen ⇒ <code>__hash__</code> তৈরি</td></tr>
+    <tr><td><code>order=True</code></td><td><code>&lt; &lt;= &gt; &gt;=</code> (field-ক্রমে)</td></tr>
+    <tr><td><code>slots=True</code> (3.10)</td><td><code>__slots__</code> তৈরি → কম memory, দ্রুত attribute access</td></tr>
+    <tr><td><code>kw_only=True</code> (3.10)</td><td>সব field keyword-only</td></tr>
+    <tr><td><code>field(default_factory=…)</code></td><td>প্রতি instance-এ নতুন mutable</td></tr>
+    <tr><td><code>InitVar</code>, <code>field(init=False)</code></td><td>init-only parameter / init থেকে বাদ</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>(১) Mutable default (<code>= []</code>) dataclass-এ সরাসরি <code>ValueError</code> দেয় (সাধারণ class-এ নীরবে shared bug)। (২) Default-যুক্ত field-এর পরে default-ছাড়া field → <code>TypeError</code> (<code>kw_only</code> বা order ঠিক করুন)। (৩) <code>frozen</code> shallow — ভেতরের list বদলানো যায়। (৪) Inheritance-এ parent-এ default থাকলে child-এর non-default field সমস্যা করে। (৫) <code>dataclass</code> vs <code>NamedTuple</code> vs Pydantic: NamedTuple immutable tuple; Pydantic runtime validation/parsing করে, dataclass করে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>dataclass vs namedtuple vs TypedDict vs Pydantic?</li>
+    <li><code>__eq__</code> generate হলে <code>__hash__</code> কেন None? (mutable ও eq-based ⇒ hash contract রক্ষা)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2><code>__slots__</code> ও object internals (<code>__dict__</code>)</h2>
+  <div class="say">
+    <p>সাধারণত প্রতিটি instance-এর একটি <code>__dict__</code> (hash table) থাকে — নমনীয় কিন্তু memory-খরচ। <code>__slots__ = ("x", "y")</code> declare করলে instance-এ <code>__dict__</code> (ও <code>__weakref__</code>) থাকে না, attribute fixed-offset slot-এ থাকে (descriptor দিয়ে) — <b>memory কম, attribute access কিছুটা দ্রুত</b>, আর typo-attribute (<code>p.z = 1</code>) <code>AttributeError</code> দেয়। লাখ লাখ ছোট object-এ উপকারী।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys
+
+class Plain:
+    def __init__(self, x, y): self.x, self.y = x, y
+class Slotted:
+    __slots__ = ("x", "y")
+    def __init__(self, x, y): self.x, self.y = x, y
+
+p, s = Plain(1, 2), Slotted(1, 2)
+print("Plain  has __dict__:", hasattr(p, "__dict__"))
+print("Slotted has __dict__:", hasattr(s, "__dict__"))
+plain_size = sys.getsizeof(p) + sys.getsizeof(p.__dict__)
+print("slotted ছোট:", sys.getsizeof(s) &lt; plain_size)
+
+try:
+    s.z = 3
+except AttributeError as e:
+    print("AttributeError:", e)
+
+class Child(Slotted):                       # slots না দিলে child-এ আবার __dict__ ফিরে আসে
+    pass
+print("Child has __dict__:", hasattr(Child(1, 2), "__dict__"))
+
+print(p.__dict__, vars(p) is p.__dict__)   # instance namespace</code></pre>
+
+  <div class="warn">
+    <p>Slots-এর সীমাবদ্ধতা: dynamic attribute যোগ করা যায় না; <code>__weakref__</code> slot-এ না দিলে weakref কাজ করে না; multiple inheritance-এ একাধিক non-empty slots-যুক্ত base থাকলে layout conflict; subclass-এ <code>__slots__</code> না দিলে সুবিধা চলে যায়; <code>pickle</code> protocol 2+ লাগে (ঠিকঠাক কাজ করে, তবে পুরনো protocol-এ সমস্যা)। Measure করে নিন — ছোট সংখ্যক object-এ কোনো লাভ নেই।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Attribute lookup order? (data descriptor → instance <code>__dict__</code> → non-data descriptor/class attribute → <code>__getattr__</code>)</li>
+    <li>CPython 3.11+ key-sharing dict ও inline values দিয়ে instance <code>__dict__</code> আগের চেয়ে কম memory নেয় — তাই slots-এর লাভ কমেছে, কিন্তু আছে</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>class A: pass; class B(A): pass; class C(A): pass; class D(B, C): pass</code> — <code>D.__mro__</code> কোনটি?</p>
+  <ul>
+    <li>D, B, A, C, object</li>
+    <li data-correct>D, B, C, A, object</li>
+    <li>D, C, B, A, object</li>
+    <li>D, A, B, C, object</li>
+  </ul>
+  <div class="explain">C3: <code>D + merge([B,A,o], [C,A,o], [B,C])</code> → B, তারপর A (C-এর list-এর tail-এ আছে বলে বাদ) → C, তারপর A, object। Depth-first হলে D,B,A,C হতো (পুরনো classic MRO) — C3 তা ঠেকায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) একটি class-এ শুধু <code>__eq__</code> লিখলেন, <code>__hash__</code> লিখলেন না। <code>{obj}</code> (set বানানো) করলে কী হয়?</p>
+  <ul>
+    <li>কাজ করে, identity-hash ব্যবহার হয়</li>
+    <li data-correct><code>TypeError: unhashable type</code> — <code>__eq__</code> define করলে Python <code>__hash__ = None</code> করে দেয</li>
+    <li>শুধু Python 2-এ ব্যর্থ</li>
+    <li>Set খালি থাকে</li>
+  </ul>
+  <div class="explain">Equal object-এর hash সমান থাকার contract রক্ষা করতে এমন হয়। <code>__hash__</code> নিজে লিখুন (eq-তে ব্যবহৃত immutable field দিয়ে), অথবা <code>@dataclass(frozen=True)</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>class LoudDict(dict)</code>-এ <code>__setitem__</code> override করলেন (value upper করে)। <code>d.update(a="x")</code> করলে?</p>
+  <ul>
+    <li>'X' সংরক্ষিত হয়</li>
+    <li data-correct>'x' সংরক্ষিত হয় — CPython-এর <code>dict.update</code> আপনার <code>__setitem__</code> ডাকে না; <code>UserDict</code>/<code>MutableMapping</code> ব্যবহার করুন</li>
+    <li>RecursionError</li>
+    <li>KeyError</li>
+  </ul>
+  <div class="explain">Built-in type-এর C fast path override এড়িয়ে যায়। <code>UserDict</code>-এ সব method <code>__setitem__</code> দিয়ে যায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>super().__init__()</code> কাকে ডাকে — multiple inheritance-এ?</p>
+  <ul>
+    <li>সবসময় প্রথম parent class-কে</li>
+    <li>সবসময় সরাসরি parent-কে (যে class-এ লেখা)</li>
+    <li data-correct>বর্তমান instance-এর MRO-তে <b>বর্তমান class-এর পরের</b> class-কে (যা sibling-ও হতে পারে)</li>
+    <li><code>object</code>-কে</li>
+  </ul>
+  <div class="explain"><code>super()</code> MRO-ভিত্তিক proxy। Cooperative chain-এ সবাই <code>super()</code> ডাকলে প্রতিটি class একবার চলে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>abc.ABC</code>-এর abstract method implement না করা subclass-এর ক্ষেত্রে error কখন আসে?</p>
+  <ul>
+    <li>Class definition-এর সময় (import-এ)</li>
+    <li data-correct>Instance তৈরির সময় (<code>Sub()</code>) — <code>TypeError: Can't instantiate abstract class…</code></li>
+    <li>Method প্রথম call-এ</li>
+    <li>কখনোই না</li>
+  </ul>
+  <div class="explain">Class definition ঠিকই হয় (এবং সেটাকে আবার subclass করা যায়), কিন্তু <code>__abstractmethods__</code> খালি না হলে <code>object.__new__</code> instantiate করতে দেয় না।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>@dataclass class A: items: list = []</code> — কী হয়?</p>
+  <ul>
+    <li>সব instance একই list share করে (সাধারণ class-এর মতো)</li>
+    <li data-correct><code>ValueError: mutable default ... use default_factory</code> — class তৈরির সময়ই</li>
+    <li>কাজ করে, প্রতি instance-এ নতুন list</li>
+    <li>SyntaxError</li>
+  </ul>
+  <div class="explain">Dataclass mutable default (list/dict/set — unhashable) শনাক্ত করে বাধা দেয়। সমাধান: <code>field(default_factory=list)</code>।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">MRO কীভাবে হিসাব হয়?</div><div class="b">C3: <code>L[C] = [C] + merge(L[parents...], [parents...])</code>; head যা অন্য tail-এ নেই তা নাও; child আগে, base-ক্রম বজায়, প্রতিটি একবার।</div></div>
+  <div class="fcard"><div class="f"><code>super()</code> কী?</div><div class="b">MRO-তে বর্তমান class-এর পরের class-এর proxy; "parent" নয়। Cooperative হতে সবাইকে <code>super()</code> ডাকতে হয়।</div></div>
+  <div class="fcard"><div class="f"><code>__eq__</code> দিলে <code>__hash__</code>?</div><div class="b">Python <code>__hash__ = None</code> করে। নিজে দিন (equal ⇒ same hash, immutable fields) বা frozen dataclass।</div></div>
+  <div class="fcard"><div class="f"><code>__repr__</code> vs <code>__str__</code>?</div><div class="b">repr = developer/unambiguous, container-এ দেখায়; str = user-friendly; str না থাকলে repr।</div></div>
+  <div class="fcard"><div class="f">ABC vs Protocol?</div><div class="b">ABC nominal + runtime enforcement; Protocol structural (duck typing-এর static রূপ), inheritance লাগে না।</div></div>
+  <div class="fcard"><div class="f">Metaclass কী?</div><div class="b">Class-এর class (default <code>type</code>)। <code>__new__</code> class বানায়, <code>__init__</code> configure, <code>__call__</code> instance তৈরি নিয়ন্ত্রণ।</div></div>
+  <div class="fcard"><div class="f"><code>type(name, bases, dict)</code>?</div><div class="b">Dynamic class তৈরি; <code>class</code> statement-এর desugared রূপ।</div></div>
+  <div class="fcard"><div class="f"><code>__init_subclass__</code> কেন?</div><div class="b">Metaclass ছাড়াই subclass-তৈরির hook (registry/validation); 3.6+।</div></div>
+  <div class="fcard"><div class="f">UserDict কেন?</div><div class="b"><code>dict</code> subclass-এ C-method override ডাকে না; UserDict-এ সব path <code>__setitem__</code> দিয়ে যায়।</div></div>
+  <div class="fcard"><div class="f">Composition vs inheritance?</div><div class="b">has-a vs is-a; composition শিথিল ও runtime-বদলযোগ্য; inheritance শুধু সত্যিকার is-a/Liskov-এ।</div></div>
+  <div class="fcard"><div class="f"><code>__slots__</code> সুবিধা?</div><div class="b"><code>__dict__</code> বাদ → কম memory, দ্রুত access, typo-attribute ব্লক; dynamic attribute যায়।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li><b>Pillars:</b> encapsulation (convention: <code>_x</code>, <code>__x</code> mangling), abstraction (ABC/Protocol), inheritance (MRO), polymorphism (duck typing + operator overloading)।</li>
+  <li><b>MRO</b> = C3; <code>Cls.__mro__</code>; diamond → একবার; inconsistent হলে <code>TypeError</code>।</li>
+  <li><b>super()</b> = MRO-র পরবর্তী; সবাই <code>super()</code> + <code>**kwargs</code> pass-through; mixin আগে বসে।</li>
+  <li><b>ABC:</b> <code>@abstractmethod</code> → instantiate-এ error; <code>register</code> = virtual subclass; <code>Protocol</code> = structural।</li>
+  <li><b>Dunder:</b> <code>__repr__</code> সবসময়; <code>__eq__</code> ⇒ <code>__hash__</code>; <code>__lt__</code> + <code>total_ordering</code>; <code>__len__</code>/<code>__getitem__</code> ⇒ sequence; <code>__iter__</code>, <code>__contains__</code>, <code>__call__</code>, <code>__bool__</code>; অচেনা type-এ <code>NotImplemented</code>।</li>
+  <li><b>Built-in subclass:</b> override লাগলে <code>UserDict/UserList/MutableMapping</code> বা composition।</li>
+  <li><b>type(name, bases, ns)</b> = class বানানো; metaclass = class-এর class; আগে <code>__init_subclass__</code>/decorator ভাবুন।</li>
+  <li><b>Patterns:</b> Singleton = module; Strategy = function; Factory = dict; Observer = callbacks।</li>
+  <li><b>Composition</b> ডিফল্ট; inheritance শুধু সত্যিকার is-a।</li>
+  <li><b>dataclass:</b> <code>default_factory</code>, <code>frozen</code>, <code>slots=True</code>, <code>order</code>, <code>__post_init__</code>; <b>__slots__</b> = কম memory, no dict।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- C3 MRO calculator ---------- */
+  var presets={
+    "Diamond":"A\nB(A)\nC(A)\nD(B, C)",
+    "Diamond (উল্টো ক্রম)":"A\nB(A)\nC(A)\nD(C, B)",
+    "Inconsistent":"A\nB(A)\nX(A, B)",
+    "Mixin":"Base\nJSONMixin\nLogMixin\nModel(JSONMixin, LogMixin, Base)",
+    "Complex":"O\nA(O)\nB(O)\nC(O)\nD(O)\nE(O)\nK1(A, B, C)\nK2(D, B, E)\nK3(D, A)\nZ(K1, K2, K3)"
+  };
+  var src=document.getElementById("mroSrc"), sel=document.getElementById("mroSel"), out=document.getElementById("mroOut"), logEl=document.getElementById("mroLog"), pr=document.getElementById("mroPresets");
+  Object.keys(presets).forEach(function(k){
+    var b=document.createElement("button"); b.textContent=k; b.onclick=function(){src.value=presets[k]; parse(true); compute();}; pr.appendChild(b);
+  });
+  var defs={}, order=[];
+  function parse(refresh){
+    defs={}; order=[];
+    src.value.split("\n").forEach(function(line){
+      line=line.trim(); if(!line) return;
+      var m=line.match(/^([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?$/);
+      if(!m) return;
+      var bases=(m[2]||"").split(",").map(function(s){return s.trim()}).filter(Boolean);
+      defs[m[1]]=bases; order.push(m[1]);
+    });
+    if(refresh){
+      var keep=sel.value; sel.innerHTML="";
+      order.forEach(function(n){var o=document.createElement("option");o.value=n;o.textContent=n;sel.appendChild(o);});
+      sel.value=order.indexOf(keep)>=0?keep:order[order.length-1];
+    }
+  }
+  function c3(name, stack, steps){
+    if(name==="object") return ["object"];
+    if(stack.indexOf(name)>=0) throw new Error("cycle: "+stack.concat(name).join(" → "));
+    if(!defs.hasOwnProperty(name)) throw new Error("class '"+name+"' সংজ্ঞায়িত নেই");
+    var bases=defs[name].length?defs[name]:["object"];
+    var seqs=bases.map(function(b){return c3(b,stack.concat(name),steps).slice()});
+    seqs.push(bases.slice());
+    var res=[name];
+    steps.push({cls:name, text:"L["+name+"] = ["+name+"] + merge("+seqs.map(function(s){return "["+s.join(", ")+"]"}).join(", ")+")"});
+    while(true){
+      seqs=seqs.filter(function(s){return s.length});
+      if(!seqs.length) break;
+      var cand=null, i, j;
+      for(i=0;i<seqs.length;i++){
+        var h=seqs[i][0], bad=false;
+        for(j=0;j<seqs.length;j++){ if(seqs[j].indexOf(h)>0){bad=true;break;} }
+        if(!bad){cand=h;break;}
+      }
+      if(cand===null) throw new Error("L["+name+"]: কোনো valid head নেই — inconsistent hierarchy। বাকি list: "+seqs.map(function(s){return "["+s.join(", ")+"]"}).join(", "));
+      res.push(cand);
+      steps.push({cls:name, text:"  নিলাম "+cand+" → বাকি: "+(seqs.map(function(s){return s.filter(function(x){return x!==cand})}).filter(function(s){return s.length}).map(function(s){return "["+s.join(", ")+"]"}).join(", ")||"—")});
+      seqs=seqs.map(function(s){return s[0]===cand?s.slice(1):s});
+    }
+    return res;
+  }
+  function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+  function compute(){
+    parse(true);
+    var name=sel.value; if(!name){out.textContent="কোনো class নেই";return;}
+    var steps=[];
+    try{
+      var r=c3(name,[],steps);
+      out.innerHTML='<b>'+esc(name)+'.__mro__</b> = '+r.concat([]).map(function(x,i){return '<span class="pill '+(i===0?"g":"b")+'">'+esc(x)+'</span>'}).join(" → ")+(r.indexOf("object")<0?' <span class="pill b">object</span>':'');
+      var seen={}, uniq=steps.filter(function(s){var k=s.text; if(seen[k]) return false; seen[k]=1; return true;});
+      logEl.textContent=uniq.map(function(s){return s.text}).join("\n");
+    }catch(e){
+      out.innerHTML='<span class="pill r">TypeError</span> Cannot create a consistent method resolution order (MRO)';
+      logEl.textContent=e.message+"\n\n"+steps.map(function(s){return s.text}).join("\n");
+    }
+  }
+  document.getElementById("mroGo").onclick=compute;
+  sel.onchange=function(){compute();};
+  src.value=presets["Diamond"]; compute();
+
+  /* ---------- Class creation stepper ---------- */
+  var cc=[
+    ["১. Metaclass নির্ধারণ","bases ও metaclass= থেকে: এখানে Meta (explicit)। না থাকলে type; একাধিক metaclass-এ সবচেয়ে derived-টি, conflict হলে TypeError"],
+    ["২. Meta.__prepare__(name, bases)","class body-র জন্য namespace dict তৈরি (default: খালি dict; OrderedDict/custom mapping দেওয়া যায়)"],
+    ["৩. class body execute","body-র code ওই namespace-এ চলে → methods, attributes, __qualname__, __module__ ns-এ জমা"],
+    ["৪. Meta(name, bases, ns) call","অর্থাৎ type.__call__(Meta, ...) → প্রথমে Meta.__new__, তারপর Meta.__init__"],
+    ["৫. Meta.__new__(mcs, name, bases, ns)","class object তৈরি — namespace বদলানো/attribute যোগ করার সঠিক জায়গা; type.__new__ আসল কাজ করে"],
+    ["৬. __set_name__ ও __init_subclass__","type.__new__ ভেতরে: ns-এর descriptor-দের __set_name__(owner, name); parent-এর __init_subclass__(cls) চলে"],
+    ["৭. Meta.__init__(cls, name, bases, ns)","তৈরি class configure; name 'Dog' এখন এই class-এ bound"],
+    ["৮. Dog() → Meta.__call__","Instance তৈরি: __call__ → cls.__new__ → cls.__init__ (Singleton এখানে হস্তক্ষেপ করে)"]
+  ];
+  var ci=-1, ccStage=document.getElementById("ccStage"), ccLog=document.getElementById("ccLog");
+  function drawCc(){
+    ccStage.innerHTML=cc.map(function(s,i){
+      var st=i===ci?'background:var(--accent-soft);color:var(--accent);font-weight:700;border-radius:6px':(i<ci?'color:var(--ink-2)':'color:var(--ink-3)');
+      return '<div style="padding:0 10px;'+st+'">'+esc(s[0])+'</div>';
+    }).join("");
+    ccLog.textContent=ci<0?"Next চাপুন…":cc[ci][1];
+  }
+  document.getElementById("ccNext").onclick=function(){if(ci<cc.length-1)ci++;drawCc();};
+  document.getElementById("ccReset").onclick=function(){ci=-1;drawCc();};
+  drawCc();
+})();
+</script>
+</body>
+</html>

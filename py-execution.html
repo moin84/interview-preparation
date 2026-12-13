@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Python কীভাবে চলে? — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-execution">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Basic · টপিক ১</span>
+  <h1>Python কীভাবে চলে? (Interpreter, Bytecode, PVM)</h1>
+  <p class="lead">"Python কি compiled না interpreted?" — এই প্রশ্নের উত্তর "interpreted" বললে অর্ধেক নম্বর। Senior interview-এ পুরো pipeline (source → AST → bytecode → PVM) বলতে হয়। এই পেজে সেটাই step-by-step শিখবেন।</p>
+  <div class="meta-row"><span>⏱ ~১৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ৬টি প্রশ্ন + Quiz + Interactive Stack Machine</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Python code চালালে আসলে কী ঘটে, তার সম্পূর্ণ pipeline নিচের diagram-এ। পুরো পেজ পড়ার পর এই diagram চোখ বন্ধ করে আঁকতে পারলে এই টপিক আপনার।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  A["main.py<br/>(source code)"] --> B["Tokenizer<br/>(Lexer)"]
+  B --> C["Parser<br/>(PEG parser)"]
+  C --> D["AST<br/>(Abstract Syntax Tree)"]
+  D --> E["Compiler"]
+  E --> F["Bytecode<br/>(code object)"]
+  F --> G["PVM<br/>(eval loop)"]
+  F -. "import হলে cache" .-> H[("__pycache__/<br/>main.cpython-312.pyc")]
+  H -. "পরেরবার সরাসরি load" .-> G
+  G --> I["Output / Side effects"]
+</pre>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Python কীভাবে interpret হয়? (How Python is interpreted?)</h2>
+  <div class="say">
+    <p>Python-এর source code প্রথমে <b>bytecode</b>-এ compile হয়, তারপর সেই bytecode <b>Python Virtual Machine (PVM)</b> এক এক instruction করে execute করে। অর্থাৎ Python <i>পুরোপুরি machine code-এ compile</i> হয় না, আবার <i>সরাসরি source line-by-line</i>ও পড়ে না — মাঝখানে bytecode আছে।</p>
+  </div>
+
+  <p>অনেকে বলে "Python is interpreted language" — কিন্তু আসলে <b>language</b> interpreted বা compiled হয় না, <b>implementation</b> হয়। আমরা যে Python সবচেয়ে বেশি ব্যবহার করি সেটা <b>CPython</b> (C দিয়ে লেখা reference implementation)। CPython-এ কাজ দুই ধাপে হয়:</p>
+
+  <ol>
+    <li><b>Compile step:</b> source → bytecode (খুব দ্রুত, আপনি টেরও পান না)।</li>
+    <li><b>Interpret step:</b> bytecode → PVM-এর <code>eval loop</code> (C-তে লেখা বড় একটা <code>switch</code>) এক এক opcode চালায়।</li>
+  </ol>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>C / C++</th><th>Java</th><th>CPython</th></tr>
+    <tr><td><b>Compile target</b></td><td>Native machine code</td><td>JVM bytecode (<code>.class</code>)</td><td>Python bytecode (<code>.pyc</code>)</td></tr>
+    <tr><td><b>কখন compile</b></td><td>আগে থেকে (AOT)</td><td>আগে থেকে (<code>javac</code>)</td><td>Run করার সময়, automatically</td></tr>
+    <tr><td><b>কে চালায়</b></td><td>CPU সরাসরি</td><td>JVM (+ JIT)</td><td>PVM (interpreter loop)</td></tr>
+    <tr><td><b>Speed</b></td><td>সবচেয়ে দ্রুত</td><td>দ্রুত</td><td>ধীর (dynamic typing + interpretation)</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"Python interpreted, তাই compile হয় না" — এটা <b>ভুল</b>। Python-এ compile step আছে; <code>SyntaxError</code> আসে exactly সেই compile step-এই, program চলার আগেই।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>CPython ছাড়া আর কোন implementation আছে? (PyPy, Jython, IronPython, MicroPython)</li>
+    <li>Python-এ কি JIT আছে? (CPython 3.13-এ experimental JIT; PyPy-তে mature tracing JIT)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Python code কীভাবে execute হয়? (How Python Code is Executed?)</h2>
+  <div class="say">
+    <p>৬টি ধাপ: <b>Tokenize → Parse → AST → Compile to bytecode → (cache as .pyc) → PVM executes</b>। প্রতিটি function-এর জন্য আলাদা একটি <code>code object</code> তৈরি হয়, যেটার ভেতরে bytecode, constants, variable names থাকে।</p>
+  </div>
+
+  <h3>ধাপে ধাপে — <code>result = add(2, 3)</code> চালালে</h3>
+  <ol>
+    <li><b>Tokenizer:</b> text-কে ছোট টুকরো (token) করে — <code>NAME(result)</code>, <code>OP(=)</code>, <code>NAME(add)</code>, <code>OP(()</code>, <code>NUMBER(2)</code> …</li>
+    <li><b>Parser (PEG, Python 3.9+):</b> token-গুলো grammar মিলিয়ে গাছের মতো কাঠামো বানায়।</li>
+    <li><b>AST:</b> Abstract Syntax Tree — code-এর structure, whitespace/comment বাদ। <code>ast</code> module দিয়ে দেখা যায়।</li>
+    <li><b>Compiler:</b> AST থেকে bytecode instruction বানায় (optimization-ও করে, যেমন <code>constant folding</code>: <code>2*3</code> → <code>6</code>)।</li>
+    <li><b>Bytecode:</b> <code>LOAD_FAST</code>, <code>BINARY_OP</code>, <code>RETURN_VALUE</code> — এমন ছোট ছোট stack-machine instruction।</li>
+    <li><b>PVM:</b> একটা <b>stack-based</b> virtual machine। প্রতিটা instruction stack-এ value push/pop করে।</li>
+  </ol>
+
+  <h3>নিজের চোখে দেখুন (Runnable)</h3>
+  <p>নিচের code-এ <code>ast</code> আর <code>dis</code> module ব্যবহার করে ২টি stage-ই দেখা যাবে। Edit করে নিজের expression দিন।</p>
+<pre><code class="language-python" data-run>import ast, dis
+
+src = "a + b * 2"
+print("=== AST ===")
+print(ast.dump(ast.parse(src, mode="eval"), indent=2))
+
+def add(a, b):
+    return a + b * 2
+
+print("\n=== BYTECODE ===")
+dis.dis(add)</code></pre>
+
+  <div class="widget" id="stackvm">
+    <p><b>Stack Machine Stepper:</b> <code>def add(a, b): return a + b</code> কে <code>add(2, 3)</code> দিয়ে ডাকলে PVM-এর stack কীভাবে বদলায়, <i>Next</i> চেপে দেখুন।</p>
+    <div class="row"><button class="primary" id="vmNext">Next ▶</button><button id="vmReset">Reset</button><span class="pill" id="vmPc">pc = –</span></div>
+    <div class="stage" style="display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:14px">
+      <div><b>Bytecode</b><div id="vmCode" style="font:14px/1.9 var(--mono)"></div></div>
+      <div><b>Value Stack</b><div id="vmStack" style="display:flex;flex-direction:column-reverse;gap:6px;margin-top:6px;min-height:90px"></div></div>
+      <div><b>Locals</b><div id="vmLocals" style="font:14px/1.9 var(--mono)"></div></div>
+    </div>
+    <div class="log" id="vmLog">Next চাপুন…</div>
+  </div>
+
+  <div class="why">
+    <p>Stack-based VM বেছে নেওয়ার কারণ: bytecode ছোট ও সহজ থাকে, compiler লেখা সহজ, আর বিভিন্ন platform-এ port করা সহজ। উল্টো দিকে register-based VM (যেমন Lua, Dalvik) সাধারণত কম instruction লাগে।</p>
+  </div>
+
+  <div class="warn">
+    <p>Bytecode CPython-এর <b>implementation detail</b> — Python 3.11, 3.12, 3.13-এ opcode বদলায় (যেমন 3.11-এ adaptive specializing interpreter এসেছে)। তাই <code>.pyc</code> file এক version থেকে অন্য version-এ চলে না, আর interview-তে নির্দিষ্ট opcode মুখস্থ বলার দরকার নেই — <i>ধারণাটা</i> বলুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>exec()</code> / <code>eval()</code> কি compile step এড়িয়ে যায়? (না — runtime-এ compile করে)</li>
+    <li>একটা function-এর bytecode কোথায় থাকে? (<code>func.__code__.co_code</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>.py</code> আর <code>.pyc</code> file-এর পার্থক্য কী?</h2>
+  <div class="say">
+    <p><code>.py</code> হলো মানুষের পড়ার <b>source code</b>। <code>.pyc</code> হলো তার <b>compiled bytecode cache</b>, যা <code>__pycache__/</code> folder-এ থাকে। এর উদ্দেশ্য — পরেরবার <b>import</b> করার সময় আবার compile না করে সময় বাঁচানো।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th><code>.py</code></th><th><code>.pyc</code></th></tr>
+    <tr><td>কী থাকে</td><td>Human-readable source</td><td>Marshalled code object (bytecode)</td></tr>
+    <tr><td>কে বানায়</td><td>Developer</td><td>Python নিজে, automatically</td></tr>
+    <tr><td>কোথায়</td><td>যেখানে লিখেছেন</td><td><code>__pycache__/name.cpython-312.pyc</code></td></tr>
+    <tr><td>Version-bound?</td><td>না</td><td>হ্যাঁ (magic number + version tag)</td></tr>
+    <tr><td>Edit করা যায়?</td><td>হ্যাঁ</td><td>না (binary)</td></tr>
+  </table></div>
+
+  <h3>যে বিষয়গুলো জানলে আপনি আলাদা হয়ে যাবেন</h3>
+  <ul>
+    <li><b>শুধু imported module</b>-এর <code>.pyc</code> তৈরি হয়। আপনি <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> বানানো হয় না (প্রতিবার compile হয়)।</li>
+    <li><code>.pyc</code> <b>program চালানোর গতি বাড়ায় না</b>, বাড়ায় শুধু <b>startup/load time</b>। কারণ bytecode যেভাবেই আসুক, PVM-এর speed একই।</li>
+    <li><code>.pyc</code> stale কি না বোঝার উপায়: default-এ source file-এর <b>mtime ও size</b> header-এ থাকে। না মিললে আবার compile হয়। চাইলে <b>hash-based pyc</b> (PEP 552) — reproducible build/CI-তে কাজে লাগে।</li>
+    <li><code>.pyc</code> দিয়ে code <b>লুকানো যায় না</b> — <code>decompyle3</code>/<code>uncompyle6</code>-এর মতো tool দিয়ে সহজে decompile হয়।</li>
+  </ul>
+
+<pre><code class="language-bash"># pyc বন্ধ রাখা (Docker image-এ প্রচলিত)
+export PYTHONDONTWRITEBYTECODE=1
+python -B main.py            # একই কাজ, এক run-এর জন্য
+
+# manually compile করা
+python -m compileall .</code></pre>
+
+  <div class="trap">
+    <p>"<code>.pyc</code> থাকলে Python দ্রুত চলে" — ভুল। দ্রুত হয় শুধু <i>loading</i>। একটা script যেটা ১০ মিনিট ধরে loop চালায়, তার জন্য <code>.pyc</code> কোনো পার্থক্য আনে না।</p>
+  </div>
+</section>
+
+<section class="qa" data-level="mid">
+  <h2>Python কি Compiled না Interpreted ভাষা?</h2>
+  <div class="say">
+    <p>দুটোই। CPython <b>প্রথমে bytecode-এ compile</b> করে, তারপর <b>interpret</b> করে। তাই সবচেয়ে সঠিক উত্তর: "Python implementation-ভেদে compiled-to-bytecode ও interpreted।"</p>
+  </div>
+  <div class="tablewrap"><table>
+    <tr><th>Implementation</th><th>কী করে</th></tr>
+    <tr><td><b>CPython</b></td><td>Bytecode compile + interpreter loop (3.13-এ experimental JIT)</td></tr>
+    <tr><td><b>PyPy</b></td><td>Tracing JIT — hot loop-কে machine code-এ বদলে অনেক দ্রুত (CPU-bound code-এ ৫–১০x)</td></tr>
+    <tr><td><b>Jython</b></td><td>Python → JVM bytecode (শুধু Python 2 পর্যন্ত active)</td></tr>
+    <tr><td><b>Cython</b></td><td>আসলে আলাদা tool: Python-like code → C → native extension</td></tr>
+    <tr><td><b>Nuitka</b></td><td>Python → C → native executable</td></tr>
+  </table></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2><code>dis</code> module দিয়ে bytecode পড়া — কেন কাজে লাগে?</h2>
+  <div class="say">
+    <p><code>dis</code> দিয়ে আমরা বুঝতে পারি দুটো code আসলে কেন আলাদা speed-এ চলে। যেমন "list comprehension for loop-এর চেয়ে কেন দ্রুত" — উত্তরটা bytecode-এ পরিষ্কার দেখা যায়।</p>
+  </div>
+<pre><code class="language-python" data-run>import dis
+
+def with_loop(n):
+    out = []
+    for i in range(n):
+        out.append(i * 2)      # প্রতি iteration-এ .append lookup + call
+    return out
+
+def with_comp(n):
+    return [i * 2 for i in range(n)]   # LIST_APPEND opcode
+
+print("---- for loop ----")
+dis.dis(with_loop)
+print("\n---- comprehension ----")
+dis.dis(with_comp)</code></pre>
+  <p>Output-এ লক্ষ্য করুন: loop version-এ প্রতি iteration-এ <code>LOAD_ATTR/LOAD_METHOD append</code> + <code>CALL</code> আছে; comprehension-এ আছে একটিমাত্র হালকা <code>LIST_APPEND</code>। (Python 3.12+-এ comprehension inline হয়, তাই আলাদা function frame-এরও খরচ নেই।)</p>
+  <div class="tip">
+    <p>Speed নিয়ে প্রশ্ন এলে বলুন: "আমি অনুমান করি না, <code>timeit</code> দিয়ে measure করি, আর কারণ বুঝতে <code>dis</code> দেখি।" এই এক বাক্যে senior mindset ফুটে ওঠে।</p>
+  </div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2><code>SyntaxError</code> আর <code>RuntimeError</code> — কোনটা কখন ধরা পড়ে?</h2>
+  <div class="say">
+    <p><code>SyntaxError</code> ধরা পড়ে <b>compile stage</b>-এ — program-এর <i>একটি লাইনও চলার আগে</i>। বাকি error (যেমন <code>NameError</code>, <code>ZeroDivisionError</code>) ধরা পড়ে <b>runtime/PVM stage</b>-এ, যখন ঐ line execute হয়।</p>
+  </div>
+<pre><code class="language-python" data-run>print("এই line কখনো চলবে না")   # নিচের syntax error-এর কারণে পুরো file compile-ই হয় না
+
+def broken(:
+    pass</code></pre>
+  <p>উপরের code Run করলে প্রথম <code>print</code> চলবে না — এটাই প্রমাণ যে compile আগে হয়। এবার <code>def broken(:</code> লাইনটা মুছে দিয়ে নিচেরটা try করুন:</p>
+<pre><code class="language-python" data-run>print("এটা চলবে")
+print(undefined_name)    # NameError — runtime-এ ধরা পড়ে
+print("এটা চলবে না")</code></pre>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) নিচের কোনটি CPython-এর সঠিক execution flow?</p>
+  <ul>
+    <li>Source → Machine code → CPU</li>
+    <li data-correct>Source → AST → Bytecode → PVM</li>
+    <li>Source → PVM → Bytecode → AST</li>
+    <li>Source → Interpreter, সরাসরি line-by-line</li>
+  </ul>
+  <div class="explain">Source থেকে প্রথমে AST, তারপর bytecode compile, শেষে PVM-এর eval loop চালায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> কি তৈরি হয়?</p>
+  <ul>
+    <li>হ্যাঁ, সবসময়</li>
+    <li data-correct>না — শুধু import করা module-এর জন্য তৈরি হয়</li>
+    <li>শুধু Windows-এ</li>
+    <li>শুধু <code>-O</code> flag দিলে</li>
+  </ul>
+  <div class="explain">Entry-point script প্রতিবার compile হয়; <code>__pycache__</code>-এ cache হয় শুধু imported module।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>.pyc</code>-এর আসল সুবিধা কী?</p>
+  <ul>
+    <li>Program-এর runtime ২x দ্রুত হয়</li>
+    <li>Source code নিরাপদে লুকানো যায়</li>
+    <li data-correct>Import/startup-এর সময় compile খরচ বাঁচে</li>
+    <li>যেকোনো Python version-এ চলে</li>
+  </ul>
+  <div class="explain">শুধু load time কমে। Runtime speed একই। আর version-specific, তাই সব version-এ চলে না।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">PVM কী?</div><div class="b">Python Virtual Machine — bytecode execute করা stack-based interpreter loop (CPython-এ C-তে লেখা <code>ceval.c</code>)।</div></div>
+  <div class="fcard"><div class="f">Code object কী?</div><div class="b">Compile করা function/module-এর ভেতরের রূপ: bytecode, constants, names। <code>f.__code__</code> দিয়ে পাওয়া যায়।</div></div>
+  <div class="fcard"><div class="f"><code>__pycache__</code> কেন?</div><div class="b">Imported module-এর bytecode cache রাখে, যাতে পরের import-এ recompile না লাগে।</div></div>
+  <div class="fcard"><div class="f">Constant folding কী?</div><div class="b">Compile-time-এই <code>2*3</code> কে <code>6</code> বানিয়ে ফেলা, যাতে runtime-এ হিসাব না লাগে।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Python = compile (→ bytecode) + interpret (PVM)। দুটোই।</li>
+  <li>Pipeline: Tokenize → Parse → AST → Compile → Bytecode → PVM।</li>
+  <li><code>SyntaxError</code> = compile-time; বাকি exception = runtime।</li>
+  <li><code>.pyc</code> শুধু import-এ হয়, শুধু load time কমায়, version-specific।</li>
+  <li>Bytecode দেখতে <code>dis.dis(func)</code>, AST দেখতে <code>ast.dump()</code>।</li>
+  <li>"Interpreted language" আসলে implementation-এর গুণ — CPython, PyPy (JIT) আলাদা।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var prog = [
+    {op:"RESUME", arg:"0", desc:"Function শুরু — কিছুই করে না", fn:function(s,l){}},
+    {op:"LOAD_FAST", arg:"a", desc:"local variable a (=2) stack-এ push", fn:function(s,l){s.push(l.a)}},
+    {op:"LOAD_FAST", arg:"b", desc:"local variable b (=3) stack-এ push", fn:function(s,l){s.push(l.b)}},
+    {op:"BINARY_OP", arg:"+", desc:"stack থেকে ২টি pop → যোগ → ফলাফল push", fn:function(s,l){var y=s.pop(),x=s.pop();s.push(x+y)}},
+    {op:"RETURN_VALUE", arg:"", desc:"stack-এর top pop করে caller-কে ফেরত", fn:function(s,l){l.ret=s.pop()}}
+  ];
+  var pc=-1, stack=[], locals={a:2,b:3};
+  var codeEl=document.getElementById("vmCode"), stEl=document.getElementById("vmStack"), lcEl=document.getElementById("vmLocals"), logEl=document.getElementById("vmLog"), pcEl=document.getElementById("vmPc");
+  function draw(){
+    codeEl.innerHTML=prog.map(function(p,i){return '<div style="'+(i===pc?'background:var(--accent-soft);color:var(--accent);font-weight:700;border-radius:6px;padding:0 8px':'padding:0 8px;color:var(--ink-2)')+'">'+i+' '+p.op+(p.arg?' <span style="opacity:.7">('+p.arg+')</span>':'')+'</div>'}).join("");
+    stEl.innerHTML=stack.map(function(v){return '<div class="pill b" style="text-align:center">'+v+'</div>'}).join("")||'<span style="color:var(--ink-3)">খালি</span>';
+    lcEl.innerHTML=Object.keys(locals).map(function(k){return k+' = '+locals[k]}).join("<br>");
+    pcEl.textContent="pc = "+(pc<0?"–":pc);
+  }
+  document.getElementById("vmNext").onclick=function(){
+    if(pc>=prog.length-1){logEl.textContent="শেষ। Reset চাপুন।";return;}
+    pc++; var p=prog[pc]; p.fn(stack,locals);
+    logEl.textContent=p.op+(p.arg?" "+p.arg:"")+" → "+p.desc+(locals.ret!==undefined?"\nফলাফল: "+locals.ret:"");
+    draw();
+  };
+  document.getElementById("vmReset").onclick=function(){pc=-1;stack=[];locals={a:2,b:3};logEl.textContent="Next চাপুন…";draw();};
+  draw();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1260 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SQL Queries (Basic → Advanced) — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-sql">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · টপিক ২</span>
+  <h1>SQL Queries (Basic → Advanced)</h1>
+  <p class="lead">SELECT-এর logical order থেকে শুরু করে JOIN, NULL-এর ফাঁদ, subquery, CTE, window function, "second highest salary" ও top-N-per-group পর্যন্ত — interview-এ যে SQL-এর প্রশ্নগুলো আসে তার পুরোটা। প্রতিটি অংশে browser-এ চালানোর মতো query (SQLite) আছে; MySQL/PostgreSQL/SQL Server-এর পার্থক্য আলাদা note-এ।</p>
+  <div class="meta-row"><span>⏱ ~৯০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১৪টি প্রশ্ন + JOIN Visualizer + Top-20 practice set</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> SQL যেভাবে <i>লেখা</i> হয় (SELECT আগে) আর যেভাবে <i>চলে</i> (FROM আগে) — দুটো আলাদা। এই logical processing order বুঝলেই "alias WHERE-এ কেন চলে না", "HAVING কেন আলাদা", "window function WHERE-এ কেন নয়" — সব উত্তর পরিষ্কার হয়ে যায়।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  A["1. FROM / JOIN<br/>(table, join শর্ত)"] --> B["2. WHERE<br/>(row filter)"]
+  B --> C["3. GROUP BY<br/>(group তৈরি)"]
+  C --> D["4. HAVING<br/>(group filter)"]
+  D --> E["5. SELECT<br/>(expression, window fn)"]
+  E --> F["6. DISTINCT"]
+  F --> G["7. UNION / INTERSECT"]
+  G --> H["8. ORDER BY"]
+  H --> I["9. LIMIT / OFFSET"]
+</pre>
+
+<div class="note">
+  <p><b>Sample data (browser-এ চালানোর জন্য):</b> <code>company</code> DB — <code>departments(id, name)</code> (Engineering, Sales, HR, Finance) এবং <code>employees(id, name, dept_id, salary, manager_id, joined)</code> ৮ জন: Rahim 90000, Karim 75000, Salma 75000, Nasir 60000, Mitu 52000, Jahid 48000, Tania 45000 (dept NULL), Rony 120000। <code>shop</code> DB — <code>customers</code>, <code>orders(id, customer_id, amount, status, created)</code>, <code>products</code>। প্রতিবার <b>Run</b> চাপলে DB নতুন করে তৈরি হয়, তাই নির্ভয়ে <code>UPDATE/DELETE</code> চালান।</p>
+</div>
+
+<!-- ===================== Q1 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>SELECT</code> statement কী? Logical processing order কী?</h2>
+  <div class="say">
+    <p><code>SELECT</code> table থেকে data পড়ার (DQL) command: কোন column, কোন table, কোন শর্ত, কীভাবে group/sort/সীমিত। লেখার ক্রম: <code>SELECT → FROM → WHERE → GROUP BY → HAVING → ORDER BY → LIMIT</code>, কিন্তু <b>চলে</b> এই ক্রমে: <b>FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT (window সহ) → DISTINCT → ORDER BY → LIMIT</b>। তাই WHERE-এ SELECT-এর alias বা aggregate ব্যবহার করা যায় না (standard SQL), কিন্তু ORDER BY-এ alias চলে।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>SELECT   dept_id,                         -- ৫. কোন column/expression
+         COUNT(*)        AS headcount,
+         ROUND(AVG(salary)) AS avg_sal
+FROM     employees                         -- ১. কোন table
+WHERE    salary > 40000                    -- ২. row filter (group-এর আগে)
+GROUP BY dept_id                           -- ৩. group
+HAVING   COUNT(*) >= 2                     -- ৪. group filter (group-এর পরে)
+ORDER BY avg_sal DESC                      -- ৮. alias এখানে চলে (SELECT আগেই হয়েছে)
+LIMIT    5;                                -- ৯. শেষে সীমা</code></pre>
+
+  <h3>প্রতিটি ধাপে কী ঘটে</h3>
+  <ol>
+    <li><b>FROM/JOIN:</b> table(গুলো) নির্ধারণ, join করে বিশাল intermediate row-সেট।</li>
+    <li><b>WHERE:</b> প্রতিটি row আলাদাভাবে filter — এখানে aggregate (<code>SUM</code>) নেই, কারণ group এখনও হয়নি।</li>
+    <li><b>GROUP BY:</b> row-গুলো key অনুযায়ী bucket-এ।</li>
+    <li><b>HAVING:</b> bucket (group) filter — aggregate ব্যবহারযোগ্য।</li>
+    <li><b>SELECT:</b> এখন expression/alias/window function হিসাব হয়।</li>
+    <li><b>DISTINCT, ORDER BY, LIMIT:</b> ফলাফল ছেঁকে, সাজিয়ে, কেটে দেওয়া।</li>
+  </ol>
+
+  <div class="tablewrap"><table>
+    <tr><th>প্রশ্ন</th><th>ব্যাখ্যা (logical order থেকে)</th></tr>
+    <tr><td>WHERE-এ alias কেন নয়?</td><td>WHERE চলে SELECT-এর আগে; alias তখনও জন্মায়নি। (MySQL/SQLite শিথিল — সীমিত অনুমতি দেয়; PostgreSQL/SQL Server/Oracle দেয় না। পোর্টেবল কোডে এড়ান।)</td></tr>
+    <tr><td>ORDER BY-এ alias কেন চলে?</td><td>ORDER BY SELECT-এর পরে।</td></tr>
+    <tr><td>Window function WHERE-এ কেন নয়?</td><td>Window SELECT ধাপে হিসাব হয়; WHERE-এর পরে। ফিল্টার করতে subquery/CTE-তে মুড়ে বাইরে WHERE।</td></tr>
+    <tr><td>GROUP BY-তে না-থাকা column SELECT-এ?</td><td>Standard SQL error (<code>ONLY_FULL_GROUP_BY</code>)। SQLite/পুরনো MySQL নীরবে যেকোনো row-র মান দেয় — বিপজ্জনক।</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run>-- alias SELECT-এ সংজ্ঞায়িত → ORDER BY-এ ব্যবহারযোগ্য
+SELECT name, salary * 12 AS annual FROM employees ORDER BY annual DESC LIMIT 3;</code></pre>
+<p>এবার WHERE-এ aggregate দিলে কী হয় দেখুন (error আসবে — এটাই প্রত্যাশিত):</p>
+<pre><code class="language-sql" data-run>-- WHERE-এ aggregate দিলে error হয়: "misuse of aggregate" — চালিয়ে দেখুন
+SELECT dept_id FROM employees WHERE COUNT(*) > 1 GROUP BY dept_id;</code></pre>
+
+  <div class="note">
+    <p><b>Dialect:</b> row সীমিত করা — MySQL/PostgreSQL/SQLite: <code>LIMIT n [OFFSET m]</code>; SQL Server: <code>SELECT TOP n ...</code> বা <code>OFFSET m ROWS FETCH NEXT n ROWS ONLY</code>; Oracle 12c+ ও standard SQL: <code>FETCH FIRST n ROWS ONLY</code> (পুরনো Oracle: <code>ROWNUM</code>)। Alias-in-WHERE: SQLite ও MySQL (WHERE-এ নয়, কিন্তু HAVING/GROUP BY-এ) শিথিল।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>SELECT *</code> production code-এ এড়ান: column বাড়লে break, অপ্রয়োজনীয় I/O, covering index ব্যর্থ। আর "SQL ওপর থেকে নিচে চলে" — ভুল ধারণা; logical order আলাদা (optimizer বাস্তবে আরও পুনর্বিন্যাস করে, কিন্তু ফলাফল logical order-এর সমান হতে বাধ্য)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>SELECT-এ subquery (scalar) কোন ধাপে চলে?</li>
+    <li>Optimizer কি WHERE-কে JOIN-এর আগে "push down" করতে পারে? (হ্যাঁ — predicate pushdown; কিন্তু OUTER JOIN-এ ON বনাম WHERE ফারাক ফলাফল বদলায়)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q2 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>INSERT, UPDATE, DELETE — এবং upsert</h2>
+  <div class="say">
+    <p>DML-এর তিন কমান্ড: <code>INSERT</code> (নতুন row), <code>UPDATE ... SET ... WHERE</code> (বিদ্যমান row বদল), <code>DELETE FROM ... WHERE</code> (row মোছা)। <b>WHERE ভুলে গেলে সব row প্রভাবিত</b> — তাই transaction + আগে <code>SELECT</code> দিয়ে যাচাই। <b>Upsert</b> = আছে তো update, নেই তো insert: PostgreSQL/SQLite <code>INSERT ... ON CONFLICT DO UPDATE</code>; MySQL <code>ON DUPLICATE KEY UPDATE</code>; SQL Server/Oracle <code>MERGE</code>।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="shop">-- INSERT: single, multi-row, ও SELECT থেকে
+INSERT INTO products(name, price, stock) VALUES ('Webcam', 3500, 12);
+INSERT INTO products(name, price, stock) VALUES ('Cable', 150, 100), ('Hub', 1800, 25);
+SELECT * FROM products;
+
+-- UPDATE: শর্তসহ, CASE সহ, অন্য column ব্যবহার করে
+UPDATE products SET price = price * 1.10 WHERE stock > 30;          -- ১০% বাড়ানো
+UPDATE products SET stock = CASE WHEN stock = 0 THEN 5 ELSE stock END;
+SELECT name, price, stock FROM products ORDER BY id;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="shop">-- UPSERT (SQLite/PostgreSQL): id=2 (Mouse) আছে → update; id=9 নেই → insert
+INSERT INTO products(id, name, price, stock) VALUES (2, 'Mouse', 650, 10)
+  ON CONFLICT(id) DO UPDATE SET price = excluded.price, stock = stock + excluded.stock;
+INSERT INTO products(id, name, price, stock) VALUES (9, 'Pad', 300, 7)
+  ON CONFLICT(id) DO UPDATE SET price = excluded.price;
+SELECT * FROM products ORDER BY id;
+
+-- DELETE + RETURNING (SQLite 3.35+/PostgreSQL): কী মুছলাম দেখা
+DELETE FROM orders WHERE status = 'cancelled' RETURNING id, customer_id, amount;</code></pre>
+
+  <h3>Production-এর অভ্যাস</h3>
+  <ul>
+    <li><b>নিরাপদ UPDATE/DELETE:</b> আগে <code>SELECT count(*) ... WHERE …</code>, তারপর <code>BEGIN; UPDATE ...; -- row count দেখুন; COMMIT/ROLLBACK</code>।</li>
+    <li><b>বিশাল update:</b> একবারে কোটি row নয় — batch (<code>WHERE id BETWEEN … LIMIT</code>) নাহলে long transaction, lock, replication lag, bloat।</li>
+    <li><b>Bulk insert:</b> multi-row <code>VALUES</code>, <code>COPY</code> (PostgreSQL), <code>LOAD DATA</code> (MySQL), Django <code>bulk_create(batch_size=…)</code> — প্রতি row আলাদা INSERT/round-trip নয়।</li>
+    <li><b>Idempotency:</b> upsert/<code>ON CONFLICT DO NOTHING</code> দিয়ে retry-safe write।</li>
+    <li><b>Atomic increment:</b> <code>SET stock = stock - 1</code> (race-safe) — Python-এ পড়ে, কমিয়ে, লিখলে lost update। Django <code>F("stock") - 1</code>।</li>
+  </ul>
+
+  <div class="note">
+    <p><b>Dialect:</b> MySQL: <code>INSERT ... ON DUPLICATE KEY UPDATE price = VALUES(price)</code> (বা <code>AS new</code> alias, 8.0.19+), <code>INSERT IGNORE</code>, <code>REPLACE</code> (delete+insert — সাবধান: FK/trigger প্রভাব)। SQL Server: <code>MERGE</code> (concurrency bug-প্রবণ, <code>HOLDLOCK</code>)। <code>RETURNING</code> PostgreSQL/SQLite-এ; SQL Server-এ <code>OUTPUT</code>; MySQL-এ নেই (MariaDB-তে আছে)।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>UPDATE employees SET salary = 0;</code> (WHERE ছাড়া) = পুরো কোম্পানির বেতন শূন্য। MySQL-এ <code>SET sql_safe_updates=1</code>। আর <code>INSERT</code>-এ column list না দেওয়া (<code>INSERT INTO t VALUES (…)</code>) — column যোগ হলে ভেঙে যায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>UPDATE with JOIN (<code>UPDATE ... FROM</code> PostgreSQL/SQLite; <code>UPDATE a JOIN b</code> MySQL)?</li>
+    <li>DELETE vs TRUNCATE? → <a href="db-fundamentals.html">Database Fundamentals</a></li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q3 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Data filter করা (<code>WHERE</code>, <code>LIKE</code>, <code>IN</code>, <code>BETWEEN</code>, <code>EXISTS</code>) এবং <code>WHERE</code> বনাম <code>HAVING</code></h2>
+  <div class="say">
+    <p><b>WHERE</b> group হওয়ার <b>আগে</b> প্রতিটি row filter করে (aggregate ব্যবহারযোগ্য নয়, index কাজে লাগে)। <b>HAVING</b> group হওয়ার <b>পরে</b> group filter করে (aggregate ব্যবহারযোগ্য)। যে শর্ত aggregate-নির্ভর নয় তা WHERE-এ রাখুন — আগেই row কমে, দ্রুত।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- তুলনা ও যুক্তি: AND/OR/NOT, প্যারেন্থেসিস গুরুত্বপূর্ণ
+SELECT name, salary FROM employees WHERE salary >= 60000 AND (dept_id = 1 OR dept_id = 2);
+
+-- IN, BETWEEN (দুই প্রান্তই inclusive), LIKE (% = যেকোনো, _ = ঠিক ১ অক্ষর)
+SELECT name FROM employees WHERE dept_id IN (2, 3);
+SELECT name, joined FROM employees WHERE joined BETWEEN '2019-01-01' AND '2020-12-31';
+SELECT name FROM employees WHERE name LIKE 'K%' OR name LIKE '_o%';
+
+-- EXISTS: অন্তত একজন কর্মচারী আছে এমন department
+SELECT d.name FROM departments d
+WHERE EXISTS (SELECT 1 FROM employees e WHERE e.dept_id = d.id);</code></pre>
+
+<pre><code class="language-sql" data-run>-- WHERE বনাম HAVING — একসাথে
+SELECT dept_id, COUNT(*) AS n, ROUND(AVG(salary)) AS avg_sal
+FROM employees
+WHERE salary > 45000          -- row-level: আগে Tania (45000) বাদ
+GROUP BY dept_id
+HAVING COUNT(*) >= 2;         -- group-level: ২+ জনের department
+
+-- একই ফলাফল, কিন্তু অদক্ষ: non-aggregate শর্ত HAVING-এ (সব group বানিয়ে পরে ছাঁটা)
+SELECT dept_id, COUNT(*) FROM employees GROUP BY dept_id HAVING dept_id = 1;
+-- ভালো:
+SELECT dept_id, COUNT(*) FROM employees WHERE dept_id = 1 GROUP BY dept_id;</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>WHERE</th><th>HAVING</th></tr>
+    <tr><td>কখন চলে</td><td>GROUP BY-এর আগে</td><td>GROUP BY-এর পরে</td></tr>
+    <tr><td>Filter করে</td><td>row</td><td>group</td></tr>
+    <tr><td>Aggregate (<code>SUM</code>, <code>COUNT</code>)</td><td>না</td><td>হ্যাঁ</td></tr>
+    <tr><td>GROUP BY ছাড়া</td><td>হ্যাঁ</td><td>সম্ভব (পুরো table এক group)</td></tr>
+    <tr><td>Index</td><td>ব্যবহৃত হতে পারে</td><td>সাধারণত না</td></tr>
+  </table></div>
+
+  <h3>ফিল্টারিং-এর সূক্ষ্ম বিষয়</h3>
+  <ul>
+    <li><b><code>LIKE 'abc%'</code></b> (prefix) index ব্যবহার করতে পারে; <b><code>LIKE '%abc'</code></b> বা <code>'%abc%'</code> পারে না (full scan) — full-text/trigram index (<code>pg_trgm</code>, <code>FULLTEXT</code>)।</li>
+    <li><b>Case:</b> PostgreSQL <code>LIKE</code> case-sensitive (<code>ILIKE</code> insensitive); MySQL collation অনুযায়ী (সাধারণত insensitive); SQLite ASCII-তে insensitive।</li>
+    <li><b><code>BETWEEN</code></b> inclusive; তারিখে <code>BETWEEN '2024-01-01' AND '2024-01-31'</code> timestamp-এ ৩১ তারিখের দুপুর বাদ দেয় — <code>created &gt;= '2024-01-01' AND created &lt; '2024-02-01'</code> (half-open) নিরাপদ।</li>
+    <li><b><code>IN (subquery)</code> বনাম <code>EXISTS</code>:</b> সাধারণত optimizer সমান plan করে; NULL-এর কারণে <code>NOT IN</code> বিপজ্জনক (পরের প্রশ্ন)।</li>
+    <li><b>Sargable শর্ত:</b> <code>WHERE YEAR(joined) = 2020</code> index আটকায়; <code>joined &gt;= '2020-01-01' AND joined &lt; '2021-01-01'</code> index পায়।</li>
+    <li><b>OR</b> একাধিক column-এ index দুর্বল — <code>UNION ALL</code>-এ ভাঙা বা composite/bitmap।</li>
+  </ul>
+
+  <div class="trap">
+    <p><code>WHERE a = 1 OR b = 2 AND c = 3</code> — <code>AND</code> আগে বাঁধে! প্রায়ই ভুল ফলাফল; সবসময় বন্ধনী দিন। আর <code>HAVING</code>-এ SELECT alias: MySQL/SQLite চলে, PostgreSQL/SQL Server-এ চলে না (aggregate আবার লিখুন)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>LIKE</code> বনাম <code>REGEXP</code>/<code>~</code> বনাম full-text search?</li>
+    <li>"Sargable" কী? উদাহরণ দিন।</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q4 NULL ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>NULL</code> কী? Three-valued logic, <code>COALESCE</code>, <code>NOT IN</code> ফাঁদ</h2>
+  <div class="say">
+    <p><code>NULL</code> মানে "অজানা/অনুপস্থিত মান" — শূন্য বা খালি string নয়। এর সাথে যেকোনো তুলনা (<code>=, &lt;, &lt;&gt;</code>, এমনকি <code>NULL = NULL</code>) ফল দেয় <b>UNKNOWN</b>; WHERE শুধু TRUE row রাখে। তাই <code>IS NULL</code>/<code>IS NOT NULL</code> ব্যবহার করতে হয়। Aggregate (<code>COUNT(col), SUM, AVG, MIN, MAX</code>) NULL <b>উপেক্ষা</b> করে; <code>COUNT(*)</code> করে না। <code>COALESCE(a, b, …)</code> প্রথম non-NULL দেয়; <code>NULLIF(a, b)</code> সমান হলে NULL দেয় (divide-by-zero এড়াতে)।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>SELECT
+  NULL = NULL        AS eq_null,        -- NULL (UNKNOWN), TRUE নয়!
+  NULL IS NULL       AS is_null,        -- 1
+  1 + NULL           AS arith,          -- NULL (NULL ছড়ায়)
+  NULL AND 0         AS and_false,      -- 0  (UNKNOWN AND FALSE = FALSE)
+  NULL OR 1          AS or_true,        -- 1  (UNKNOWN OR TRUE = TRUE)
+  COALESCE(NULL, NULL, 5) AS coalesce,  -- 5
+  NULLIF(10, 10)     AS nullif_same,    -- NULL
+  10 / NULLIF(0, 0)  AS safe_div;       -- NULL (error নয়)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>AND</th><th>TRUE</th><th>FALSE</th><th>UNKNOWN</th></tr>
+    <tr><td><b>TRUE</b></td><td>TRUE</td><td>FALSE</td><td>UNKNOWN</td></tr>
+    <tr><td><b>FALSE</b></td><td>FALSE</td><td>FALSE</td><td>FALSE</td></tr>
+    <tr><td><b>UNKNOWN</b></td><td>UNKNOWN</td><td>FALSE</td><td>UNKNOWN</td></tr>
+  </table></div>
+  <p>OR-এর জন্য উল্টো: <code>TRUE OR UNKNOWN = TRUE</code>, <code>FALSE OR UNKNOWN = UNKNOWN</code>; <code>NOT UNKNOWN = UNKNOWN</code>।</p>
+
+<pre><code class="language-sql" data-run>-- NULL ও WHERE: Tania-র dept_id NULL
+SELECT name FROM employees WHERE dept_id = NULL;       -- ০ row! (সবসময় UNKNOWN)
+SELECT name FROM employees WHERE dept_id IS NULL;      -- Tania
+SELECT name FROM employees WHERE dept_id <> 1;         -- Tania আসে না (NULL <> 1 = UNKNOWN)
+SELECT name FROM employees WHERE dept_id <> 1 OR dept_id IS NULL;   -- Tania সহ</code></pre>
+
+<pre><code class="language-sql" data-run>-- Aggregate ও NULL
+SELECT COUNT(*)               AS all_rows,      -- 8
+       COUNT(manager_id)      AS non_null_mgr,  -- 6 (NULL বাদ)
+       COUNT(DISTINCT dept_id) AS distinct_dept,-- 3 (NULL গোনা হয় না)
+       AVG(manager_id)        AS avg_ignoring_null,   -- 9/6 = 1.5
+       SUM(manager_id) * 1.0 / COUNT(*) AS wrong_avg  -- 9/8 = 1.125
+FROM employees;
+
+-- GROUP BY-তে NULL নিজেই একটি group
+SELECT dept_id, COUNT(*) FROM employees GROUP BY dept_id;</code></pre>
+
+  <h3>সবচেয়ে বিখ্যাত ফাঁদ: <code>NOT IN</code> + NULL</h3>
+<pre><code class="language-sql" data-run>-- "কোন department-এ কেউ নেই?" (উত্তর: Finance) — NOT IN দিয়ে ভুল পথ:
+SELECT name FROM departments
+WHERE id NOT IN (SELECT dept_id FROM employees);     -- ০ row!! কারণ subquery-তে NULL (Tania) আছে
+
+-- কেন? id NOT IN (1,2,3,NULL)  ==  id<>1 AND id<>2 AND id<>3 AND id<>NULL
+--                                  → শেষ term UNKNOWN → পুরো AND কখনো TRUE নয়
+
+-- ঠিক পথ ১: NOT EXISTS (NULL-safe)
+SELECT d.name FROM departments d
+WHERE NOT EXISTS (SELECT 1 FROM employees e WHERE e.dept_id = d.id);
+
+-- ঠিক পথ ২: subquery থেকে NULL বাদ
+SELECT name FROM departments
+WHERE id NOT IN (SELECT dept_id FROM employees WHERE dept_id IS NOT NULL);
+
+-- ঠিক পথ ৩: LEFT JOIN ... IS NULL (anti-join)
+SELECT d.name FROM departments d LEFT JOIN employees e ON e.dept_id = d.id WHERE e.id IS NULL;</code></pre>
+
+  <h3>আরও NULL নিয়ম</h3>
+  <ul>
+    <li><b>ORDER BY:</b> NULL কোথায় বসে DB-ভেদে আলাদা — PostgreSQL ও Oracle-এ ASC-এ শেষে (NULLS LAST default), MySQL/SQLite/SQL Server-এ শুরুতে। নিয়ন্ত্রণ: <code>NULLS FIRST/LAST</code> (PG, Oracle, SQLite 3.30+), অন্যত্র <code>ORDER BY col IS NULL, col</code>।</li>
+    <li><b>DISTINCT/GROUP BY/UNION:</b> NULL-গুলোকে একই ধরা হয় (এখানে "equal" নয়, "not distinct")। <code>IS NOT DISTINCT FROM</code> (PG) বা <code>&lt;=&gt;</code> (MySQL) null-safe equality।</li>
+    <li><b>UNIQUE constraint:</b> একাধিক NULL চলে (SQL Server বাদে)।</li>
+    <li><b>String concat:</b> <code>'a' || NULL = NULL</code> (PG/SQLite); MySQL <code>CONCAT</code>-এও NULL; <code>CONCAT_WS</code> NULL এড়ায়। Oracle-এ <code>''</code> = NULL (বিশেষ ব্যতিক্রম!)।</li>
+    <li><b>CHECK constraint:</b> UNKNOWN = পাস (<code>CHECK (age &gt; 0)</code>-এ NULL age ঢুকে যায়) — <code>NOT NULL</code> আলাদা দিন।</li>
+    <li><b>NULL-সহ column design:</b> অর্থপূর্ণ "অনুপস্থিত"-এর জন্যই NULL; "০" বা "" দিয়ে কৃত্রিম প্রতিস্থাপন নয়।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"<code>COUNT(col)</code> আর <code>COUNT(*)</code> একই" — না; NULL থাকলে আলাদা। "<code>NOT IN</code> আর <code>NOT EXISTS</code> সমান" — NULL থাকলে নয়, এবং এটিই senior interview-এর প্রিয় প্রশ্ন। আর <code>WHERE col != 'x'</code> NULL row বাদ দেয় — চাইলে <code>OR col IS NULL</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Three-valued logic কী? <code>NULL = NULL</code> কেন TRUE নয়?</li>
+    <li><code>LEFT JOIN</code>-এ right table-এর filter WHERE-এ দিলে কী হয়? (NULL row ঝরে যায়, OUTER JOIN আসলে INNER হয়ে যায় — ON-এ দিন)</li>
+    <li>Django ORM: <code>filter(x=None)</code> কী করে? (<code>IS NULL</code> তৈরি করে); <code>exclude(x=1)</code> NULL row-কে কীভাবে সামলায়?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q5 DISTINCT / UNION ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Unique record (<code>DISTINCT</code>), <code>UNION</code> বনাম <code>UNION ALL</code></h2>
+  <div class="say">
+    <p><code>DISTINCT</code> ফলাফলের সম্পূর্ণ row-র duplicate সরায় (sort বা hash লাগে)। <code>UNION</code> দুই query-র ফল জোড়া লাগিয়ে <b>duplicate সরায়</b> (দামি: sort/hash); <code>UNION ALL</code> duplicate <b>রাখে</b> (সস্তা, দ্রুত)। Duplicate সম্ভব না হলে বা চান-ই — সবসময় <code>UNION ALL</code>। শর্ত: দুই query-র column সংখ্যা সমান ও type সামঞ্জস্যপূর্ণ; column নাম প্রথম query থেকে।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- DISTINCT: row-র সম্পূর্ণ সমন্বয় unique; NULL একটি মান
+SELECT DISTINCT dept_id FROM employees;                 -- 1,2,3,NULL
+SELECT DISTINCT dept_id, salary FROM employees ORDER BY dept_id, salary;   -- জোড়া হিসেবে unique
+SELECT COUNT(DISTINCT salary) AS distinct_salaries FROM employees;   -- 7 (75000 দুবার)</code></pre>
+
+<pre><code class="language-sql" data-run data-db="shop">-- UNION বনাম UNION ALL
+SELECT name FROM customers WHERE city = 'Dhaka'
+UNION
+SELECT name FROM customers WHERE name LIKE 'A%';        -- Anika একবারই
+
+SELECT name FROM customers WHERE city = 'Dhaka'
+UNION ALL
+SELECT name FROM customers WHERE name LIKE 'A%';        -- Anika দুবার</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Operator</th><th>কাজ</th><th>Duplicate</th></tr>
+    <tr><td><code>UNION</code></td><td>দুই সেট যোগ</td><td>সরায় (ধীর)</td></tr>
+    <tr><td><code>UNION ALL</code></td><td>দুই সেট যোগ</td><td>রাখে (দ্রুত)</td></tr>
+    <tr><td><code>INTERSECT</code></td><td>দুই সেটেই আছে এমন row</td><td>সরায় (<code>INTERSECT ALL</code> PG-তে)</td></tr>
+    <tr><td><code>EXCEPT</code> (Oracle: <code>MINUS</code>)</td><td>প্রথমে আছে, দ্বিতীয়ে নেই</td><td>সরায়</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run data-db="shop">-- INTERSECT / EXCEPT (set operations)
+SELECT id FROM customers WHERE city = 'Dhaka'
+INTERSECT
+SELECT customer_id FROM orders WHERE status = 'paid';     -- Dhaka-র যাদের paid order আছে
+
+SELECT id FROM customers
+EXCEPT
+SELECT customer_id FROM orders;                           -- যাদের কোনো order নেই (Dipu)</code></pre>
+
+  <div class="note">
+    <p><b>Dialect:</b> MySQL 8.0.31+ এ <code>INTERSECT/EXCEPT</code> এসেছে (আগে ছিল না → <code>IN/EXISTS</code> বা JOIN দিয়ে)। <code>ORDER BY</code> union-এর শেষে একবারই (পুরো ফলাফলের উপর); প্রতিটি অংশে আলাদা ORDER BY/LIMIT চাইলে বন্ধনী/subquery। <code>FULL OUTER JOIN</code>-এর অনুকরণ MySQL-এ: <code>LEFT JOIN UNION RIGHT JOIN</code>।</p>
+  </div>
+
+  <div class="trap">
+    <p>"<code>SELECT DISTINCT</code> কয়েকটি column-এ শুধু প্রথম column unique করে" — ভুল: সমস্ত selected column-এর <i>সংমিশ্রণ</i>। আর performance-এর জন্য "<code>DISTINCT</code> দিয়ে duplicate JOIN ঢাকা" ঠিক নয় — join-এর ভুল শর্ত থাকলে row বিস্ফোরণ ঢাকা পড়ে; মূল কারণ ঠিক করুন (বা <code>EXISTS</code> ব্যবহার করুন)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>DISTINCT</code> বনাম <code>GROUP BY</code> — কখন সমান, কখন নয়? (aggregate লাগলে GROUP BY; PG-তে <code>DISTINCT ON (col)</code> — প্রতি group-এর প্রথম row)</li>
+    <li>UNION কীভাবে duplicate খোঁজে? (sort-merge/hash aggregate — তাই ধীর)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q6 GROUP BY ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>GROUP BY</code> ও aggregate function — <code>COUNT(*)</code> / <code>COUNT(col)</code> / <code>COUNT(DISTINCT)</code>, SUM, AVG, MIN, MAX</h2>
+  <div class="say">
+    <p><code>GROUP BY</code> row-গুলোকে নির্দিষ্ট column-এর মান অনুযায়ী bucket করে; প্রতি bucket-এ aggregate function (<code>COUNT, SUM, AVG, MIN, MAX</code>) একটি মান দেয়। SELECT-এ থাকতে পারবে কেবল GROUP BY column বা aggregate। <code>COUNT(*)</code> সব row, <code>COUNT(col)</code> non-NULL, <code>COUNT(DISTINCT col)</code> অনন্য non-NULL মান গোনে।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- প্রতি department-এ: কর্মী সংখ্যা, মোট/গড়/সর্বোচ্চ/সর্বনিম্ন বেতন
+SELECT d.name AS dept,
+       COUNT(e.id)          AS headcount,    -- LEFT JOIN-এ COUNT(e.id) ঠিক; COUNT(*) Finance-কে ১ দেখাত!
+       SUM(e.salary)        AS total_sal,
+       ROUND(AVG(e.salary)) AS avg_sal,
+       MAX(e.salary)        AS max_sal,
+       MIN(e.salary)        AS min_sal
+FROM departments d
+LEFT JOIN employees e ON e.dept_id = d.id
+GROUP BY d.id, d.name
+ORDER BY headcount DESC;</code></pre>
+
+  <p>উপরের query-তে Finance-এ কর্মী ০ — <code>COUNT(*)</code> দিলে ১ দেখাত, কারণ LEFT JOIN-এ Finance-এর একটি (NULL-ভরা) row তৈরি হয়। <code>COUNT(e.id)</code> NULL গোনে না।</p>
+
+<pre><code class="language-sql" data-run data-db="company">-- COUNT-এর তিন রূপ
+SELECT COUNT(*) AS rows_all, COUNT(dept_id) AS rows_with_dept, COUNT(DISTINCT dept_id) AS depts FROM employees;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="shop">-- একাধিক column-এ group; HAVING দিয়ে group ছাঁটা
+SELECT customer_id, status, COUNT(*) AS n, SUM(amount) AS total
+FROM orders GROUP BY customer_id, status HAVING SUM(amount) >= 500 ORDER BY customer_id;
+
+-- Conditional aggregation (pivot-এর মতো): প্রতি customer-এর paid ও cancelled আলাদা column-এ
+SELECT customer_id,
+       SUM(CASE WHEN status = 'paid'      THEN amount ELSE 0 END) AS paid_total,
+       SUM(CASE WHEN status = 'cancelled' THEN amount ELSE 0 END) AS cancelled_total,
+       COUNT(CASE WHEN status = 'paid' THEN 1 END)               AS paid_orders
+FROM orders GROUP BY customer_id;</code></pre>
+
+  <h3>বিষয়গুলো যা senior জানে</h3>
+  <ul>
+    <li><b>Aggregate শূন্য row-এ:</b> <code>SELECT COUNT(*), SUM(x) FROM empty</code> → <code>0</code> ও <code>NULL</code> (SUM = NULL!) — <code>COALESCE(SUM(x), 0)</code>।</li>
+    <li><b>MAX/MIN</b> যেকোনো ordered type-এ (string, date); NULL উপেক্ষা। MAX-র সাথে সংশ্লিষ্ট row-র অন্য column চাইলে → window/subquery (পরে)।</li>
+    <li><b>GROUP BY expression:</b> <code>GROUP BY strftime('%Y-%m', created)</code> (SQLite); PG <code>date_trunc('month', created)</code>; MySQL <code>DATE_FORMAT</code>; SQL Server <code>FORMAT/EOMONTH</code>।</li>
+    <li><b>ROLLUP/CUBE/GROUPING SETS</b> (PG, MySQL ROLLUP, SQL Server, Oracle): subtotal/grand total এক query-তে। SQLite-এ নেই।</li>
+    <li><b>Aggregate এর উপর aggregate</b> সরাসরি নয়: <code>AVG(SUM(x))</code> → subquery/CTE-তে।</li>
+    <li><b>STRING_AGG / GROUP_CONCAT:</b> group-এর মান একটি string-এ।</li>
+    <li><b>Performance:</b> GROUP BY column-এ index থাকলে sort এড়ানো (streaming aggregate); নইলে hash aggregate/sort।</li>
+  </ul>
+
+<pre><code class="language-sql" data-run>SELECT d.name, GROUP_CONCAT(e.name, ', ') AS members     -- PG: STRING_AGG(e.name, ', '), MySQL: GROUP_CONCAT(e.name SEPARATOR ', ')
+FROM departments d JOIN employees e ON e.dept_id = d.id
+GROUP BY d.id, d.name;
+
+SELECT COUNT(*) AS n, SUM(salary) AS s, COALESCE(SUM(salary), 0) AS safe_sum
+FROM employees WHERE salary > 1000000;                   -- শূন্য row: n=0, s=NULL</code></pre>
+
+  <div class="trap">
+    <p>LEFT JOIN + <code>COUNT(*)</code> = ভুল গণনা (অনুপস্থিত child-কেও ১ গোনে)। আর "ONLY_FULL_GROUP_BY" বন্ধ থাকলে MySQL <code>SELECT name, MAX(salary) GROUP BY dept_id</code> নীরবে যেকোনো <code>name</code> দেয় — "সর্বোচ্চ বেতনের কর্মীর নাম" এভাবে পাওয়া যায় না; সঠিক পথ window function বা correlated subquery।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>GROUP BY 1, 2</code> (পজিশন) ব্যবহার ঠিক? (সুবিধাজনক, কিন্তু নড়বড়ে — column বদলে ভাঙে)</li>
+    <li>Aggregate function-কে <code>FILTER (WHERE ...)</code> দেওয়া (PG, SQLite 3.30+) — <code>CASE</code>-এর বিকল্প?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q7 ORDER LIMIT ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Sorting (<code>ORDER BY</code>), <code>LIMIT/OFFSET</code> ও pagination (keyset trap)</h2>
+  <div class="say">
+    <p><code>ORDER BY col [ASC|DESC]</code> ফলাফল সাজায় (default ASC); একাধিক column, expression, alias, position দেওয়া যায়। <b>ORDER BY ছাড়া row-র কোনো ক্রমের নিশ্চয়তা নেই।</b> <code>LIMIT n OFFSET m</code> (PG/MySQL/SQLite) প্রথম m টি বাদ দিয়ে n টি আনে — pagination-এ ব্যবহৃত। কিন্তু বড় <code>OFFSET</code> ধীর (m+n row পড়ে m ফেলে দেয়) এবং concurrent write-এ row দ্বিগুণ/বাদ পড়ে → <b>keyset (cursor) pagination</b>।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- একাধিক sort key; tie-break না দিলে ক্রম অনির্ধারিত
+SELECT name, dept_id, salary FROM employees ORDER BY salary DESC, name ASC;
+
+-- Top-3 (LIMIT) এবং page ২ (OFFSET)
+SELECT name, salary FROM employees ORDER BY salary DESC, id LIMIT 3;
+SELECT name, salary FROM employees ORDER BY salary DESC, id LIMIT 3 OFFSET 3;
+
+-- NULL কোথায় বসে? (Tania-র dept_id NULL) — SQLite-এ NULL ছোট ধরা হয়
+SELECT name, dept_id FROM employees ORDER BY dept_id;
+SELECT name, dept_id FROM employees ORDER BY dept_id IS NULL, dept_id;    -- NULL শেষে (সব DB-তে চলে)</code></pre>
+
+  <h3>Keyset pagination — OFFSET-এর বিকল্প</h3>
+  <p>"শেষ দেখা row-র পরের n টি" — <code>WHERE</code> দিয়ে সরাসরি index-এ লাফ দেয়, OFFSET-এর মতো row পড়ে ফেলে দেয় না:</p>
+<pre><code class="language-sql" data-run>-- Page 1 (ORDER BY salary DESC, id ASC): শেষ row = (75000, id=2)
+SELECT id, name, salary FROM employees ORDER BY salary DESC, id ASC LIMIT 3;
+
+-- Page 2: "(salary, id) এর ক্রমে (75000, 2)-এর পরের ৩টি"
+SELECT id, name, salary FROM employees
+WHERE salary < 75000 OR (salary = 75000 AND id > 2)
+ORDER BY salary DESC, id ASC LIMIT 3;
+
+-- (PG/MySQL/SQLite 3.15+) row-value তুলনা — mixed ASC/DESC হলে এভাবে লেখা যায় না, তাই উপরেরটাই নিরাপদ
+-- WHERE (salary, id) < (75000, 2)  -- শুধু উভয় column একই দিকে sort হলে</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>OFFSET pagination</th><th>Keyset (cursor) pagination</th></tr>
+    <tr><td>খরচ (page ১০,০০০)</td><td>O(offset + n) — ক্রমশ ধীর</td><td>O(n) — index seek, ধ্রুব</td></tr>
+    <tr><td>Concurrent insert/delete</td><td>row দ্বিগুণ বা বাদ</td><td>স্থিতিশীল</td></tr>
+    <tr><td>যেকোনো page-এ লাফ</td><td>হ্যাঁ</td><td>না (শুধু next/prev)</td></tr>
+    <tr><td>Total count</td><td>সহজ (কিন্তু <code>COUNT(*)</code> নিজেই ধীর)</td><td>আলাদা</td></tr>
+    <tr><td>দরকার</td><td>শুধু ORDER BY</td><td>deterministic unique sort key + composite index</td></tr>
+    <tr><td>Django/DRF</td><td><code>LimitOffsetPagination</code>, <code>PageNumberPagination</code></td><td><code>CursorPagination</code></td></tr>
+  </table></div>
+
+  <div class="note">
+    <p><b>Dialect:</b> SQL Server: <code>SELECT TOP 3 ...</code> বা <code>ORDER BY ... OFFSET 3 ROWS FETCH NEXT 3 ROWS ONLY</code> (ORDER BY বাধ্যতামূলক); Oracle 12c+: <code>FETCH FIRST 3 ROWS ONLY</code> / <code>OFFSET</code>; পুরনো Oracle: <code>WHERE ROWNUM &lt;= 3</code> (ORDER BY-র আগে প্রয়োগ হয়, তাই subquery-তে মুড়তে হয়)। MySQL <code>LIMIT m, n</code> (অফসেট আগে!) সংক্ষিপ্ত রূপ — বিভ্রান্তিকর, <code>LIMIT n OFFSET m</code> লিখুন। <code>TOP n WITH TIES</code> / <code>FETCH FIRST n ROWS WITH TIES</code> tie-সহ।</p>
+  </div>
+
+  <div class="trap">
+    <p>Pagination-এ unique tie-break (<code>id</code>) ছাড়া <code>ORDER BY created</code> দিলে একই timestamp-র row page-এ পুনরাবৃত্তি/হারিয়ে যেতে পারে। আর <code>ORDER BY RANDOM()</code> বড় table-এ full sort — random sample-এর জন্য <code>TABLESAMPLE</code> বা random id সীমার ভেতরে। <code>ORDER BY</code> + <code>LIMIT</code> একত্রে optimizer "top-N heap sort" ব্যবহার করে — index থাকলে sort-ই লাগে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>লক্ষ-লক্ষ row-এর API-তে কোন pagination? (cursor; opaque token = encoded last key)</li>
+    <li>"Total pages" দেখাতে <code>COUNT(*)</code> ধীর হলে? (আনুমানিক count <code>pg_class.reltuples</code>, cache, "১০০০+")</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q8 JOIN ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>সব JOIN: INNER, LEFT, RIGHT, FULL, CROSS, SELF — এবং anti/semi join</h2>
+  <div class="say">
+    <p><b>JOIN</b> দুই table-এর row <code>ON</code> শর্তে মিলিয়ে একটি result বানায়। <b>INNER</b>: শুধু match হওয়া জোড়া। <b>LEFT</b>: বাম table-এর সব row, ডানে match না থাকলে NULL। <b>RIGHT</b>: উল্টো। <b>FULL OUTER</b>: দুই পক্ষের সব row। <b>CROSS</b>: cartesian product (m×n)। <b>SELF</b>: table নিজের সাথে (alias সহ) — যেমন employee ↔ manager। <b>Anti-join</b> (ডানে match নেই) = <code>LEFT JOIN … WHERE r.id IS NULL</code> / <code>NOT EXISTS</code>; <b>semi-join</b> (ডানে match আছে, row দ্বিগুণ না করে) = <code>EXISTS</code>/<code>IN</code>।</p>
+  </div>
+
+  <div class="widget" id="jnw">
+    <p><b>JOIN Visualizer:</b> বাম table <code>customers</code>, ডান table <code>orders</code> (<code>customer_id = 5</code> এমন orphan order আছে; Dipu-র কোনো order নেই)। Join type বেছে নিন — matched row সবুজ, unmatched লাল, আর নিচে resulting table।</p>
+    <div class="row">
+      <label>Join type
+        <select id="jnType">
+          <option value="inner">INNER JOIN</option>
+          <option value="left">LEFT JOIN</option>
+          <option value="right">RIGHT JOIN</option>
+          <option value="full">FULL OUTER JOIN</option>
+          <option value="cross">CROSS JOIN</option>
+          <option value="lanti">LEFT anti-join (ডানে match নেই)</option>
+          <option value="ranti">RIGHT anti-join (বামে match নেই)</option>
+          <option value="semi">LEFT semi-join (EXISTS)</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="jnDup"> আরও একটি order যোগ করুন (Anika-র ৩য়) — row duplication দেখুন</label>
+    </div>
+    <div class="stage" id="jnTables" style="display:grid;grid-template-columns:1fr 1fr;gap:14px"></div>
+    <div class="log" id="jnSql"></div>
+    <div class="stage" id="jnResult"></div>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="shop">-- INNER: দুই পক্ষেই match আছে এমন (Dipu নেই, orphan order নেই)
+SELECT c.name, o.id AS order_id, o.amount
+FROM customers c INNER JOIN orders o ON o.customer_id = c.id ORDER BY c.id, o.id;
+
+-- LEFT: সব customer, order না থাকলে NULL (Dipu)
+SELECT c.name, o.id AS order_id, o.amount
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id ORDER BY c.id, o.id;
+
+-- ফলাফলে row সংখ্যা: INNER ৬, LEFT ৭ (Dipu যোগ) — এই ডেটায় orphan order নেই তাই RIGHT/FULL-এর অতিরিক্ত row নেই</code></pre>
+
+<pre><code class="language-sql" data-run data-db="shop">-- RIGHT / FULL (SQLite 3.39+; MySQL-এ FULL নেই) — orphan দেখতে একটি order ঢুকাই
+INSERT INTO orders VALUES (99, 77, 123, 'paid', '2024-04-01');    -- customer 77 নেই!
+
+SELECT c.name, o.id AS order_id FROM customers c RIGHT JOIN orders o ON o.customer_id = c.id ORDER BY o.id;
+SELECT c.name, o.id AS order_id FROM customers c FULL  JOIN orders o ON o.customer_id = c.id ORDER BY c.id, o.id;
+
+-- Anti-join: যে order-এর customer নেই (orphan — data integrity সমস্যা ধরা)
+SELECT o.* FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE c.id IS NULL;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="shop">-- CROSS JOIN: সব সংমিশ্রণ (৩ product × ৪ customer = ১২)
+SELECT COUNT(*) AS combos FROM customers CROSS JOIN products;
+</code></pre>
+
+  
+
+<pre><code class="language-sql" data-run data-db="company">-- SELF JOIN (company DB): কর্মচারী ↔ manager
+SELECT e.name AS employee, m.name AS manager
+FROM employees e LEFT JOIN employees m ON m.id = e.manager_id ORDER BY e.id;
+
+-- Semi-join: যাদের অন্তত একজন অধস্তন আছে (managers) — JOIN করলে duplicate হত, EXISTS-এ নয়
+SELECT m.name FROM employees m
+WHERE EXISTS (SELECT 1 FROM employees s WHERE s.manager_id = m.id);
+
+-- Join + aggregate: প্রতি manager-এর অধস্তন সংখ্যা
+SELECT m.name, COUNT(s.id) AS reports
+FROM employees m JOIN employees s ON s.manager_id = m.id GROUP BY m.id, m.name ORDER BY reports DESC;</code></pre>
+
+  <h3>ON বনাম WHERE (OUTER JOIN-এ)</h3>
+<pre><code class="language-sql" data-run data-db="shop">-- LEFT JOIN-এ right-table শর্ত ON-এ: সব customer থাকে, শুধু paid order জোড়া লাগে
+SELECT c.name, o.id, o.status FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid' ORDER BY c.id, o.id;
+
+-- একই শর্ত WHERE-এ: NULL row ঝরে যায় → আসলে INNER JOIN হয়ে গেল (Dipu ও Bashir উধাও)
+SELECT c.name, o.id, o.status FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id WHERE o.status = 'paid' ORDER BY c.id, o.id;</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Join</th><th>ফলাফল সেট</th><th>MySQL/PG/SQL Server সমর্থন</th></tr>
+    <tr><td>INNER</td><td>A ∩ B (match)</td><td>সব</td></tr>
+    <tr><td>LEFT [OUTER]</td><td>A সব + match B</td><td>সব</td></tr>
+    <tr><td>RIGHT [OUTER]</td><td>B সব + match A</td><td>সব (অনেকে LEFT-এ উল্টে লেখে)</td></tr>
+    <tr><td>FULL [OUTER]</td><td>A ∪ B</td><td>PG, SQL Server, Oracle; <b>MySQL-এ নেই</b></td></tr>
+    <tr><td>CROSS</td><td>A × B</td><td>সব</td></tr>
+    <tr><td>NATURAL JOIN</td><td>একই নামের column-এ auto join</td><td>এড়ান (column যোগ হলে নীরবে বদলে যায়)</td></tr>
+  </table></div>
+
+  <h3>Join vs subquery, এবং join-এর ভেতরে</h3>
+  <ul>
+    <li><b>Join</b> দুই table-এর column একসাথে চাইলে। <b>Subquery/EXISTS</b> শুধু অস্তিত্ব যাচাইয়ে (row duplicate এড়ায়)। আধুনিক optimizer অনেক subquery-কে join-এ রূপান্তর করে — পারফরম্যান্স সাধারণত সমান; পড়ার সুবিধাই প্রধান বিবেচনা।</li>
+    <li><b>Join algorithm:</b> Nested Loop (ছোট outer + index), Hash Join (বড়, equality), Merge Join (sorted)। <code>EXPLAIN</code> দেখুন → <a href="db-index-perf.html">Index ও Performance</a>।</li>
+    <li><b>Join column-এ index</b> (বিশেষত FK) অত্যাবশ্যক।</li>
+    <li><b>One-to-many join-এ aggregate:</b> parent row দ্বিগুণ হয়ে <code>SUM</code> ফুলে যায় (fan-out) — আগে child aggregate করে তারপর join।</li>
+  </ul>
+
+  <div class="trap">
+    <p>এক-থেকে-বহু join-এর পর parent-এর column-এ <code>SUM</code> (যেমন customer.credit_limit) প্রতি child-এ গোনা হয় — fan-out trap। আর <code>NULL = NULL</code> join-এ মেলে না (NULL key-যুক্ত row INNER JOIN-এ হারায়)। <code>LEFT JOIN … WHERE right.col = x</code> আসলে INNER — ফিল্টার ON-এ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Join-এ row সংখ্যা কত হবে? (m×n সর্বোচ্চ; এক-থেকে-বহু হলে বহু-র সংখ্যা)</li>
+    <li>FULL JOIN MySQL-এ কীভাবে? (<code>LEFT JOIN … UNION … RIGHT JOIN</code>)</li>
+    <li><code>USING (col)</code> বনাম <code>ON</code>? (USING একই নামের column একবারই দেখায়)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q9 SUBQUERY ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Subquery — scalar, row/table, correlated, <code>EXISTS</code></h2>
+  <div class="say">
+    <p><b>Subquery</b> = অন্য query-র ভেতরের query (বন্ধনীতে)। ধরন: <b>Scalar</b> (১ row ১ column — যেকোনো expression-এর জায়গায়), <b>Row/Column list</b> (<code>IN (subquery)</code>), <b>Table (derived table)</b> (<code>FROM (subquery) t</code>), <b>Correlated</b> (বাইরের query-র column ব্যবহার করে — conceptually প্রতি outer row-এ একবার চলে), <b>EXISTS</b> (অস্তিত্ব, short-circuit)। CTE ও join-এর বিকল্প; কখনো পড়তে সহজ, কখনো ধীর।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">-- ১) Scalar subquery: গড়ের চেয়ে বেশি বেতন
+SELECT name, salary, (SELECT ROUND(AVG(salary)) FROM employees) AS company_avg
+FROM employees WHERE salary > (SELECT AVG(salary) FROM employees);
+
+-- ২) IN (list subquery): যে department-এ ৭০০০০+ বেতনের কেউ আছে
+SELECT name FROM departments WHERE id IN (SELECT dept_id FROM employees WHERE salary >= 70000);
+
+-- ৩) Derived table (FROM-এ): প্রতি dept-এর গড়, তারপর তার সাথে তুলনা
+SELECT e.name, e.salary, t.avg_sal
+FROM employees e JOIN (SELECT dept_id, AVG(salary) AS avg_sal FROM employees GROUP BY dept_id) t
+  ON t.dept_id = e.dept_id
+WHERE e.salary > t.avg_sal;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- ৪) Correlated subquery: নিজের department-এর গড়ের চেয়ে বেশি পাওয়া কর্মচারী
+SELECT e.name, e.dept_id, e.salary
+FROM employees e
+WHERE e.salary > (SELECT AVG(salary) FROM employees x WHERE x.dept_id = e.dept_id);   -- e.dept_id outer থেকে
+
+-- ৫) EXISTS বনাম NOT EXISTS
+SELECT d.name AS dept_with_staff FROM departments d WHERE EXISTS     (SELECT 1 FROM employees e WHERE e.dept_id = d.id);
+SELECT d.name AS empty_dept      FROM departments d WHERE NOT EXISTS (SELECT 1 FROM employees e WHERE e.dept_id = d.id);
+
+-- ৬) সর্বোচ্চ বেতনের কর্মচারী (subquery-তে MAX)
+SELECT name, salary FROM employees WHERE salary = (SELECT MAX(salary) FROM employees);</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>কোথায়</th><th>নোট</th></tr>
+    <tr><td>Scalar</td><td>SELECT list, WHERE, SET</td><td>একাধিক row ফিরলে error (PG/MySQL); SQLite প্রথমটি নেয়!</td></tr>
+    <tr><td><code>IN</code> / <code>ANY</code> / <code>ALL</code></td><td>WHERE</td><td><code>x &gt; ALL (subq)</code> = max-এর চেয়ে বড়; NULL ফাঁদ</td></tr>
+    <tr><td>Derived table</td><td>FROM</td><td>alias বাধ্যতামূলক; আগে aggregate করে join</td></tr>
+    <tr><td>Correlated</td><td>WHERE/SELECT</td><td>naive plan = O(n²); আধুনিক optimizer decorrelate করে — তবু সব সময় নয়</td></tr>
+    <tr><td><code>EXISTS</code></td><td>WHERE</td><td>প্রথম match-এই থামে; <code>SELECT 1</code>/<code>*</code> কোনো ফারাক নেই</td></tr>
+    <tr><td>Lateral</td><td>FROM (PG <code>LATERAL</code>, SQL Server <code>CROSS APPLY</code>, MySQL 8.0.14+)</td><td>প্রতি outer row-এ top-N subquery</td></tr>
+  </table></div>
+
+  <h3>Join না subquery?</h3>
+  <ul>
+    <li><b>Subquery বেছে নিন</b> যখন শুধু existence/filter দরকার ও child-এর column লাগে না (<code>EXISTS</code> — row duplicate হয় না)।</li>
+    <li><b>Join বেছে নিন</b> যখন দুই table-এর column চাই বা বহু column filter।</li>
+    <li><b>Correlated scalar subquery SELECT-এ</b> (প্রতি row-এ একটি lookup) সুবিধাজনক কিন্তু বিশাল table-এ ধীর হতে পারে → LEFT JOIN + aggregate বা window।</li>
+    <li>পারফরম্যান্স অনুমান নয় — <code>EXPLAIN</code> দিয়ে মাপুন।</li>
+  </ul>
+
+  <div class="trap">
+    <p>Scalar subquery একাধিক row ফেরত দিলে PostgreSQL/MySQL error দেয় ("more than one row returned") কিন্তু SQLite নীরবে প্রথম row নেয় — পোর্টেবিলিটি ফাঁদ। আর <code>NOT IN (subquery)</code> + NULL — আগের প্রশ্ন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Correlated subquery-কে JOIN/window দিয়ে কীভাবে লিখবেন?</li>
+    <li><code>= ANY</code> ও <code>IN</code> একই? (হ্যাঁ); <code>&lt;&gt; ALL</code> ও <code>NOT IN</code>? (হ্যাঁ — NULL ফাঁদসহ)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q10 CTE ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>CTE (<code>WITH</code>) বনাম subquery — এবং recursive CTE</h2>
+  <div class="say">
+    <p><b>CTE (Common Table Expression)</b> = <code>WITH name AS (query)</code> — একটি নামযুক্ত, query-র স্কোপে সীমিত temporary result set। Subquery-র তুলনায় <b>readability</b> (ধাপে ধাপে লেখা, ভিতরের নয় উপর থেকে নিচে পড়া), <b>একই result বহুবার reuse</b> (একই CTE একাধিকবার refer), এবং <b>recursion</b> (hierarchy/graph) সম্ভব। Performance সাধারণত সমান — PostgreSQL 12+ এ non-recursive CTE ডিফল্টে inline হয় (আগে materialize করে optimization fence ছিল; এখন <code>MATERIALIZED/NOT MATERIALIZED</code> hint)।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">-- একই কাজ: subquery বনাম CTE
+-- (ক) নেস্টেড subquery — ভেতর থেকে পড়তে হয়
+SELECT name, salary FROM employees
+WHERE salary > (SELECT AVG(salary) FROM employees WHERE dept_id = (SELECT id FROM departments WHERE name = 'Engineering'));
+
+-- (খ) CTE — উপর থেকে নিচে, নামে ধারণা
+WITH eng AS (SELECT id FROM departments WHERE name = 'Engineering'),
+     eng_avg AS (SELECT AVG(salary) AS a FROM employees WHERE dept_id = (SELECT id FROM eng))
+SELECT name, salary FROM employees, eng_avg WHERE salary > eng_avg.a;
+
+-- একাধিকবার reuse: dept totals একবার লিখে দু'বার ব্যবহার
+WITH dept_tot AS (SELECT dept_id, SUM(salary) AS tot FROM employees GROUP BY dept_id)
+SELECT dept_id, tot, ROUND(100.0 * tot / (SELECT SUM(tot) FROM dept_tot), 1) AS pct_of_company
+FROM dept_tot ORDER BY tot DESC;</code></pre>
+
+  <h3>Recursive CTE — hierarchy (org chart)</h3>
+  <p>গঠন: <b>anchor member</b> (শুরুর row) <code>UNION ALL</code> <b>recursive member</b> (আগের ধাপের ফলের উপর ভিত্তি করে নতুন row)। যতক্ষণ নতুন row আসে ততক্ষণ চলে। <code>employees.manager_id</code> দিয়ে organization tree:</p>
+<pre><code class="language-sql" data-run data-db="company">WITH RECURSIVE org(id, name, manager_id, depth, path) AS (
+  -- anchor: যাদের manager নেই (root)
+  SELECT id, name, manager_id, 0, name FROM employees WHERE manager_id IS NULL
+  UNION ALL
+  -- recursive: আগের ধাপের কর্মচারীদের অধস্তন
+  SELECT e.id, e.name, e.manager_id, o.depth + 1, o.path || ' > ' || e.name
+  FROM employees e JOIN org o ON e.manager_id = o.id
+)
+SELECT substr('        ', 1, depth * 2) || name AS tree, depth, path
+FROM org ORDER BY path;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- Recursive CTE: নির্দিষ্ট জনের (Mitu) উপরে চেইন — "report chain" (নিচ থেকে উপরে)
+WITH RECURSIVE chain(id, name, manager_id, lvl) AS (
+  SELECT id, name, manager_id, 0 FROM employees WHERE name = 'Mitu'
+  UNION ALL
+  SELECT e.id, e.name, e.manager_id, c.lvl + 1 FROM employees e JOIN chain c ON e.id = c.manager_id
+)
+SELECT lvl, name FROM chain ORDER BY lvl;
+
+-- সংখ্যা তৈরি (calendar/gap-fill-এ কাজে লাগে)
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)
+SELECT i, i * i AS square FROM n;</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Subquery</th><th>CTE</th></tr>
+    <tr><td>Readability</td><td>গভীর nesting-এ কঠিন</td><td>ধাপে ধাপে, নাম আছে</td></tr>
+    <tr><td>Reuse</td><td>প্রতিবার আবার লিখতে হয়</td><td>একবার লিখে একাধিক জায়গায়</td></tr>
+    <tr><td>Recursion</td><td>না</td><td>হ্যাঁ (<code>WITH RECURSIVE</code>)</td></tr>
+    <tr><td>Scope</td><td>যেখানে লেখা সেখানেই</td><td>পুরো statement</td></tr>
+    <tr><td>Performance</td><td>সাধারণত সমান</td><td>PG ≥12 inline; MySQL 8 inline/materialize; SQL Server সাধারণত inline (reuse হলেও আবার চলে!)</td></tr>
+    <tr><td>Index</td><td>—</td><td>Materialized CTE-তে index নেই</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p><b>Dialect:</b> <code>WITH RECURSIVE</code> — PostgreSQL/MySQL 8+/SQLite; SQL Server ও Oracle-এ <code>RECURSIVE</code> keyword লাগে না (<code>WITH org AS (...)</code>)। String concat: SQLite/PG <code>||</code>; MySQL <code>CONCAT()</code>; SQL Server <code>+</code>/<code>CONCAT</code>। Oracle-এ বিকল্প <code>CONNECT BY</code>। SQL Server recursion limit ডিফল্ট ১০০ (<code>OPTION (MAXRECURSION n)</code>)।</p>
+  </div>
+
+  <div class="trap">
+    <p>Recursive CTE-তে cycle থাকলে (A→B→A) অসীম লুপ। সমাধান: depth সীমা, visited path-এ আছে কিনা পরীক্ষা, PG 14+ <code>CYCLE</code> clause, <code>UNION</code> (ALL নয়) ব্যবহার। আর "CTE সবসময় দ্রুত" — না; কিছু DB-তে CTE materialize হয় (optimization fence) এবং predicate push-down আটকে যায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Hierarchy মডেলিং: adjacency list (<code>parent_id</code>) বনাম materialized path / nested set / closure table?</li>
+    <li>Recursive CTE দিয়ে date series/gap-fill?</li>
+    <li>CTE-তে <code>INSERT/UPDATE/DELETE</code> (data-modifying CTE, PostgreSQL) কীভাবে?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q11 WINDOW ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Window function — <code>ROW_NUMBER, RANK, DENSE_RANK, LAG/LEAD, SUM() OVER</code>, <code>PARTITION BY</code>, frames</h2>
+  <div class="say">
+    <p><b>Window function</b> প্রতিটি row-র জন্য "জানালা" (সংশ্লিষ্ট row-সেট)-এর উপর হিসাব করে, কিন্তু <b>row সংখ্যা কমায় না</b> (GROUP BY-র মতো collapse করে না)। সিনট্যাক্স: <code>func() OVER (PARTITION BY … ORDER BY … [frame])</code>। <code>PARTITION BY</code> = আলাদা group; <code>ORDER BY</code> = group-এর ভেতরের ক্রম; frame = জানালার আকার। ব্যবহার: ranking, top-N per group, running total, moving average, আগের/পরের row-র সাথে তুলনা।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">-- ROW_NUMBER vs RANK vs DENSE_RANK — ties (75000 দুজন) এ পার্থক্য
+SELECT name, salary,
+  ROW_NUMBER() OVER (ORDER BY salary DESC) AS row_num,     -- ১,২,৩,৪,৫… (tie-তেও অনন্য, অনির্ধারিত ক্রমে)
+  RANK()       OVER (ORDER BY salary DESC) AS rnk,         -- ১,২,৩,৩,৫… (tie-এর পর ফাঁক)
+  DENSE_RANK() OVER (ORDER BY salary DESC) AS dense_rnk    -- ১,২,৩,৩,৪… (ফাঁক নেই)
+FROM employees ORDER BY salary DESC, id;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- PARTITION BY: প্রতি department-এর ভেতরে র‍্যাঙ্ক + department গড়ের সাথে তুলনা
+SELECT name, dept_id, salary,
+  RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rank_in_dept,
+  ROUND(AVG(salary) OVER (PARTITION BY dept_id)) AS dept_avg,
+  salary - ROUND(AVG(salary) OVER (PARTITION BY dept_id)) AS diff_from_avg
+FROM employees WHERE dept_id IS NOT NULL
+ORDER BY dept_id, rank_in_dept;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- LAG / LEAD: আগের/পরের row; joined ক্রমে বেতনের পরিবর্তন
+SELECT name, joined, salary,
+  LAG(salary)  OVER (ORDER BY joined)  AS prev_hire_salary,
+  LEAD(name)   OVER (ORDER BY joined)  AS next_hire,
+  salary - LAG(salary, 1, salary) OVER (ORDER BY joined) AS delta       -- 3য় arg = default (প্রথম row-এ NULL এড়াতে)
+FROM employees ORDER BY joined;
+
+-- Running total (SUM OVER ORDER BY) ও share-of-total
+SELECT name, joined, salary,
+  SUM(salary) OVER (ORDER BY joined, id) AS running_total,
+  ROUND(100.0 * salary / SUM(salary) OVER (), 1) AS pct_of_total
+FROM employees ORDER BY joined, id;</code></pre>
+
+  <h3>Frame — জানালার আকার</h3>
+<pre><code class="language-sql" data-run data-db="company">-- Moving average: আগের, বর্তমান ও পরের row (ROWS frame)
+SELECT name, salary,
+  ROUND(AVG(salary) OVER (ORDER BY joined, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)) AS moving_avg_3
+FROM employees ORDER BY joined, id;
+
+-- ROWS বনাম RANGE: ORDER BY থাকলে default frame = RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+-- RANGE-এ একই ORDER BY মানের (tie) সব row একসাথে ধরা হয়, ROWS-এ নয়:
+SELECT name, salary,
+  SUM(salary) OVER (ORDER BY salary ROWS  BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_rows,
+  SUM(salary) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_range
+FROM employees ORDER BY salary, id;     -- 75000 এর দুজনের running_range সমান</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Function</th><th>কাজ</th></tr>
+    <tr><td><code>ROW_NUMBER()</code></td><td>অনন্য ক্রমিক নম্বর — dedupe, top-1 per group</td></tr>
+    <tr><td><code>RANK()</code></td><td>tie-তে একই rank, পরে ফাঁক</td></tr>
+    <tr><td><code>DENSE_RANK()</code></td><td>tie-তে একই rank, ফাঁক নেই — "Nth highest"</td></tr>
+    <tr><td><code>NTILE(n)</code></td><td>n ভাগে (quartile, percentile bucket)</td></tr>
+    <tr><td><code>LAG/LEAD(col, n, default)</code></td><td>আগের/পরের n-তম row</td></tr>
+    <tr><td><code>FIRST_VALUE/LAST_VALUE/NTH_VALUE</code></td><td>frame-এর ভেতরের মান (LAST_VALUE-তে default frame ফাঁদ — <code>UNBOUNDED FOLLOWING</code> দিন)</td></tr>
+    <tr><td><code>SUM/AVG/COUNT/MIN/MAX OVER</code></td><td>running/moving aggregate</td></tr>
+    <tr><td><code>PERCENT_RANK, CUME_DIST</code></td><td>আপেক্ষিক অবস্থান</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p><b>Dialect:</b> Window function: PostgreSQL 8.4+, SQL Server 2012+ (পূর্ণ frame), Oracle, MySQL 8.0+, SQLite 3.25+। MySQL 5.7-এ নেই (user variable দিয়ে হ্যাক)। <code>WHERE</code>-এ window ব্যবহার করা যায় না → subquery/CTE। <code>QUALIFY</code> (Snowflake, BigQuery, Teradata) window-ফিল্টারের সংক্ষিপ্ত রূপ — PG/MySQL-এ নেই। নামযুক্ত window: <code>WINDOW w AS (PARTITION BY …)</code> (PG, MySQL, SQLite)।</p>
+  </div>
+
+  <div class="why">
+    <p>Window function কীভাবে চলে: GROUP BY/HAVING-এর <i>পরে</i>, SELECT ধাপে। Engine row-গুলোকে partition অনুযায়ী sort করে (বা index-order ব্যবহার করে) এক পাসে হিসাব করে। তাই <code>PARTITION BY a ORDER BY b</code>-এর উপর composite index <code>(a, b)</code> sort এড়ায়।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>LAST_VALUE(x) OVER (ORDER BY d)</code> প্রত্যাশিত "শেষ" মান দেয় না — default frame <code>CURRENT ROW</code> পর্যন্ত, তাই বর্তমান row-ই ফেরে। <code>ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING</code> দিন। আর <code>ROW_NUMBER()</code> tie-তে অনির্ধারিত — ORDER BY-তে unique tie-break (<code>id</code>) যোগ করুন, নাহলে ফলাফল রান-ভেদে বদলাতে পারে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Window function বনাম GROUP BY বনাম self-join?</li>
+    <li>Window function-কে WHERE-এ filter করতে চাইলে? (subquery/CTE-তে মুড়ে বাইরে WHERE)</li>
+    <li>YoY/MoM growth query? (<code>LAG(total) OVER (ORDER BY month)</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q12 NTH HIGHEST ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Second highest salary — ৫ উপায়, tie ও NULL সামলানো, Nth highest</h2>
+  <div class="say">
+    <p>সবচেয়ে জনপ্রিয় SQL interview প্রশ্ন। মূল প্রশ্ন: <b>"second highest" মানে কী?</b> distinct মানের দ্বিতীয় (Rahim 90000, কারণ Rony 120000 সর্বোচ্চ) নাকি row-ভিত্তিক (দ্বিতীয় row)? Tie থাকলে? আর দ্বিতীয় বেতন না থাকলে <b>NULL</b> চাই নাকি খালি result? এই স্পষ্টীকরণ নিজেই senior লক্ষণ। উপায়: <code>LIMIT/OFFSET</code>, <code>MAX</code> + subquery, <code>DENSE_RANK()</code>, correlated subquery, <code>NOT IN/self-join</code>।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">-- উপায় ১: LIMIT/OFFSET + DISTINCT (দ্বিতীয় distinct বেতন; না থাকলে খালি result)
+SELECT DISTINCT salary FROM employees ORDER BY salary DESC LIMIT 1 OFFSET 1;
+
+-- উপায় ১খ: NULL ফেরত চাইলে scalar subquery-তে মুড়ে (খালি হলে NULL)
+SELECT (SELECT DISTINCT salary FROM employees ORDER BY salary DESC LIMIT 1 OFFSET 1) AS second_highest;
+
+-- উপায় ২: MAX + subquery (সবচেয়ে পোর্টেবল; শূন্য হলে স্বাভাবিকভাবেই NULL)
+SELECT MAX(salary) AS second_highest FROM employees WHERE salary < (SELECT MAX(salary) FROM employees);</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- উপায় ৩: DENSE_RANK() — সবচেয়ে নমনীয় (Nth, tie-সহ কর্মচারীর নাম সবই)
+SELECT name, salary FROM (
+  SELECT name, salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS dr FROM employees
+) t WHERE dr = 2;
+
+-- উপায় ৪: Correlated subquery — "আমার চেয়ে বেশি distinct বেতন ঠিক ১টি" (Nth হলে N-1)
+SELECT DISTINCT e1.salary FROM employees e1
+WHERE 1 = (SELECT COUNT(DISTINCT e2.salary) FROM employees e2 WHERE e2.salary > e1.salary);
+
+-- উপায় ৫: NOT IN (max বাদ দিয়ে max) / self-join
+SELECT MAX(salary) AS second_highest FROM employees WHERE salary NOT IN (SELECT MAX(salary) FROM employees);</code></pre>
+
+  <h3>Nth highest (৩য়) ও tie</h3>
+<pre><code class="language-sql" data-run data-db="company">-- ৩য় সর্বোচ্চ distinct বেতন: 75000 (Karim ও Salma দুজনেই)
+SELECT salary, GROUP_CONCAT(name) AS people FROM employees
+WHERE salary = (SELECT DISTINCT salary FROM employees ORDER BY salary DESC LIMIT 1 OFFSET 2)
+GROUP BY salary;
+
+-- DENSE_RANK দিয়ে N প্যারামিটারাইজড (N=3):
+WITH r AS (SELECT name, salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS dr FROM employees)
+SELECT name, salary FROM r WHERE dr = 3;
+
+-- RANK() দিয়ে ভুল ফল: tie-এর পর ফাঁক থাকায় rank=4 কেউ নেই
+WITH r AS (SELECT name, salary, RANK() OVER (ORDER BY salary DESC) AS rk FROM employees)
+SELECT * FROM r WHERE rk = 4;      -- খালি! কিন্তু "৪র্থ সর্বোচ্চ বেতন" 60000 আছে (DENSE_RANK-এ dr=4)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>উপায়</th><th>Tie/duplicate</th><th>না থাকলে</th><th>Nth-তে সম্প্রসারণ</th><th>পোর্টেবল</th></tr>
+    <tr><td><code>LIMIT 1 OFFSET 1</code> (+DISTINCT)</td><td>DISTINCT না থাকলে সর্বোচ্চ বেতনে tie হলে দ্বিতীয় row-ও সর্বোচ্চ বেতনই দেয়</td><td>খালি (NULL চাইলে wrap)</td><td>OFFSET N-1</td><td>MySQL/PG/SQLite; SQL Server: <code>OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY</code></td></tr>
+    <tr><td><code>MAX</code> + <code>&lt; MAX</code></td><td>স্বয়ংক্রিয় ঠিক</td><td>NULL</td><td>nested (N=৩ কঠিন)</td><td>সব DB, সব version</td></tr>
+    <tr><td><code>DENSE_RANK</code></td><td>ঠিক; নামসহ সবাইকে</td><td>খালি</td><td><code>dr = N</code> সহজ</td><td>window সমর্থিত DB</td></tr>
+    <tr><td>Correlated <code>COUNT(DISTINCT)</code></td><td>ঠিক</td><td>খালি</td><td><code>N-1 = (…)</code></td><td>সব DB, ধীর O(n²)</td></tr>
+    <tr><td><code>NOT IN</code> / self-join</td><td>ঠিক</td><td>NULL</td><td>কঠিন</td><td>সব; NULL-এ সাবধান</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p><b>Dialect:</b> SQL Server: <code>SELECT TOP 1 salary FROM (SELECT DISTINCT TOP 2 salary FROM employees ORDER BY salary DESC) t ORDER BY salary ASC</code> বা <code>OFFSET/FETCH</code>। Oracle: <code>OFFSET 1 ROWS FETCH NEXT 1 ROWS ONLY</code> (12c+) বা <code>DENSE_RANK</code>। MySQL <code>LIMIT 1, 1</code> = অফসেট ১, সংখ্যা ১।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>সবচেয়ে সাধারণ ভুল:</b> <code>ORDER BY salary DESC LIMIT 1 OFFSET 1</code> distinct ছাড়া — Karim/Salma-র মতো tie থাকলে "second highest" row সঠিক বেতন নাও দিতে পারে (এই ডেটায় ৯০০০০ ঠিক আসে, কিন্তু সর্বোচ্চ বেতনে tie থাকলে দ্বিতীয় row-ও সর্বোচ্চই হবে)। দ্বিতীয় ভুল: <code>RANK()</code> দিয়ে Nth (ফাঁক)। তৃতীয়: "দ্বিতীয় বেতন নেই" অবস্থায় খালি result বনাম <code>NULL</code> — API-র contract-এর সাথে মেলান।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>প্রতি department-এ second highest? (<code>DENSE_RANK() OVER (PARTITION BY dept_id …)</code>)</li>
+    <li>বিশাল table-এ দ্রুততম? (<code>salary</code>-এ index থাকলে <code>ORDER BY … LIMIT</code> index-scan; MAX-subquery দুইবার index seek)</li>
+    <li>Median salary কীভাবে? (PG <code>percentile_cont(0.5)</code>; অন্যত্র ROW_NUMBER + COUNT)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q13 PATTERNS ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>ক্লাসিক pattern: top-N per group, duplicate খোঁজা/মোছা, running total, manager-এর চেয়ে বেশি বেতন, ফাঁকা department, gaps</h2>
+  <div class="say">
+    <p>Interview-এ বারবার ফেরা ছয়টি pattern: (১) <b>top-N per group</b> — <code>ROW_NUMBER() OVER (PARTITION BY … ORDER BY …)</code> + বাইরে filter; (২) <b>duplicate খোঁজা</b> — <code>GROUP BY … HAVING COUNT(*) &gt; 1</code>, <b>মোছা</b> — <code>ROW_NUMBER</code> বা <code>MIN(id)</code> রেখে বাকি; (৩) <b>running total</b> — <code>SUM() OVER (ORDER BY …)</code>; (৪) <b>self-join comparison</b> (employee &gt; manager); (৫) <b>anti-join</b> (employee ছাড়া department); (৬) <b>gaps ও islands</b> — <code>LAG/LEAD</code> বা <code>id − ROW_NUMBER()</code>।</p>
+  </div>
+
+  <h3>১) Top-N per group (প্রতি department-এ সর্বোচ্চ ২ বেতন)</h3>
+<pre><code class="language-sql" data-run data-db="company">SELECT dept_id, name, salary FROM (
+  SELECT dept_id, name, salary,
+         ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC, id) AS rn
+  FROM employees WHERE dept_id IS NOT NULL
+) t WHERE rn <= 2 ORDER BY dept_id, rn;
+
+-- Tie সহ সবাইকে চাইলে ROW_NUMBER-এর বদলে DENSE_RANK / RANK
+-- শুধু top-1 (প্রতি dept-এর সর্বোচ্চ বেতনের কর্মচারী): correlated বিকল্প
+SELECT e.dept_id, e.name, e.salary FROM employees e
+WHERE e.salary = (SELECT MAX(salary) FROM employees x WHERE x.dept_id = e.dept_id);</code></pre>
+
+  <h3>২) Duplicate খোঁজা ও মোছা</h3>
+<pre><code class="language-sql" data-run data-db="company">-- (ক) আমাদের ডেটায় duplicate বেতন: কোন বেতন কয়জনের?
+SELECT salary, COUNT(*) AS n, GROUP_CONCAT(name) AS who FROM employees GROUP BY salary HAVING COUNT(*) > 1;
+
+-- (খ) আসল duplicate row সহ table বানিয়ে মুছি
+CREATE TABLE contact(id INTEGER PRIMARY KEY, email TEXT, name TEXT);
+INSERT INTO contact(email, name) VALUES
+  ('a@x.com','Anika'),('b@x.com','Bashir'),('a@x.com','Anika'),('c@x.com','Chaity'),('b@x.com','B'),('a@x.com','A');
+
+-- কোন email duplicate?
+SELECT email, COUNT(*) AS n FROM contact GROUP BY email HAVING COUNT(*) > 1;
+
+-- মোছা — পদ্ধতি ১: প্রতি email-এর সবচেয়ে ছোট id রেখে বাকি (সব DB-তে চলে; MySQL-এ subquery একই table → derived table)
+DELETE FROM contact WHERE id NOT IN (SELECT MIN(id) FROM contact GROUP BY email);
+SELECT * FROM contact ORDER BY id;</code></pre>
+
+<pre><code class="language-sql" data-run data-db="company">-- মোছা — পদ্ধতি ২: ROW_NUMBER (কোন row রাখব তা নিয়ন্ত্রণ — যেমন সবচেয়ে নতুন)
+CREATE TABLE contact(id INTEGER PRIMARY KEY, email TEXT, name TEXT);
+INSERT INTO contact(email, name) VALUES ('a@x.com','Anika'),('b@x.com','Bashir'),('a@x.com','Anika-new'),('c@x.com','Chaity'),('b@x.com','B');
+
+DELETE FROM contact WHERE id IN (
+  SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id DESC) AS rn FROM contact) WHERE rn > 1
+);
+SELECT * FROM contact ORDER BY id;     -- প্রতি email-এর সর্বশেষ row টিকে
+
+-- ভবিষ্যতে আটকাতে: CREATE UNIQUE INDEX uq_contact_email ON contact(email);</code></pre>
+
+  <h3>৩) Running total (প্রতি customer-এর paid order-এর ক্রমবর্ধমান যোগফল)</h3>
+<pre><code class="language-sql" data-run data-db="shop">SELECT customer_id, created, amount,
+       SUM(amount) OVER (PARTITION BY customer_id ORDER BY created, id) AS running_total
+FROM orders WHERE status = 'paid' ORDER BY customer_id, created;
+
+-- মাসিক মোট ও আগের মাসের তুলনা (month-over-month)
+WITH m AS (SELECT strftime('%Y-%m', created) AS ym, SUM(amount) AS total FROM orders WHERE status = 'paid' GROUP BY 1)
+SELECT ym, total, LAG(total) OVER (ORDER BY ym) AS prev,
+       total - LAG(total) OVER (ORDER BY ym) AS change FROM m;</code></pre>
+
+  <h3>৪) Manager-এর চেয়ে বেশি বেতন পায় এমন কর্মচারী</h3>
+<pre><code class="language-sql" data-run data-db="company">-- আসল ডেটায় কেউ নেই (খালি result) — একজনকে বাড়িয়ে পরীক্ষা করি
+UPDATE employees SET salary = 65000 WHERE name = 'Mitu';      -- Mitu-র manager Nasir (60000)
+
+SELECT e.name AS employee, e.salary, m.name AS manager, m.salary AS mgr_salary
+FROM employees e JOIN employees m ON m.id = e.manager_id
+WHERE e.salary > m.salary;</code></pre>
+
+  <h3>৫) কর্মচারীহীন department</h3>
+<pre><code class="language-sql" data-run data-db="company">SELECT d.name FROM departments d LEFT JOIN employees e ON e.dept_id = d.id WHERE e.id IS NULL;   -- Finance
+-- বা NOT EXISTS (পছন্দনীয়: NULL-safe, অভিপ্রায় স্পষ্ট):
+SELECT d.name FROM departments d WHERE NOT EXISTS (SELECT 1 FROM employees e WHERE e.dept_id = d.id);
+-- উল্টোটা: department-হীন কর্মচারী
+SELECT name FROM employees WHERE dept_id IS NULL OR dept_id NOT IN (SELECT id FROM departments);</code></pre>
+
+  <h3>৬) Gaps ও islands (ক্রমিক সংখ্যায় ফাঁক)</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE seq(n INTEGER PRIMARY KEY);
+INSERT INTO seq VALUES (1),(2),(3),(6),(7),(10);
+
+-- Gaps: প্রতি row-র পরেরটির সাথে ফারাক > ১ হলে মাঝের সংখ্যা অনুপস্থিত
+SELECT n + 1 AS gap_start, nxt - 1 AS gap_end
+FROM (SELECT n, LEAD(n) OVER (ORDER BY n) AS nxt FROM seq) WHERE nxt - n > 1;
+
+-- Islands: ধারাবাহিক ব্লক (n − ROW_NUMBER স্থির থাকে একই island-এ)
+SELECT MIN(n) AS island_start, MAX(n) AS island_end, COUNT(*) AS len
+FROM (SELECT n, n - ROW_NUMBER() OVER (ORDER BY n) AS grp FROM seq) GROUP BY grp ORDER BY island_start;</code></pre>
+
+  <div class="trap">
+    <p>MySQL-এ <code>DELETE FROM t WHERE id NOT IN (SELECT MIN(id) FROM t GROUP BY …)</code> — "You can't specify target table for update in FROM clause" error (৫.x); derived table-এ মুড়ুন (<code>SELECT * FROM (...) x</code>)। বড় table-এ duplicate মোছার আগে backup/transaction; আর মুছে <code>UNIQUE</code> index দিয়ে ফিরে আসা আটকান। "duplicate" সংজ্ঞা আগে ঠিক করুন — সব column নাকি business key?</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Top-N per group বিশাল table-এ দ্রুত? (<code>(dept_id, salary DESC)</code> composite index + <code>LATERAL</code>/<code>CROSS APPLY</code> top-N)</li>
+    <li>Sessionization (১৫ মিনিট নিষ্ক্রিয়তায় নতুন session) — <code>LAG</code> + cumulative <code>SUM</code> flag?</li>
+    <li>"প্রতিটি customer-এর প্রথম order" — <code>MIN(created)</code> join বনাম <code>ROW_NUMBER</code>?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q14 OPTIMIZATION ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>ধীর query কীভাবে optimize করবেন? (Clustered/non-clustered index সহ চেকলিস্ট)</h2>
+  <div class="say">
+    <p>প্রথমে <b>মাপুন</b> (slow query log, <code>EXPLAIN (ANALYZE, BUFFERS)</code>, pg_stat_statements) — অনুমান নয়। তারপর: (১) অপ্রয়োজনীয় row/column কমান (<code>WHERE</code>, নির্দিষ্ট column, <code>LIMIT</code>); (২) সঠিক <b>index</b> (WHERE, JOIN, ORDER BY, GROUP BY কলামে; composite-এ ক্রম); (৩) <b>sargable</b> শর্ত; (৪) N+1 ও অপ্রয়োজনীয় round-trip কমান; (৫) join/subquery পুনর্লিখন; (৬) statistics হালনাগাদ (<code>ANALYZE</code>); (৭) পড়ার চাপ সরান (cache, replica, materialized view); (৮) শেষে schema/denormalization/partitioning।</p>
+  </div>
+
+<pre><code class="language-sql" data-run data-db="company">-- EXPLAIN QUERY PLAN (SQLite) — index ছাড়া full scan, index দিলে SEARCH
+EXPLAIN QUERY PLAN SELECT * FROM employees WHERE dept_id = 1 AND salary > 70000;
+
+CREATE INDEX idx_emp_dept_salary ON employees(dept_id, salary);
+EXPLAIN QUERY PLAN SELECT * FROM employees WHERE dept_id = 1 AND salary > 70000;
+
+-- Sargable নয়: column-এর উপর function → index অকার্যকর
+EXPLAIN QUERY PLAN SELECT * FROM employees WHERE substr(joined, 1, 4) = '2020';
+-- Sargable: range
+EXPLAIN QUERY PLAN SELECT * FROM employees WHERE joined >= '2020-01-01' AND joined < '2021-01-01';</code></pre>
+
+  <h3>Optimization checklist</h3>
+  <ol>
+    <li><b>Plan পড়ুন:</b> Seq Scan বনাম Index Scan, row অনুমান বনাম বাস্তব (estimate ভুল = statistics পুরনো), Sort/Hash/Nested Loop খরচ, <code>Rows Removed by Filter</code>।</li>
+    <li><b>Index:</b> equality column আগে, range পরে (composite <code>(dept_id, salary)</code>); <b>covering index</b> (<code>INCLUDE</code>) heap ছোঁয়া এড়ায়; low-cardinality column-এ একা index কম কার্যকর; write ও storage খরচ সচেতন। → <a href="db-index-perf.html">Index ও Performance</a></li>
+    <li><b>SELECT *</b> এড়ান; <b>LIMIT</b> দিন; <b>keyset pagination</b>।</li>
+    <li><b>Sargable:</b> <code>WHERE col = fn(x)</code>, <code>col LIKE 'abc%'</code>, তারিখ range; <code>WHERE fn(col) = x</code> এড়ান (বা functional index)। Implicit type cast (<code>WHERE varchar_col = 123</code>) index বাতিল করে।</li>
+    <li><b>Join:</b> FK-তে index; ছোট set আগে filter; fan-out এড়ান; <code>EXISTS</code> বনাম <code>JOIN + DISTINCT</code>।</li>
+    <li><b>Subquery:</b> correlated → join/window; অপ্রয়োজনীয় <code>DISTINCT</code>/<code>UNION</code> → <code>UNION ALL</code>।</li>
+    <li><b>N+1 ও chatty app:</b> ORM <code>select_related/prefetch_related</code>, batch।</li>
+    <li><b>Statistics ও maintenance:</b> <code>ANALYZE</code>, <code>VACUUM</code>, bloat, অব্যবহৃত index মোছা (<code>pg_stat_user_indexes</code>)।</li>
+    <li><b>Lock/Contention:</b> long transaction, hot row; query ধীর নয়, অপেক্ষা করছে — <code>pg_stat_activity</code>, <code>SHOW PROCESSLIST</code>।</li>
+    <li><b>স্থাপত্য:</b> cache, read replica, materialized view/summary table, partitioning, archive।</li>
+  </ol>
+
+  <h3>Clustered বনাম Non-clustered index (সংক্ষেপে)</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Clustered</th><th>Non-clustered (secondary)</th></tr>
+    <tr><td>Data সংরক্ষণ</td><td>Table-এর row নিজেই index-এর ক্রমে সাজানো (leaf = data page)</td><td>আলাদা structure; leaf-এ key + row locator (PK/RID)</td></tr>
+    <tr><td>সংখ্যা</td><td>প্রতি table-এ একটিই</td><td>অনেকগুলো</td></tr>
+    <tr><td>Range scan</td><td>অত্যন্ত দ্রুত (পাশাপাশি row)</td><td>row locator ধরে "bookmark lookup" — বিক্ষিপ্ত I/O</td></tr>
+    <tr><td>উদাহরণ</td><td>MySQL InnoDB: PK = clustered; SQL Server: ডিফল্ট PK clustered</td><td>InnoDB secondary index leaf-এ PK থাকে; PostgreSQL: সব index non-clustered (heap + <code>CLUSTER</code> এককালীন পুনর্বিন্যাস)</td></tr>
+  </table></div>
+  <p>PK বড় (UUID v4/string) হলে InnoDB-তে প্রতিটি secondary index ফুলে যায়, random insert page split ঘটায় — তাই ছোট, ক্রমবর্ধমান PK পছন্দনীয়।</p>
+
+  <div class="trap">
+    <p>"Index যোগ করলেই দ্রুত" — optimizer ছোট table বা কম-selectivity শর্তে index উপেক্ষা করতে পারে (seq scan সস্তা), আবার অতিরিক্ত index <code>INSERT/UPDATE</code> ধীর করে। আর <code>EXPLAIN</code> (শুধু estimate) বনাম <code>EXPLAIN ANALYZE</code> (সত্যিই চালায় — <code>UPDATE/DELETE</code>-এ transaction-এ করুন!)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Query ১০ সেকেন্ড, আপনার প্রথম ৩ পদক্ষেপ? (EXPLAIN ANALYZE; row-estimate vs actual; index/sargability)</li>
+    <li>Covering index ও index-only scan কী?</li>
+    <li>Composite index <code>(a, b, c)</code> কোন কোন query-তে কাজ করে? (leftmost prefix)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== TOP 20 ===================== -->
+<h2 id="practice">🎯 Top 20 SQL Interview Questions (অনুশীলন সেট)</h2>
+<p>প্রতিটি প্রশ্ন আগে নিজে লিখুন, তারপর উত্তর খুলে মিলিয়ে নিন (সব উত্তর চালানো যায়)। প্রশ্ন ১–১০ <code>company</code> DB, ১১–২০ মিশ্র।</p>
+
+<details><summary>১) গড় বেতনের চেয়ে বেশি পাওয়া কর্মচারী কারা?</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT name, salary FROM employees WHERE salary > (SELECT AVG(salary) FROM employees) ORDER BY salary DESC;</code></pre></details>
+
+<details><summary>২) প্রতি department-এ কর্মচারী সংখ্যা (০ জনের department সহ)</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT d.name, COUNT(e.id) AS n FROM departments d LEFT JOIN employees e ON e.dept_id = d.id GROUP BY d.id, d.name ORDER BY n DESC;</code></pre></details>
+
+<details><summary>৩) প্রতি department-এ সর্বোচ্চ বেতন ও সেই কর্মচারীর নাম</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT d.name AS dept, e.name, e.salary
+FROM employees e JOIN departments d ON d.id = e.dept_id
+WHERE e.salary = (SELECT MAX(salary) FROM employees x WHERE x.dept_id = e.dept_id);</code></pre></details>
+
+<details><summary>৪) যে কর্মচারীর কোনো department নেই</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT name FROM employees WHERE dept_id IS NULL;</code></pre></details>
+
+<details><summary>৫) কারা manager (অন্তত একজন অধস্তন আছে)?</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT name FROM employees WHERE id IN (SELECT manager_id FROM employees WHERE manager_id IS NOT NULL);</code></pre></details>
+
+<details><summary>৬) কর্মচারী ও তার manager-এর নাম (manager না থাকলে "—")</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT e.name, COALESCE(m.name, '—') AS manager FROM employees e LEFT JOIN employees m ON m.id = e.manager_id ORDER BY e.id;</code></pre></details>
+
+<details><summary>৭) দ্বিতীয় সর্বোচ্চ বেতন (distinct)</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT MAX(salary) FROM employees WHERE salary < (SELECT MAX(salary) FROM employees);</code></pre></details>
+
+<details><summary>৮) ৩য় সর্বোচ্চ বেতনধারী সবাই (tie সহ)</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT name, salary FROM (SELECT name, salary, DENSE_RANK() OVER (ORDER BY salary DESC) dr FROM employees) WHERE dr = 3;</code></pre></details>
+
+<details><summary>৯) যে বেতন একাধিক কর্মচারী পায়</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT salary, COUNT(*) AS n FROM employees GROUP BY salary HAVING COUNT(*) > 1;</code></pre></details>
+
+<details><summary>১০) প্রতি department-এ বেতন অনুযায়ী র‍্যাঙ্ক (dense)</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT d.name AS dept, e.name, e.salary, DENSE_RANK() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS rnk
+FROM employees e JOIN departments d ON d.id = e.dept_id ORDER BY d.name, rnk;</code></pre></details>
+
+<details><summary>১১) (shop) প্রতি customer-এর মোট paid amount — order না থাকলে ০</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT c.name, COALESCE(SUM(o.amount), 0) AS paid_total
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'
+GROUP BY c.id, c.name ORDER BY paid_total DESC;</code></pre></details>
+
+<details><summary>১২) (shop) যে customer কখনো order করেনি</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT c.name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);</code></pre></details>
+
+<details><summary>১৩) (shop) যে শহরে একাধিক customer</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT city, COUNT(*) AS n FROM customers GROUP BY city HAVING COUNT(*) > 1;</code></pre></details>
+
+<details><summary>১৪) (shop) ২০২৪ সালের ফেব্রুয়ারির order (index-friendly)</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT * FROM orders WHERE created >= '2024-02-01' AND created < '2024-03-01';</code></pre></details>
+
+<details><summary>১৫) (shop) মোট paid ১০০০ ছাড়ানো customer</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT customer_id, SUM(amount) AS total FROM orders WHERE status = 'paid' GROUP BY customer_id HAVING SUM(amount) > 1000;</code></pre></details>
+
+<details><summary>১৬) (shop) stock শেষ product</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT name FROM products WHERE stock = 0;</code></pre></details>
+
+<details><summary>১৭) (shop) প্রতি customer-এর সর্বশেষ order</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT customer_id, id AS order_id, amount, created FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created DESC, id DESC) AS rn FROM orders
+) WHERE rn = 1 ORDER BY customer_id;</code></pre></details>
+
+<details><summary>১৮) (company) গড় বেতন ৬০০০০-এর বেশি এমন department</summary>
+<pre><code class="language-sql" data-run data-db="company">SELECT d.name, ROUND(AVG(e.salary)) AS avg_sal FROM employees e JOIN departments d ON d.id = e.dept_id GROUP BY d.id, d.name HAVING AVG(e.salary) > 60000;</code></pre></details>
+
+<details><summary>১৯) (shop) মাসভিত্তিক মোট paid ও আগের মাসের সাথে পার্থক্য</summary>
+<pre><code class="language-sql" data-run data-db="shop">WITH m AS (SELECT strftime('%Y-%m', created) AS ym, SUM(amount) AS total FROM orders WHERE status = 'paid' GROUP BY 1)
+SELECT ym, total, total - LAG(total) OVER (ORDER BY ym) AS change_from_prev FROM m;</code></pre></details>
+
+<details><summary>২০) (shop) প্রতিটি order-এ customer-এর মোট paid-এর কত শতাংশ (window)</summary>
+<pre><code class="language-sql" data-run data-db="shop">SELECT id, customer_id, amount,
+       ROUND(100.0 * amount / SUM(amount) OVER (PARTITION BY customer_id), 1) AS pct_of_customer
+FROM orders WHERE status = 'paid' ORDER BY customer_id, id;</code></pre></details>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>SELECT name FROM departments WHERE id NOT IN (SELECT dept_id FROM employees)</code> — <code>employees.dept_id</code>-তে একটি NULL আছে। ফলাফল?</p>
+  <ul>
+    <li>কর্মচারীহীন সব department</li>
+    <li data-correct>কোনো row নয় — <code>NOT IN</code> list-এ NULL থাকলে কোনো শর্তই TRUE হয় না (UNKNOWN)</li>
+    <li>Error</li>
+    <li>শুধু NULL dept_id-র কর্মচারী</li>
+  </ul>
+  <div class="explain"><code>id NOT IN (1,2,3,NULL)</code> = <code>id&lt;&gt;1 AND … AND id&lt;&gt;NULL</code> → UNKNOWN। সমাধান <code>NOT EXISTS</code> বা subquery-তে <code>WHERE dept_id IS NOT NULL</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>LEFT JOIN orders o ON o.customer_id = c.id WHERE o.status = 'paid'</code> — ফলাফল কেমন?</p>
+  <ul>
+    <li>সব customer, order না থাকলেও</li>
+    <li data-correct>আসলে INNER JOIN-এর মতো — unmatched row-র <code>o.status</code> NULL হওয়ায় WHERE তাদের বাদ দেয়; ফিল্টার <code>ON</code>-এ দিন</li>
+    <li>Syntax error</li>
+    <li>শুধু cancelled order</li>
+  </ul>
+  <div class="explain">OUTER JOIN-এর পর WHERE চলে — NULL = 'paid' UNKNOWN। Customer সংরক্ষণ করতে শর্ত ON-এ (<code>AND o.status='paid'</code>)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) বেতন [100, 90, 90, 80]। "৩য় সর্বোচ্চ distinct বেতন" (=80) পেতে কোনটি সঠিক?</p>
+  <ul>
+    <li><code>RANK() … WHERE rk = 3</code></li>
+    <li><code>ROW_NUMBER() … WHERE rn = 3</code></li>
+    <li data-correct><code>DENSE_RANK() … WHERE dr = 3</code></li>
+    <li><code>LIMIT 1 OFFSET 2</code> (DISTINCT ছাড়া)</li>
+  </ul>
+  <div class="explain">RANK: 1,2,2,4 → rk=3 নেই। ROW_NUMBER: তৃতীয় row = ৯০। DISTINCT ছাড়া OFFSET 2 → ৯০। DENSE_RANK: 1,2,2,3 → ৮০।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) দুটি table-এর row সংখ্যা ১০০০ ও ৫০০; ON শর্ত ভুলে বাদ পড়েছে (<code>FROM a, b</code> বা <code>CROSS JOIN</code>)। কত row?</p>
+  <ul>
+    <li>১০০০</li>
+    <li>১৫০০</li>
+    <li data-correct>৫,০০,০০০ (cartesian product)</li>
+    <li>৫০০</li>
+  </ul>
+  <div class="explain">Join শর্ত ছাড়া প্রতিটি row প্রতিটির সাথে জোড়া — m × n। "হঠাৎ query ঝুলে গেছে" ও row বিস্ফোরণের সাধারণ কারণ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>COUNT(*)</code> = ১০, <code>COUNT(email)</code> = ৮, <code>COUNT(DISTINCT email)</code> = ৬। এর মানে?</p>
+  <ul>
+    <li>৮টি row-তে email NULL, ৬টি duplicate</li>
+    <li data-correct>২টি row-তে email NULL; non-NULL ৮টির মধ্যে unique ৬টি মান (২টি duplicate)</li>
+    <li>৬টি row NULL</li>
+    <li>COUNT(*) ভুল</li>
+  </ul>
+  <div class="explain"><code>COUNT(*)</code> সব row; <code>COUNT(col)</code> non-NULL; <code>DISTINCT</code> আরও unique-তে সংকুচিত।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) ১ কোটি row-র feed API: page ৫০,০০০ খুলতে <code>LIMIT 20 OFFSET 1000000</code> ধীর। সবচেয়ে ভালো সমাধান?</p>
+  <ul>
+    <li>OFFSET-এ index দেওয়া</li>
+    <li data-correct>Keyset/cursor pagination: <code>WHERE (created, id) &lt; (last_created, last_id) ORDER BY created DESC, id DESC LIMIT 20</code> + composite index</li>
+    <li>LIMIT বাড়ানো</li>
+    <li>ORDER BY বাদ দেওয়া</li>
+  </ul>
+  <div class="explain">OFFSET প্রথম ১০ লক্ষ row পড়ে ফেলে দেয়। Keyset সরাসরি index seek করে — ধ্রুব খরচ ও concurrent write-এ স্থিতিশীল।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) নিচের কোনটি index ব্যবহার করতে <b>পারে না</b> (<code>joined</code>-এ index আছে)?</p>
+  <ul>
+    <li><code>WHERE joined &gt;= '2020-01-01' AND joined &lt; '2021-01-01'</code></li>
+    <li><code>WHERE joined = '2020-05-05'</code></li>
+    <li data-correct><code>WHERE strftime('%Y', joined) = '2020'</code> (বা <code>YEAR(joined) = 2020</code>)</li>
+    <li><code>ORDER BY joined LIMIT 10</code></li>
+  </ul>
+  <div class="explain">Column-এর উপর function প্রয়োগ = non-sargable। Range শর্তে লিখুন, বা functional/expression index।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৮) <code>UNION</code> না <code>UNION ALL</code>? — দুটি আলাদা table (<code>online_orders</code>, <code>store_orders</code>) যাদের id কখনো ওভারল্যাপ করে না, মোট গণনা করছেন।</p>
+  <ul>
+    <li><code>UNION</code> — সবসময় নিরাপদ</li>
+    <li data-correct><code>UNION ALL</code> — duplicate অসম্ভব, তাই বাড়তি sort/hash-dedupe অপচয়; আবার <code>UNION</code> সত্যিকার সমান row সরিয়ে গণনা কমিয়ে ফেলতে পারে</li>
+    <li>দুটোই সমান</li>
+    <li><code>INTERSECT</code></li>
+  </ul>
+  <div class="explain"><code>UNION</code> row-র সব column মিলিয়ে duplicate সরায় — দুই পক্ষে একই মানের দুটি order থাকলে একটি হারাবে (ভুল গণনা)। ইচ্ছাকৃত না হলে <code>UNION ALL</code>।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">SELECT logical order?</div><div class="b">FROM/JOIN → WHERE → GROUP BY → HAVING → SELECT (window) → DISTINCT → ORDER BY → LIMIT।</div></div>
+  <div class="fcard"><div class="f">WHERE বনাম HAVING?</div><div class="b">WHERE group-এর আগে row filter (aggregate নয়); HAVING group-এর পরে group filter (aggregate চলে)।</div></div>
+  <div class="fcard"><div class="f"><code>NULL = NULL</code>?</div><div class="b">UNKNOWN (NULL), TRUE নয়। <code>IS NULL</code> ব্যবহার করুন। WHERE শুধু TRUE row রাখে।</div></div>
+  <div class="fcard"><div class="f">NOT IN + NULL ফাঁদ?</div><div class="b">List-এ NULL থাকলে NOT IN কোনো row দেয় না। <code>NOT EXISTS</code> বা NULL ছেঁকে নিন।</div></div>
+  <div class="fcard"><div class="f">UNION বনাম UNION ALL?</div><div class="b">UNION duplicate সরায় (ধীর); UNION ALL রাখে (দ্রুত)। ডিফল্ট পছন্দ UNION ALL।</div></div>
+  <div class="fcard"><div class="f">COUNT(*) vs COUNT(col) vs COUNT(DISTINCT col)?</div><div class="b">সব row / non-NULL / অনন্য non-NULL।</div></div>
+  <div class="fcard"><div class="f">LEFT JOIN + WHERE right.col = x?</div><div class="b">আসলে INNER JOIN হয়ে যায়; ফিল্টার ON-এ দিন।</div></div>
+  <div class="fcard"><div class="f">Anti-join লেখার ৩ উপায়?</div><div class="b"><code>NOT EXISTS</code> (সেরা), <code>LEFT JOIN … IS NULL</code>, <code>NOT IN</code> (NULL-ঝুঁকি)।</div></div>
+  <div class="fcard"><div class="f">ROW_NUMBER vs RANK vs DENSE_RANK?</div><div class="b">অনন্য ১,২,৩,৪ / tie-তে ফাঁক ১,২,২,৪ / ফাঁক ছাড়া ১,২,২,৩।</div></div>
+  <div class="fcard"><div class="f">Nth highest salary কোনটি সবচেয়ে ভালো?</div><div class="b"><code>DENSE_RANK() … WHERE dr = N</code>; পোর্টেবল: <code>MAX</code> + subquery; স্পষ্ট করুন tie/NULL।</div></div>
+  <div class="fcard"><div class="f">CTE বনাম subquery?</div><div class="b">CTE পাঠযোগ্য, reusable, recursive সম্ভব; performance সাধারণত সমান (DB-ভেদে materialize/inline)।</div></div>
+  <div class="fcard"><div class="f">Recursive CTE-র দুই অংশ?</div><div class="b">Anchor (শুরুর row) <code>UNION ALL</code> recursive member (নিজেকেই refer)।</div></div>
+  <div class="fcard"><div class="f">Keyset pagination কেন?</div><div class="b">OFFSET বড় হলে ধীর ও অস্থিতিশীল; keyset index seek, ধ্রুব খরচ।</div></div>
+  <div class="fcard"><div class="f">Sargable মানে?</div><div class="b">Index ব্যবহারযোগ্য শর্ত — column-এর উপর function/cast না, range আকারে লিখুন।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>চলার ক্রম: FROM → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT। Alias WHERE-এ নয়, ORDER BY-তে হ্যাঁ।</li>
+  <li>WHERE = row filter; HAVING = group filter। Non-aggregate শর্ত WHERE-এ।</li>
+  <li><b>NULL:</b> তুলনা UNKNOWN; <code>IS NULL</code>; <code>COALESCE</code>/<code>NULLIF</code>; aggregate NULL উপেক্ষা (COUNT(*) বাদে); <code>NOT IN</code> + NULL ফাঁদ → <code>NOT EXISTS</code>।</li>
+  <li>JOIN: INNER ∩, LEFT A+match, RIGHT, FULL (MySQL-এ নেই), CROSS m×n, SELF alias। OUTER JOIN-এ ফিল্টার ON-এ। Fan-out সাবধান।</li>
+  <li><code>UNION ALL</code> ডিফল্ট; <code>UNION</code> dedupe-সহ ধীর। <code>INTERSECT</code>/<code>EXCEPT</code> সেট অপারেশন।</li>
+  <li>Aggregate: COUNT(*) / COUNT(col) / COUNT(DISTINCT); শূন্য row-এ SUM = NULL → <code>COALESCE</code>; conditional aggregation = <code>SUM(CASE …)</code>।</li>
+  <li>Pagination: ORDER BY + unique tie-break; বড় page-এ keyset; <code>LIMIT</code>/<code>TOP</code>/<code>FETCH FIRST</code> dialect।</li>
+  <li>Subquery: scalar / IN / derived / correlated / EXISTS। Correlated ধীর হতে পারে → join/window।</li>
+  <li>CTE: পাঠযোগ্যতা + reuse + recursion (cycle সাবধান)। Hierarchy = adjacency list + recursive CTE।</li>
+  <li>Window: <code>func() OVER (PARTITION BY … ORDER BY … frame)</code>; row collapse করে না; WHERE-এ নয়; LAST_VALUE frame ফাঁদ।</li>
+  <li>2nd highest: DISTINCT+OFFSET / MAX+subquery / DENSE_RANK / correlated। Tie, NULL vs খালি, Nth স্পষ্ট করুন; RANK দিয়ে নয়।</li>
+  <li>Patterns: top-N/group = ROW_NUMBER; duplicate = GROUP BY HAVING + MIN(id)/ROW_NUMBER delete; running total = SUM OVER; gaps = LEAD / id − ROW_NUMBER।</li>
+  <li>Optimize: মাপুন (EXPLAIN ANALYZE) → index/sargable → N+1 → statistics → cache/replica। Clustered = data-order (১টি); non-clustered = আলাদা structure।</li>
+  <li>আরও: <a href="db-fundamentals.html">Database Fundamentals</a> · <a href="db-index-perf.html">Index ও Performance</a> · <a href="db-design.html">Database Design</a> · <a href="db-transactions.html">Transactions</a>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+
+  /* ---------- JOIN Visualizer ---------- */
+  var L = [{id:1,name:"Anika"},{id:2,name:"Bashir"},{id:3,name:"Chaity"},{id:4,name:"Dipu"}];
+  var R0 = [{oid:101,cid:1,amt:500},{oid:102,cid:1,amt:1500},{oid:103,cid:2,amt:700},{oid:104,cid:5,amt:300}];
+  var SQLS = {
+    inner:"SELECT * FROM customers c INNER JOIN orders o ON o.customer_id = c.id;",
+    left:"SELECT * FROM customers c LEFT JOIN orders o ON o.customer_id = c.id;",
+    right:"SELECT * FROM customers c RIGHT JOIN orders o ON o.customer_id = c.id;",
+    full:"SELECT * FROM customers c FULL OUTER JOIN orders o ON o.customer_id = c.id;",
+    cross:"SELECT * FROM customers c CROSS JOIN orders o;",
+    lanti:"SELECT c.* FROM customers c LEFT JOIN orders o ON o.customer_id = c.id WHERE o.oid IS NULL;",
+    ranti:"SELECT o.* FROM customers c RIGHT JOIN orders o ON o.customer_id = c.id WHERE c.id IS NULL;",
+    semi:"SELECT c.* FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);"
+  };
+  function compute(type, R){
+    var res = [], lm = {}, rm = {};
+    L.forEach(function(l){ R.forEach(function(r){ if(r.cid===l.id){ lm[l.id]=1; rm[r.oid]=1; } }); });
+    if(type==="cross"){
+      L.forEach(function(l){ R.forEach(function(r){ res.push([l.id,l.name,r.oid,r.cid,r.amt]); }); });
+      return {rows:res, cols:["c.id","c.name","o.oid","o.cid","o.amt"], lm:lm, rm:rm, all:true};
+    }
+    if(type==="lanti"){ L.forEach(function(l){ if(!lm[l.id]) res.push([l.id,l.name]); }); return {rows:res, cols:["c.id","c.name"], lm:lm, rm:rm}; }
+    if(type==="ranti"){ R.forEach(function(r){ if(!rm[r.oid]) res.push([r.oid,r.cid,r.amt]); }); return {rows:res, cols:["o.oid","o.cid","o.amt"], lm:lm, rm:rm}; }
+    if(type==="semi"){ L.forEach(function(l){ if(lm[l.id]) res.push([l.id,l.name]); }); return {rows:res, cols:["c.id","c.name"], lm:lm, rm:rm}; }
+    var cols = ["c.id","c.name","o.oid","o.cid","o.amt"];
+    L.forEach(function(l){
+      var any = false;
+      R.forEach(function(r){ if(r.cid===l.id){ any = true; res.push([l.id,l.name,r.oid,r.cid,r.amt]); } });
+      if(!any && (type==="left"||type==="full")) res.push([l.id,l.name,null,null,null]);
+    });
+    if(type==="right"||type==="full"){
+      R.forEach(function(r){ if(!rm[r.oid]) res.push([null,null,r.oid,r.cid,r.amt]); });
+    }
+    return {rows:res, cols:cols, lm:lm, rm:rm};
+  }
+  function tbl(title, cols, rows, flags, key){
+    var h = '<div><b>'+title+'</b><table style="width:100%;margin-top:6px"><tr>'+cols.map(function(c){return '<th>'+c+'</th>';}).join("")+'</tr>';
+    rows.forEach(function(r){
+      var f = flags[r[key]];
+      var st = f ? 'background:var(--good-soft);color:var(--good)' : 'background:var(--bad-soft);color:var(--bad)';
+      h += '<tr style="'+st+'">'+cols.map(function(c,i){return '<td>'+esc(Object.keys(r).map(function(k){return r[k];})[i])+'</td>';}).join("")+'</tr>';
+    });
+    return h+'</table></div>';
+  }
+  function draw(){
+    var type = document.getElementById("jnType").value;
+    var R = R0.slice();
+    if(document.getElementById("jnDup").checked) R.push({oid:105,cid:1,amt:250});
+    var out = compute(type, R);
+    document.getElementById("jnTables").innerHTML =
+      tbl("customers (বাম)", ["id","name"], L, out.lm, "id") +
+      tbl("orders (ডান)", ["oid","cid","amt"], R, out.rm, "oid");
+    document.getElementById("jnSql").textContent = SQLS[type] + "\n→ " + out.rows.length + " row" +
+      (type==="inner"||type==="left"||type==="right"||type==="full" ? "   (সবুজ = match পেয়েছে, লাল = match নেই)" : "");
+    var h = '<table style="width:100%"><tr>'+out.cols.map(function(c){return '<th>'+c+'</th>';}).join("")+'</tr>';
+    if(!out.rows.length) h += '<tr><td colspan="'+out.cols.length+'"><i>খালি result</i></td></tr>';
+    out.rows.forEach(function(r){
+      var hasNull = r.some(function(v){return v===null;});
+      h += '<tr style="'+(hasNull?'background:var(--warn-soft)':'')+'">'+r.map(function(v){return '<td>'+(v===null?'<i>NULL</i>':esc(v))+'</td>';}).join("")+'</tr>';
+    });
+    h += '</table>';
+    document.getElementById("jnResult").innerHTML = h;
+  }
+  document.getElementById("jnType").onchange = draw;
+  document.getElementById("jnDup").onchange = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

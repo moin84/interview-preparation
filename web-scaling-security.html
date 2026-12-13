@@ -1,0 +1,1247 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scaling, Caching ও Security — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="web-scaling-security">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Web Backend · Server-Side Django &amp; FastAPI · ২</span>
+  <h1>Scaling, Caching ও Security</h1>
+  <p class="lead">"Traffic ১০ গুণ হলে কী করবেন?" আর "production-এ API কীভাবে secure করবেন?" — mid-to-senior backend interview-এর সবচেয়ে বেশি জিজ্ঞাসিত দুটো প্রশ্ন। এখানে আছে stateless scaling, load balancing, Redis caching, async ORM-এর বাস্তব সমস্যা, CSRF/XSS/CORS, session বনাম JWT, rate limiting এবং secrets management — সব trade-off ও trap সহ।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Quiz + ২টি Interactive Widget (Load Balancer, Token Bucket)</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Scalable Django/FastAPI architecture। নিচের diagram-এ প্রতিটি box একটি আলাদা scaling সিদ্ধান্ত — CDN, load balancer, stateless app replica, cache, queue, DB replica, pooler। Interview-এ "scale করুন" শুনলে এই diagram আঁকতে শুরু করুন।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TB
+  U["Users"] --> CDN["CDN<br/>(static + cacheable GET)"]
+  CDN --> LB["Load Balancer<br/>(L7, health check, TLS)"]
+  LB --> A1["App replica 1"]
+  LB --> A2["App replica 2"]
+  LB --> A3["App replica N<br/>(stateless, autoscale)"]
+  A1 & A2 & A3 --> RC[("Redis<br/>cache + rate limit + session")]
+  A1 & A2 & A3 --> PB["PgBouncer<br/>(connection pool)"]
+  PB --> PW[("Postgres primary<br/>(writes)")]
+  PB --> PR[("Read replicas<br/>(reads)")]
+  A1 & A2 & A3 -.->|"enqueue"| MQ["Broker<br/>(Redis / RabbitMQ)"]
+  MQ --> WK["Celery workers<br/>(email, reports, ML)"]
+  WK --> PW
+  A1 & A2 & A3 -.-> OBS["Logs · Metrics · Traces"]
+</pre>
+
+<!-- ===================== SCALING Q1 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>High traffic-এর জন্য Django/FastAPI server কীভাবে scale করবেন?</h2>
+  <div class="say">
+    <p>প্রথমে <b>measure</b> করি bottleneck কোথায় (সাধারণত DB), তারপর স্তরে স্তরে: (১) app server <b>stateless</b> বানিয়ে <b>horizontal scale</b> + load balancer + autoscaling; (২) <b>DB</b> ঠিক করি — query optimization (N+1, index), connection pooling (PgBouncer), read replica; (৩) <b>cache</b> (Redis, CDN, HTTP cache); (৪) ধীর কাজ <b>async queue</b>-তে (Celery); (৫) edge-এ rate limiting; (৬) observability দিয়ে feedback loop। Vertical scale (বড় মেশিন) সহজ কিন্তু সীমিত ও single point of failure।</p>
+  </div>
+
+  <h3>Vertical বনাম Horizontal</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Vertical (scale up)</th><th>Horizontal (scale out)</th></tr>
+    <tr><td>কী</td><td>বড় CPU/RAM-এর মেশিন</td><td>একই app-এর আরও replica</td></tr>
+    <tr><td>সুবিধা</td><td>কোনো code বদল নেই, সহজ</td><td>প্রায় সীমাহীন, fault tolerant, rolling deploy</td></tr>
+    <tr><td>অসুবিধা</td><td>hardware সীমা, downtime, দাম exponential, SPOF</td><td>app stateless হতে হয়; LB, shared state (Redis) লাগে</td></tr>
+    <tr><td>কখন</td><td>প্রথম দ্রুত সমাধান; DB primary-র জন্য প্রায়ই প্রথম ধাপ</td><td>app tier-এর default পথ</td></tr>
+  </table></div>
+
+  <h3>Stateless app server — কেন জরুরি</h3>
+  <p>যেকোনো replica যেকোনো request handle করতে পারবে — তাই কোনো user-specific state process-এর memory বা local disk-এ রাখা যাবে না। Session → Redis/DB/JWT; upload → S3; cache → Redis; scheduled job → একটি leader (Celery beat একটাই) বা distributed lock। নইলে LB আপনাকে sticky session-এ বাধ্য করে — যা uneven load আর deploy-এ session হারানোর কারণ।</p>
+
+  <h3>DB bottleneck আগে</h3>
+  <ul>
+    <li><b>N+1 query:</b> Django <code>select_related</code> (FK/OneToOne, JOIN) ও <code>prefetch_related</code> (M2M/reverse, ২য় query + Python join); SQLAlchemy <code>selectinload</code>/<code>joinedload</code>। <code>django-debug-toolbar</code>, <code>assertNumQueries</code>, <code>EXPLAIN ANALYZE</code> দিয়ে ধরুন।</li>
+    <li><b>Index</b> ঠিক করা, <code>only()/defer()</code>, <code>values()</code>, bulk operation (<code>bulk_create</code>, <code>update(F(...))</code>), অপ্রয়োজনীয় <code>count()</code> এড়ানো।</li>
+    <li><b>Pagination:</b> বিশাল <code>OFFSET</code> ধীর — <b>keyset/cursor pagination</b> (DRF <code>CursorPagination</code>)। (দেখুন <a href="db-sql.html">SQL Queries</a>, <a href="db-index-perf.html">Index ও Performance</a>)</li>
+    <li><b>Connection pooling:</b> প্রতি worker/pod-এ আলাদা connection → Postgres-এ হাজারো connection → memory/process overhead। <b>PgBouncer</b> (transaction pooling মোড) মাঝে বসিয়ে few server connection-এ many client। সাবধান: transaction pooling-এ server-side prepared statement, <code>SET</code>, advisory lock, <code>LISTEN</code> ঠিকমতো কাজ করে না; Django-তে <code>DISABLE_SERVER_SIDE_CURSORS=True</code>।</li>
+    <li><b>Read replica:</b> read-heavy → replica-য় route (Django <code>DATABASE_ROUTERS</code>)। Replication lag-এর কারণে "write করেই read" (read-your-writes) primary থেকে পড়তে হয়।</li>
+  </ul>
+
+<pre><code class="language-python"># Django: N+1 ঠিক করা
+orders = Order.objects.select_related("customer").prefetch_related("items__product")
+for o in orders:                       # মোট ৩টি query, 1+N নয়
+    print(o.customer.name, [i.product.name for i in o.items.all()])
+
+# DB router — read replica
+class PrimaryReplicaRouter:
+    def db_for_read(self, model, **hints):  return "replica"
+    def db_for_write(self, model, **hints): return "default"
+    def allow_relation(self, a, b, **hints): return True</code></pre>
+
+  <h3>বাকি স্তর</h3>
+  <ul>
+    <li><b>Async tasks:</b> email, PDF, image, webhook, report → Celery/RQ/Dramatiq + broker (Redis/RabbitMQ)। Request দ্রুত <code>202 Accepted</code> + job id ফেরত দেয়। (পরে আলাদা প্রশ্ন)</li>
+    <li><b>CDN:</b> static + public cacheable API response edge-এ; origin load নাটকীয়ভাবে কমে।</li>
+    <li><b>Edge rate limiting / WAF:</b> abusive client origin-এ পৌঁছানোর আগেই আটকানো।</li>
+    <li><b>Autoscaling:</b> CPU/RPS/queue-depth/latency metric-এ K8s HPA বা ASG; cold-start ও DB connection সীমা মাথায় রেখে।</li>
+    <li><b>Observability:</b> structured log (JSON + request-id), metrics (RED: Rate, Errors, Duration), tracing (OpenTelemetry), Sentry। "না মেপে scale করা অন্ধকারে ঢিল ছোঁড়া"।</li>
+    <li><b>Graceful degradation:</b> timeout, retry with backoff + jitter, circuit breaker, bulkhead, feature flag — এক dependency-র সমস্যা যেন পুরো সিস্টেম না নামায়।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Server বাড়ালেই হবে" — DB-কে না ছুঁয়ে app replica বাড়ালে DB-তে আরও connection ও query চাপ পড়ে, system <i>দ্রুত</i> ডুবে। আবার "microservice করলে scale হবে" — না; আগে modular monolith + caching + DB tuning অনেক দূর যায়। সবসময় bottleneck প্রমাণ করুন (profiling/APM)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>১০x spike (flash sale) সামলাতে আগে কী করবেন? (cache warm, queue buffering, rate limit/waiting room, pre-scale, read replica, load test)</li>
+    <li>Write-heavy হলে? (batching, queue, sharding/partitioning, CQRS, append-only log)</li>
+    <li>Celery beat দুটো instance চালালে কী হবে? (duplicate job — একটাই leader)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== LB ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Django/FastAPI-র জন্য Load Balancing best practices কী?</h2>
+  <div class="say">
+    <p>Load balancer (LB) incoming traffic একাধিক app replica-য় ভাগ করে এবং unhealthy instance বাদ দেয়। <b>L4</b> (TCP) LB দ্রুত কিন্তু HTTP বোঝে না; <b>L7</b> (HTTP — Nginx, HAProxy, ALB, Envoy) path/header অনুযায়ী route, TLS terminate, WebSocket, retries করে। Algorithm: <b>round-robin</b>, <b>weighted</b>, <b>least-connections</b>, <b>IP-hash/consistent-hash</b>। Best practice: stateless app, <b>health check</b>, graceful drain, timeout মিলানো, sticky session এড়ানো, <code>X-Forwarded-*</code> header সঠিক রাখা।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Algorithm</th><th>কীভাবে</th><th>কখন ভালো</th><th>দুর্বলতা</th></tr>
+    <tr><td>Round-robin</td><td>পালা করে</td><td>সমান ক্ষমতা, সমান ছোট request</td><td>request-এর ওজন/server-এর গতি আলাদা হলে uneven</td></tr>
+    <tr><td>Weighted RR</td><td>weight অনুপাতে</td><td>মিশ্র instance size, canary (৫% নতুন version)</td><td>এখনও static, real load দেখে না</td></tr>
+    <tr><td>Least connections</td><td>সবচেয়ে কম active connection</td><td>request duration অসম (long-poll, upload, slow query)</td><td>connection ≠ CPU load; নতুন instance-এ হঠাৎ burst</td></tr>
+    <tr><td>IP-hash / consistent hash</td><td>client IP/key hash → fixed server</td><td>cache locality, soft stickiness</td><td>NAT-এর পেছনে অনেক user একই server; server যোগ/বাদে remap (consistent hashing কম)</td></tr>
+    <tr><td>Random (power of two choices)</td><td>২টি random নিয়ে কমেরটি</td><td>বড় fleet; coordination ছাড়াই ভালো ভারসাম্য</td><td>—</td></tr>
+  </table></div>
+
+  <div class="widget" id="lbw">
+    <p><b>Load Balancer Simulator:</b> তিনটি server, algorithm বেছে নিন, weight বদলান, কোনো server "down" করুন বা ধীর করুন। ১২০টি request পাঠিয়ে বিতরণ দেখুন। (Request-এর duration ভিন্ন; client IP deterministic।)</p>
+    <div class="row">
+      <label>Algorithm
+        <select id="lbAlgo">
+          <option value="rr">Round-robin</option>
+          <option value="wrr">Weighted round-robin</option>
+          <option value="lc">Least connections</option>
+          <option value="hash">IP-hash</option>
+        </select>
+      </label>
+      <button class="primary" id="lbRun">১২০টি request পাঠান</button>
+    </div>
+    <div class="row" id="lbCtl"></div>
+    <div class="stage" id="lbStage"></div>
+    <div class="log" id="lbLog">Run চাপুন…</div>
+  </div>
+
+  <h3>Best practices</h3>
+  <ul>
+    <li><b>Health check:</b> LB নিয়মিত <code>GET /healthz</code> ডাকে; ধারাবাহিক fail হলে instance rotation থেকে বাদ। Liveness (process জীবিত) ও readiness (traffic নেওয়ার প্রস্তুত — DB/cache reachable) আলাদা রাখুন।</li>
+    <li><b>Sticky session কেন এড়ান:</b> একই user একই server-এ যায় (cookie/IP-hash) — in-memory session চলে, কিন্তু load uneven হয়, server মরলে session যায়, autoscale-in কঠিন। সমাধান: shared session store (Redis) / stateless JWT। Sticky লাগতেই পারে: WebSocket (connection-level, ঠিক আছে), পুরনো stateful app।</li>
+    <li><b>Connection draining (deregistration delay):</b> deploy/scale-in-এ instance-কে নতুন request দেওয়া বন্ধ, চলমান শেষ করতে দেওয়া। Gunicorn <code>--graceful-timeout</code> + K8s <code>preStop</code> sleep + <code>terminationGracePeriodSeconds</code> মিলিয়ে রাখুন।</li>
+    <li><b>Timeout alignment:</b> client &gt; LB idle &gt; Nginx &gt; Gunicorn timeout এর শৃঙ্খলা — কোনো স্তর আগে কেটে দিলে 502/504। ALB idle default 60s।</li>
+    <li><b>Real client IP:</b> <code>X-Forwarded-For</code>-এর <b>প্রথম নয়, trusted proxy-র পরের</b> IP বিশ্বাস করুন (spoofable) — rate limit/audit-এ ভুল IP বড় সমস্যা। Django <code>SECURE_PROXY_SSL_HEADER</code> + <code>USE_X_FORWARDED_HOST</code>; Uvicorn <code>--forwarded-allow-ips</code>।</li>
+    <li><b>Multi-AZ, redundant LB:</b> LB নিজেই SPOF হতে পারে — managed LB বা keepalived/VRRP।</li>
+    <li><b>Retries:</b> শুধু idempotent request (GET, PUT) auto-retry; POST retry duplicate তৈরি করে → idempotency key।</li>
+    <li><b>Protocol:</b> HTTP/2 সামনে, upstream-এ HTTP/1.1 ঠিক আছে; WebSocket-এর জন্য <code>Upgrade</code> header ও দীর্ঘ idle timeout।</li>
+  </ul>
+
+  <div class="trap">
+    <p>Round-robin-এ লুকানো ফাঁদ: একটি server ধীর (GC pause, noisy neighbour) হলে request জমে ওই server-এ এবং LB জানে না। Least-connections বা latency-aware (EWMA) algorithm ও <b>outlier ejection</b> এই সমস্যা কমায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>L4 বনাম L7 কখন? (L4: raw TCP, DB proxy, ultra-low latency; L7: routing, WAF, header, canary)</li>
+    <li>Blue-green বনাম canary deploy-এ LB-র ভূমিকা?</li>
+    <li>Global load balancing (GeoDNS/Anycast) কী?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== ASYNC FASTAPI ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>FastAPI কীভাবে async/await দিয়ে high concurrency পায়?</h2>
+  <div class="say">
+    <p>Uvicorn একটি <b>event loop</b> (uvloop) চালায়। <code>await</code> মানে "আমি I/O-র জন্য অপেক্ষা করছি, loop তুমি অন্য কাজ করো"। কোনো task <code>await</code>-এ আটকালে OS-level I/O multiplexing (<code>epoll</code>/<code>kqueue</code>) দিয়ে loop হাজারো socket একসাথে পর্যবেক্ষণ করে, যেটা ready সেটা resume করে। ফলে এক thread-এ হাজারো connection — thread-per-request মডেলের memory/context-switch খরচ ছাড়াই। কিন্তু এটি শুধুই <b>I/O-bound</b> কাজে লাভজনক; CPU-bound বা blocking কোডে লাভ নেই।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import asyncio, time
+
+async def fetch(name, delay):            # I/O: নেটওয়ার্ক/DB-র অপেক্ষা simulate
+    await asyncio.sleep(delay)
+    return f"{name}:{delay}s"
+
+async def sequential():
+    return [await fetch("user", .2), await fetch("orders", .2), await fetch("recs", .2)]
+
+async def concurrent():
+    return await asyncio.gather(fetch("user", .2), fetch("orders", .2), fetch("recs", .2))
+
+for fn in (sequential, concurrent):
+    t0 = time.perf_counter()
+    res = await fn()
+    print(f"{fn.__name__:<11} {time.perf_counter()-t0:.1f}s  {res}")
+
+# ১০০০টি concurrent "request" — thread লাগেনি
+async def many():
+    t0 = time.perf_counter()
+    await asyncio.gather(*(fetch(i, .1) for i in range(1000)))
+    print(f"1000 tasks, প্রতিটি 0.1s অপেক্ষা → মোট ≈ {time.perf_counter()-t0:.1f}s")
+await many()</code></pre>
+
+  <h3>কখন async সাহায্য করে না</h3>
+  <ul>
+    <li><b>CPU-bound:</b> image processing, বিশাল JSON encode, bcrypt/argon2 hashing, pandas — loop ব্লক হয়। সমাধান: <code>ProcessPoolExecutor</code>, Celery, বা আলাদা service। (Password hash প্রায় ১০০ms CPU — async endpoint-এ সরাসরি চালালে সব request আটকায়; <code>run_in_threadpool</code>-এ দিন।)</li>
+    <li><b>Blocking library:</b> sync <code>requests</code>, <code>psycopg2</code>, sync SQLAlchemy, <code>boto3</code>। Async বিকল্প: <code>httpx</code>, <code>asyncpg</code>/psycopg3, <code>aioboto3</code>।</li>
+    <li><b>Downstream bottleneck:</b> DB ধীর হলে async শুধু আরও request জমা করে DB-তে আঘাত বাড়ায় — <b>backpressure/semaphore</b> লাগে (<code>asyncio.Semaphore</code>, pool limit)।</li>
+    <li><b>এক request-এর latency:</b> async একক request দ্রুত করে না; <i>throughput ও concurrency</i> বাড়ায়। Sequential <code>await</code> থাকলে latency একই — <code>gather</code> দরকার।</li>
+    <li><b>Unbounded concurrency:</b> <code>gather</code> ১০০,০০০ task = memory ও downstream বিস্ফোরণ; bounded semaphore/TaskGroup।</li>
+  </ul>
+
+<pre><code class="language-python"># bounded concurrency + timeout (Python 3.11+)
+import asyncio, httpx
+sem = asyncio.Semaphore(20)
+
+async def call(client, url):
+    async with sem:
+        async with asyncio.timeout(3):          # 3.11+
+            return (await client.get(url)).status_code
+
+async def fan_out(urls):
+    async with httpx.AsyncClient() as client, asyncio.TaskGroup() as tg:   # structured concurrency
+        tasks = [tg.create_task(call(client, u)) for u in urls]
+    return [t.result() for t in tasks]</code></pre>
+
+  <div class="why">
+    <p>Event loop cooperative: task নিজে <code>await</code>-এ না ছাড়লে অন্য task চলতে পারে না। তাই একটি 50ms CPU/blocking call = ওই সময়ে সব connection-এর latency +50ms। Metric: event loop lag (loop-এ <code>call_later(0.1)</code> কত দেরিতে চলে মাপা)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"FastAPI Django-র চেয়ে সবসময় দ্রুত" — benchmark-এ hello-world এ হ্যাঁ; বাস্তবে DB-bound API-তে পার্থক্য ছোট, আর blocking ভুল করলে FastAPI-ই ধীর। Framework-এর চেয়ে architecture (cache, query, pooling) অনেক বেশি প্রভাব ফেলে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>asyncio.gather</code> বনাম <code>TaskGroup</code> — error handling ফারাক? (TaskGroup এক task fail করলে বাকিদের cancel)</li>
+    <li>Uvicorn <code>uvloop</code> কী দেয়? (libuv-ভিত্তিক দ্রুত loop; ২–৪x asyncio default-এর চেয়ে বেশি বড় কিছু workload-এ)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== CACHING ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Redis দিয়ে caching — Django/FastAPI-তে server performance কীভাবে বাড়াবেন?</h2>
+  <div class="say">
+    <p>বারবার একই ব্যয়বহুল কাজ (DB query, external API, rendered HTML) এর ফলাফল <b>Redis</b>-এ রেখে পরেরবার সরাসরি দেওয়া। সবচেয়ে প্রচলিত pattern <b>cache-aside</b>: cache পড়ো → miss হলে DB থেকে এনে cache-এ লিখো (TTL সহ)। মূল কঠিন সমস্যা <b>invalidation</b> আর <b>cache stampede</b>। Django-তে cache framework (<code>CACHES</code> → <code>django.core.cache.backends.redis.RedisCache</code>, Django 4.0+), <code>cache_page</code>, template fragment, low-level API; FastAPI-তে <code>fastapi-cache2</code> বা সরাসরি <code>redis.asyncio</code>।</p>
+  </div>
+
+  <h3>Caching pattern-সমূহ</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Pattern</th><th>প্রবাহ</th><th>সুবিধা</th><th>ঝুঁকি</th></tr>
+    <tr><td><b>Cache-aside</b> (lazy)</td><td>read: cache→miss→DB→cache set</td><td>সহজ, শুধু যা দরকার তাই cache হয়</td><td>প্রথম request ধীর; stale data; stampede</td></tr>
+    <tr><td><b>Read-through</b></td><td>cache layer নিজে DB থেকে আনে</td><td>app-এ কম logic</td><td>cache provider নির্ভর</td></tr>
+    <tr><td><b>Write-through</b></td><td>write: cache + DB একসাথে</td><td>cache সবসময় তাজা</td><td>write latency; অপ্রয়োজনীয় data cache</td></tr>
+    <tr><td><b>Write-behind</b></td><td>cache-এ লিখে পরে async DB-তে</td><td>দ্রুত write</td><td>cache crash-এ data loss</td></tr>
+    <tr><td><b>Invalidate on write</b></td><td>write হলে key delete</td><td>সহজ ও নিরাপদ default</td><td>race: delete-এর পরে পুরনো read cache ভরে দিতে পারে</td></tr>
+  </table></div>
+
+  <h3>Cache-aside + stampede protection (runnable)</h3>
+  <p>নিচের simulation-এ fake clock ও single-flight lock দিয়ে দেখি — একটি hot key expire হওয়ার মুহূর্তে ১০টি concurrent request এলে lock ছাড়া ১০টি DB query, lock সহ ১টি।</p>
+<pre><code class="language-python" data-run>import asyncio
+
+class FakeRedis:
+    def __init__(self): self.d, self.now = {}, 0
+    def get(self, k):
+        v = self.d.get(k)
+        return v[0] if v and v[1] > self.now else None
+    def set(self, k, v, ttl): self.d[k] = (v, self.now + ttl)
+
+r = FakeRedis(); db_hits = 0
+
+async def slow_db(key):
+    global db_hits
+    db_hits += 1
+    await asyncio.sleep(0.05)               # ব্যয়বহুল query
+    return f"value-of-{key}"
+
+# ---- (১) naive cache-aside ----
+async def get_naive(key):
+    v = r.get(key)
+    if v is None:
+        v = await slow_db(key); r.set(key, v, ttl=60)
+    return v
+
+# ---- (২) single-flight lock (process-level; distributed হলে Redis SET NX) ----
+locks = {}
+async def get_safe(key):
+    v = r.get(key)
+    if v is not None: return v
+    lock = locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        v = r.get(key)                       # double-check: আগে কেউ ভরেছে?
+        if v is None:
+            v = await slow_db(key); r.set(key, v, ttl=60)
+    return v
+
+async def burst(fn):
+    global db_hits
+    r.d.clear(); db_hits = 0                 # cache ঠান্ডা (expire হয়ে গেছে ধরি)
+    await asyncio.gather(*(fn("hot") for _ in range(10)))
+    return db_hits
+
+print("naive      → DB hit:", await burst(get_naive))
+print("single-flight → DB hit:", await burst(get_safe))
+
+# TTL কাজ করছে?
+r.set("k", "v", ttl=5); print("t=0 :", r.get("k"))
+r.now = 6;              print("t=6 :", r.get("k"), "(expired)")</code></pre>
+
+  <h3>Django ও FastAPI implementation</h3>
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python"># settings.py  (Django 4.0+ built-in Redis backend)
+CACHES = {"default": {
+    "BACKEND": "django.core.cache.backends.redis.RedisCache",
+    "LOCATION": "redis://redis:6379/1",
+    "KEY_PREFIX": "shop", "TIMEOUT": 300,
+}}
+
+from django.core.cache import cache
+from django.views.decorators.cache import cache_page
+from django.views.decorators.vary import vary_on_headers
+
+@cache_page(60)                                   # পুরো response, URL+Vary অনুযায়ী key
+@vary_on_headers("Accept-Language")
+def product_list(request): ...
+
+def product_detail(pk):
+    key = f"product:{pk}:v3"                      # version suffix — schema বদলালে invalidate
+    data = cache.get(key)
+    if data is None:
+        data = ProductSerializer(Product.objects.get(pk=pk)).data
+        cache.set(key, data, timeout=300)
+    return data
+
+# write হলে invalidate
+@receiver(post_save, sender=Product)
+def bust(sender, instance, **kw): cache.delete(f"product:{instance.pk}:v3")
+
+# atomic get-or-set + stampede lock
+data = cache.get_or_set(key, lambda: expensive(), 300)</code></pre>
+      <p>Per-view cache-এ ব্যক্তিগত data (user-specific) থাকলে সতর্ক: <code>Vary: Cookie</code> বা cache না করা — নয়তো এক user-এর page অন্যজন দেখবে।</p>
+    </div>
+    <div data-tab="FastAPI">
+<pre><code class="language-python">import json, redis.asyncio as redis
+from fastapi import FastAPI, Depends
+from contextlib import asynccontextmanager
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.redis = redis.from_url("redis://redis:6379/0", decode_responses=True)
+    yield
+    await app.state.redis.aclose()
+
+app = FastAPI(lifespan=lifespan)
+
+async def get_redis(): return app.state.redis
+
+@app.get("/products/{pid}")
+async def product(pid: int, r=Depends(get_redis), db=Depends(get_db)):
+    key = f"product:{pid}"
+    if (hit := await r.get(key)) is not None:
+        return json.loads(hit)
+    row = await db.get(Product, pid)
+    data = ProductOut.model_validate(row).model_dump()
+    await r.set(key, json.dumps(data), ex=300)       # TTL
+    return data
+
+# decorator style: fastapi-cache2
+# from fastapi_cache import FastAPICache; from fastapi_cache.decorator import cache
+# @app.get("/slow") @cache(expire=60) async def slow(): ...</code></pre>
+    </div>
+  </div>
+
+  <h3>সমস্যা ও সমাধান</h3>
+  <ul>
+    <li><b>Invalidation:</b> "কম্পিউটার সায়েন্সের দুটো কঠিন সমস্যার একটি।" কৌশল: TTL (সহজ, bounded staleness), explicit delete on write, key versioning (<code>product:5:v3</code>), tag-based invalidation, event-driven (CDC)। TTL সবসময় দিন — invalidation bug থাকলেও stale data চিরস্থায়ী হবে না।</li>
+    <li><b>Stampede/thundering herd:</b> hot key expire → সব request একসাথে DB-তে। সমাধান: single-flight lock (<code>SET key NX EX</code>), <b>TTL jitter</b> (±10% random), <b>early/probabilistic refresh</b> (stale-while-revalidate), পুরনো value serve করতে দেওয়া।</li>
+    <li><b>Cache penetration:</b> অস্তিত্বহীন key বারবার চাইলে সবসময় miss → negative caching (null value ছোট TTL) বা Bloom filter।</li>
+    <li><b>Cache avalanche:</b> অনেক key একসাথে expire → TTL randomize।</li>
+    <li><b>Eviction policy:</b> Redis <code>maxmemory-policy allkeys-lru</code> (cache-এর জন্য) — session/queue-এর Redis থেকে cache Redis আলাদা রাখুন; নইলে eviction session মুছে দেয়।</li>
+    <li><b>Serialization:</b> pickle নয় (security: unpickle = code exec); JSON/msgpack। Large object cache করলে network cost ভাবুন।</li>
+    <li><b>Hit ratio</b> মাপুন (<code>keyspace_hits/misses</code>) — ৯০%-এর নিচে হলে design পুনর্বিবেচনা।</li>
+  </ul>
+
+  <h3>HTTP caching (client/CDN স্তর)</h3>
+<pre><code class="language-text">Cache-Control: public, max-age=60, stale-while-revalidate=30   # CDN+browser
+Cache-Control: private, no-store                                # ব্যক্তিগত/সংবেদনশীল
+ETag: "v42"            →  client পাঠায় If-None-Match: "v42"  →  সার্ভার 304 Not Modified (body ছাড়া)
+Last-Modified / If-Modified-Since  — ETag-এর সরল বিকল্প
+Vary: Accept-Encoding, Accept-Language   — কোন header অনুযায়ী আলাদা cache</code></pre>
+
+  <div class="trap">
+    <p>Cache-এ user-specific data রেখে key-তে user id না দেওয়া = <b>data leak</b> (এক user অন্যের data দেখে)। CDN-এ <code>Authorization</code> header-যুক্ত response cache করাও একই ঝুঁকি — <code>Cache-Control: private</code> বা <code>Vary</code>। আর "cache সব সমস্যার সমাধান" — না; ভুল invalidation পুরনো দাম/stock দেখানোর মতো business bug ঘটায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Cache-aside-এ race: A DB পড়ে (পুরনো), B update+delete cache, A পুরনো value cache-এ লিখল — কীভাবে ঠেকাবেন? (ছোট TTL, version/CAS, write-through, delayed double delete)</li>
+    <li>Redis single-threaded কেন দ্রুত? (in-memory, no lock contention, epoll event loop; Redis 6+ I/O threads)</li>
+    <li>Local (in-process) cache বনাম Redis? (লোকাল দ্রুততম কিন্তু per-worker আলাদা ও invalidate কঠিন; দুই-স্তর L1/L2)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== ASYNC ORM ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Async ORM নিয়ে FastAPI production-এ কী কী চ্যালেঞ্জ?</h2>
+  <div class="say">
+    <p>FastAPI + <b>SQLAlchemy 2.0 async</b> (<code>create_async_engine</code>, <code>AsyncSession</code>) + driver (<code>asyncpg</code>/<code>psycopg[async]</code>) প্রচলিত। চ্যালেঞ্জ: (১) <b>lazy loading</b> async-এ কাজ করে না → <code>MissingGreenlet</code> error — eager loading বা <code>selectinload</code> বাধ্যতামূলক; (২) <b>connection pool sizing</b> ও concurrency-র মিল; (৩) <b>session lifecycle/scope</b> — per-request, share নয়; (৪) <b>transaction</b> সীমা, <code>await</code>-এর মাঝে lock ধরে রাখা; (৫) <b>migration</b> sync (Alembic) আলাদা; (৬) ecosystem ও test জটিলতা; (৭) Django-তে async ORM সীমিত (<code>sync_to_async</code> wrapper)।</p>
+  </div>
+
+<pre><code class="language-python">from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import selectinload, DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy import select, ForeignKey
+
+engine = create_async_engine(
+    "postgresql+asyncpg://user:pw@pgbouncer:6432/app",
+    pool_size=10, max_overflow=5,        # প্রতি process-এ সর্বোচ্চ ১৫
+    pool_pre_ping=True,                  # মৃত connection ধরা
+    pool_recycle=1800,
+)
+SessionLocal = async_sessionmaker(engine, expire_on_commit=False)   # ← async-এ গুরুত্বপূর্ণ
+
+class Base(DeclarativeBase): ...
+class Author(Base):
+    __tablename__ = "authors"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    books: Mapped[list["Book"]] = relationship(back_populates="author")
+class Book(Base):
+    __tablename__ = "books"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("authors.id"))
+    author: Mapped[Author] = relationship(back_populates="books")
+
+async def bad(session: AsyncSession):
+    a = (await session.execute(select(Author))).scalars().first()
+    return a.books            # ❌ lazy load → sqlalchemy.exc.MissingGreenlet
+
+async def good(session: AsyncSession):
+    q = select(Author).options(selectinload(Author.books))
+    a = (await session.execute(q)).scalars().first()
+    return a.books            # ✅ আগেই load করা</code></pre>
+
+  <h3>চ্যালেঞ্জগুলো গভীরে</h3>
+  <ul>
+    <li><b><code>MissingGreenlet</code>:</b> Lazy attribute access অদৃশ্যভাবে sync I/O চালাতে চায়, async context-এ greenlet bridge নেই বলে ভাঙে। সমাধান: <code>selectinload/joinedload</code>, <code>lazy="raise"</code> relationship-এ (ভুল ধরতে), <code>await session.refresh(obj, ["books"])</code>, বা <code>AsyncAttrs</code> mixin + <code>await obj.awaitable_attrs.books</code>।</li>
+    <li><b><code>expire_on_commit</code>:</b> default <code>True</code> — commit-এর পর attribute access নতুন lazy load চালায় → async-এ ভাঙে। <code>False</code> দিন (সাথে stale-data সচেতনতা)।</li>
+    <li><b>Pool sizing:</b> মোট connection = pods × workers × (pool_size + max_overflow)। DB limit ছাড়ালে "too many connections"। PgBouncer থাকলে asyncpg-তে <code>statement_cache_size=0</code> দিন (transaction pooling ও prepared statement)। Pool exhaustion-এর লক্ষণ: request <code>QueuePool limit … timeout</code>। Async-এ concurrency অনেক বেশি — pool-এর চেয়ে বেশি concurrent query এলে অপেক্ষা; semaphore/limit দিন।</li>
+    <li><b>এক session = এক concurrent operation:</b> একই <code>AsyncSession</code>-এ <code>asyncio.gather(session.execute(...), session.execute(...))</code> চালানো যাবে না। Parallel query চাইলে আলাদা session।</li>
+    <li><b>Transaction ও await:</b> transaction খোলা রেখে external HTTP call <code>await</code> করা মানে lock/connection আটকে রাখা। Transaction ছোট রাখুন; external call আগে/পরে।</li>
+    <li><b>Migration:</b> Alembic মূলত sync — async engine-এ <code>run_sync</code> দিয়ে চালানো (alembic async template)। Deploy-এর migration আলাদা job।</li>
+    <li><b>Testing:</b> <code>pytest-asyncio</code>/<code>anyio</code>, event loop scope, per-test transaction rollback, <code>dependency_overrides</code>।</li>
+    <li><b>Driver পার্থক্য:</b> asyncpg দ্রুত কিন্তু নিজস্ব type/param style; psycopg3 async সরল ও সংগত।</li>
+  </ul>
+
+  <div class="tabs">
+    <div data-tab="Django async">
+<pre><code class="language-python"># Django: ORM-এর async API আছে, কিন্তু ভেতরে sync_to_async
+async def view(request):
+    obj = await Book.objects.select_related("author").aget(pk=1)   # ✅ FK আগেই JOIN
+    print(obj.author.name)                                          # select_related বলে OK
+    # print(obj.reviews.all())     ❌ SynchronousOnlyOperation (lazy reverse)
+    reviews = [r async for r in obj.reviews.all()]                  # ✅ async iteration
+    await sync_to_async(complex_transaction)()                      # atomic block sync-এ</code></pre>
+      <ul>
+        <li>Async context-এ sync ORM call → <code>SynchronousOnlyOperation</code> (guard)।</li>
+        <li>Django ORM-এর true async driver নেই (Django 5.x পর্যন্ত): connection thread-bound; <code>thread_sensitive</code> serialization throughput সীমিত করে। Django-তে heavy I/O ORM হলে sync view + WSGI/gthread প্রায়ই সহজ ও দ্রুত।</li>
+      </ul>
+    </div>
+    <div data-tab="কখন কী বেছে নেবেন">
+      <div class="tablewrap"><table>
+        <tr><th>পরিস্থিতি</th><th>পরামর্শ</th></tr>
+        <tr><td>CRUD-heavy, ORM জটিল, admin দরকার</td><td>Django sync (+ DRF)</td></tr>
+        <tr><td>অনেক external API fan-out, WebSocket</td><td>FastAPI async</td></tr>
+        <tr><td>FastAPI-তে সহজ DB কাজ, দল sync ORM-এ অভ্যস্ত</td><td><code>def</code> endpoint + sync SQLAlchemy (threadpool) — async-এর জটিলতা এড়ানো বৈধ সিদ্ধান্ত</td></tr>
+        <tr><td>Raw performance + Postgres</td><td>asyncpg + SQLAlchemy Core বা ছোট query layer</td></tr>
+      </table></div>
+    </div>
+  </div>
+
+  <div class="trap">
+    <p>"Async ORM মানেই দ্রুত" — ভুল; ORM overhead (object hydration) CPU-bound, event loop-এ চলে। বড় result set hydrate করলে loop আটকায় (latency spike)। বিশাল reporting query-তে <code>stream()</code>/server-side cursor বা raw rows/<code>yield_per</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Lazy loading async-এ কেন ভাঙে? (greenlet_spawn context দরকার; implicit I/O-কে await করা যায় না)</li>
+    <li>PgBouncer transaction pooling + asyncpg prepared statement সমস্যা সমাধান?</li>
+    <li>Session per request বনাম session per task (background job)?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== SECURITY ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Production-এ Django/FastAPI server কীভাবে secure করবেন? (HTTPS, headers, settings)</h2>
+  <div class="say">
+    <p>Defense in depth: <b>HTTPS everywhere</b> (TLS termination + HSTS + secure cookies), <b>security headers</b> (CSP, <code>X-Content-Type-Options</code>, <code>X-Frame-Options</code>/<code>frame-ancestors</code>, Referrer-Policy), <code>DEBUG=False</code>, সঠিক <code>ALLOWED_HOSTS</code>, <code>SECRET_KEY</code> গোপন, input validation + parameterized query, CSRF/XSS সুরক্ষা, dependency scanning, least-privilege DB user, rate limiting, logging/monitoring। Django-তে <code>python manage.py check --deploy</code> বেশিরভাগ ভুল ধরিয়ে দেয়।</p>
+  </div>
+
+<pre><code class="language-python"># settings/production.py  (Django)
+DEBUG = False
+ALLOWED_HOSTS = ["api.example.com"]              # Host-header attack ঠেকায়
+SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]     # repo-তে নয়
+
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")  # শুধু trusted proxy থাকলে!
+SECURE_SSL_REDIRECT = True
+SECURE_HSTS_SECONDS = 31536000                   # ১ বছর; প্রথমে ছোট দিয়ে শুরু
+SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+SECURE_HSTS_PRELOAD = True
+SESSION_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = True
+SESSION_COOKIE_HTTPONLY = True                   # JS পড়তে পারে না (XSS চুরি ঠেকায়)
+SESSION_COOKIE_SAMESITE = "Lax"
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"                         # clickjacking
+SECURE_REFERRER_POLICY = "same-origin"
+CSRF_TRUSTED_ORIGINS = ["https://api.example.com"]
+# CSP: django-csp বা django 6.0 built-in CSP support
+
+# deploy-এর আগে:  python manage.py check --deploy</code></pre>
+
+<pre><code class="language-python"># FastAPI: security header + trusted host + HTTPS redirect (Starlette middleware)
+from fastapi import FastAPI
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.middleware.httpsredirect import HTTPSRedirectMiddleware
+
+app = FastAPI(docs_url=None if PROD else "/docs", redoc_url=None, openapi_url=None if PROD else "/openapi.json")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["api.example.com"])
+# app.add_middleware(HTTPSRedirectMiddleware)   # সাধারণত LB/Nginx-এই redirect
+
+@app.middleware("http")
+async def sec_headers(request, call_next):
+    resp = await call_next(request)
+    resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"   # pure API
+    return resp</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Layer</th><th>কী করবেন</th></tr>
+    <tr><td>Transport</td><td>TLS 1.2+/1.3, HSTS, certificate auto-renew (Let's Encrypt), TLS Nginx/LB-তে terminate; internal traffic-ও সংবেদনশীল হলে mTLS</td></tr>
+    <tr><td>App</td><td>Input validation (Pydantic/serializer), output encoding, parameterized queries, file upload নিয়ম, SSRF সুরক্ষা (outbound URL allowlist), ডিফল্ট-deny authz</td></tr>
+    <tr><td>Auth</td><td>Strong password hashing (Argon2/bcrypt), MFA, lockout/rate limit, short-lived token, secure cookie flags</td></tr>
+    <tr><td>Data</td><td>Least privilege DB user, encryption at rest, secret rotation, PII masking in logs</td></tr>
+    <tr><td>Supply chain</td><td><code>pip-audit</code>/<code>safety</code>/Dependabot, pinned + hashed requirements, minimal base image, non-root container</td></tr>
+    <tr><td>Ops</td><td>Centralized logging, alerting, WAF, backups, <code>DEBUG=False</code>, error 500 এ stack trace গোপন (Sentry-তে পাঠান)</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><code>SECURE_PROXY_SSL_HEADER</code> শুধু তখনই দিন যখন নিশ্চিত যে proxy client-এর পাঠানো <code>X-Forwarded-Proto</code> <b>overwrite</b> করে। নইলে attacker নিজেই header পাঠিয়ে Django-কে বিভ্রান্ত করে (HTTPS ভাবিয়ে secure cookie/redirect লুপ)।</p>
+  </div>
+
+  <div class="trap">
+    <p>HSTS প্রথমেই ১ বছর দিয়ে ফেললে আর ফেরা কঠিন — subdomain-এ HTTPS না থাকলে সাইট unreachable। ধাপে ধাপে (৫ মিনিট → ১ দিন → ১ মাস → ১ বছর)। আর <code>DEBUG=True</code> production-এ: settings, env var, SQL query সব leak + memory বাড়ে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>OWASP Top 10 থেকে কোনগুলো web API-তে সবচেয়ে প্রাসঙ্গিক? (Broken access control/IDOR, injection, security misconfiguration, SSRF…)</li>
+    <li>IDOR কী? কীভাবে ঠেকাবেন? (প্রতিটি object access-এ ownership check; <code>queryset.filter(owner=request.user)</code>)</li>
+    <li>Content-Security-Policy কী ঠেকায়?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== CSRF/XSS/SQLI ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>CSRF, XSS, SQL Injection, Clickjacking — কী এবং কীভাবে ঠেকান?</h2>
+  <div class="say">
+    <p><b>CSRF:</b> logged-in user-এর browser-কে দিয়ে অন্য site থেকে state-changing request করানো (browser cookie স্বয়ংক্রিয়ভাবে পাঠায়)। সমাধান: CSRF token + SameSite cookie। <b>XSS:</b> attacker-এর JS victim-এর browser-এ চালানো — সমাধান output escaping, CSP, HttpOnly cookie। <b>SQL injection:</b> user input query-র অংশ হয়ে যাওয়া — সমাধান <b>parameterized query/ORM</b>। <b>Clickjacking:</b> invisible iframe-এ আপনার সাইট — সমাধান <code>X-Frame-Options</code>/CSP <code>frame-ancestors</code>।</p>
+  </div>
+
+  <h3>CSRF</h3>
+  <ul>
+    <li><b>কেন হয়:</b> Browser cookie auto-attach করে। <code>evil.com</code> থেকে <code>&lt;form action="https://bank.com/transfer" method=POST&gt;</code> submit হলে bank-এর session cookie সহ যায়।</li>
+    <li><b>Django:</b> <code>CsrfViewMiddleware</code> প্রতিটি unsafe method (POST/PUT/PATCH/DELETE)-এ token চায় — form-এ <code>{% csrf_token %}</code>, AJAX-এ <code>X-CSRFToken</code> header (cookie <code>csrftoken</code> থেকে)। Token cookie-র সাথে request token মেলে কিনা + <code>Origin/Referer</code> check (HTTPS-এ)।</li>
+    <li><b>কখন দরকার নেই:</b> <b>Cookie ব্যবহার না করে</b> <code>Authorization: Bearer</code> header দিয়ে auth হলে (browser এটি auto-attach করে না) CSRF সমস্যা নেই — pure token API। <b>কিন্তু cookie-based auth (session cookie, বা JWT cookie) হলে অবশ্যই দরকার।</b> DRF <code>SessionAuthentication</code> CSRF enforce করে; <code>TokenAuthentication</code>/JWT header করে না।</li>
+    <li><b>FastAPI:</b> built-in CSRF নেই; cookie-auth করলে নিজে বা <code>starlette-csrf</code>/<code>fastapi-csrf-protect</code> (double-submit cookie) + <code>SameSite=Lax/Strict</code>।</li>
+  </ul>
+
+  <h3>XSS</h3>
+  <ul>
+    <li>Django template default-এ auto-escape (<code>{{ var }}</code>)। বিপদ: <code>|safe</code>, <code>mark_safe</code>, <code>{% autoescape off %}</code>, inline JS-এ ডেটা বসানো।</li>
+    <li>API (JSON) নিজে XSS করে না যদি <code>Content-Type: application/json</code> + <code>nosniff</code>; ঝুঁকি frontend-এ <code>innerHTML</code>/<code>dangerouslySetInnerHTML</code>।</li>
+    <li>Stored vs Reflected vs DOM-based। ঠেকানো: output encoding, CSP (<code>script-src 'self'</code>), <code>HttpOnly</code> cookie, rich-text-এ sanitizer (<code>bleach</code>/<code>nh3</code>)।</li>
+  </ul>
+
+  <h3>SQL Injection — সরাসরি দেখুন</h3>
+  <p>নিচে ধরুন login/search form-এ user "<code>' OR '1'='1</code>" লিখেছে এবং code string concatenation করেছে। তৈরি হওয়া query দেখুন:</p>
+<pre><code class="language-sql" data-run data-db="shop">-- ✅ স্বাভাবিক input:  Anika
+SELECT * FROM customers WHERE name = 'Anika';
+
+-- ❌ আক্রমণ: input = ' OR '1'='1   (string concat করলে query দাঁড়ায়)
+SELECT * FROM customers WHERE name = '' OR '1'='1';
+
+-- ❌ UNION দিয়ে অন্য টেবিলের data চুরি: input = ' UNION SELECT id, name, price FROM products --
+SELECT * FROM customers WHERE name = '' UNION SELECT id, name, price FROM products --';</code></pre>
+<pre><code class="language-python"># ❌ বিপজ্জনক
+cursor.execute(f"SELECT * FROM customers WHERE name = '{name}'")
+Customer.objects.raw(f"SELECT * FROM app_customer WHERE name = '{name}'")
+
+# ✅ Parameterized — driver input-কে data হিসেবে পাঠায়, SQL-এর অংশ হিসেবে নয়
+cursor.execute("SELECT * FROM customers WHERE name = %s", [name])
+Customer.objects.raw("SELECT * FROM app_customer WHERE name = %s", [name])
+Customer.objects.filter(name=name)                       # ORM — স্বয়ংক্রিয় safe
+# SQLAlchemy: session.execute(text("... WHERE name = :n"), {"n": name})</code></pre>
+  <div class="warn">
+    <p>ORM-ও নিরাপদ নয় যদি <code>.extra()</code>, <code>RawSQL</code>, <code>raw()</code>, <code>text()</code>-এ user input concat করেন। আর <b>identifier</b> (টেবিল/column নাম, <code>ORDER BY</code> কলাম) parameter করা যায় না — allowlist দিয়ে মিলান।</p>
+  </div>
+
+  <h3>Clickjacking</h3>
+  <p><code>XFrameOptionsMiddleware</code> (<code>X_FRAME_OPTIONS="DENY"</code>) বা header <code>Content-Security-Policy: frame-ancestors 'none'</code>; FastAPI-তে middleware দিয়ে একই header।</p>
+
+  <div class="trap">
+    <p>"JWT localStorage-এ রাখলে CSRF নেই, তাই নিরাপদ" — আধা সত্য: CSRF নেই, কিন্তু <b>XSS হলে token চুরি</b>। HttpOnly cookie XSS থেকে token বাঁচায় কিন্তু তখন CSRF সুরক্ষা লাগে (SameSite + token)। কোনো "জাদু" নেই — trade-off।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>SameSite Lax/Strict/None-এর পার্থক্য? (Lax: top-level GET navigation-এ cookie যায়; Strict: কখনোই cross-site নয়; None: Secure লাগে)</li>
+    <li>Django CSRF-এ <code>@csrf_exempt</code> কখন বৈধ? (webhook — signature verify সহ)</li>
+    <li>Second-order SQL injection কী?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== SESSIONS ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Django server-side session কীভাবে কাজ করে, আর FastAPI (stateless) কীভাবে আলাদা?</h2>
+  <div class="say">
+    <p>Django-তে <b>session</b> = server-এ রাখা ডেটা, client-কে শুধু <code>sessionid</code> cookie (random key)। <code>SessionMiddleware</code> request-এ cookie থেকে key নিয়ে store-এ খোঁজে (<code>request.session</code> dict-এর মতো), response-এ প্রয়োজনে নতুন cookie দেয়। Backend: DB (default), cache, cached_db, file, <b>signed cookies</b>। FastAPI-তে built-in session নেই — default stateless; সাধারণত <b>JWT/OAuth2 Bearer token</b>, অথবা Starlette <code>SessionMiddleware</code> (signed cookie) / Redis-ভিত্তিক নিজস্ব session।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Backend</th><th>কোথায় ডেটা</th><th>সুবিধা</th><th>অসুবিধা</th></tr>
+    <tr><td><code>db</code> (default)</td><td><code>django_session</code> table</td><td>persistent, সহজ</td><td>প্রতি request-এ DB hit; table বাড়ে (<code>clearsessions</code>)</td></tr>
+    <tr><td><code>cache</code></td><td>Redis/Memcached</td><td>খুব দ্রুত</td><td>eviction/restart-এ logout; persistent নয়</td></tr>
+    <tr><td><code>cached_db</code></td><td>cache + DB write-through</td><td>দ্রুত read + durable</td><td>দুই স্তর জটিলতা</td></tr>
+    <tr><td><code>signed_cookies</code></td><td>client-এর cookie (signed)</td><td>server storage নেই, scale সহজ</td><td>পড়া যায় (encrypted নয়), ~4KB সীমা, revoke করা যায় না, replay</td></tr>
+  </table></div>
+
+  <h3>Session বনাম JWT (stateless token)</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Server session</th><th>JWT (stateless)</th></tr>
+    <tr><td>State</td><td>server-এ (Redis/DB)</td><td>token-এই claims</td></tr>
+    <tr><td>Revocation/logout</td><td>সহজ — session delete</td><td><b>কঠিন</b> — expiry পর্যন্ত বৈধ; blacklist/jti store লাগে (তখন আর stateless নয়)</td></tr>
+    <tr><td>Scale</td><td>shared store দরকার</td><td>যেকোনো replica verify করতে পারে (শুধু key)</td></tr>
+    <tr><td>Size</td><td>ছোট cookie</td><td>বড় header প্রতি request-এ</td></tr>
+    <tr><td>Browser app</td><td>ভালো (HttpOnly cookie + CSRF)</td><td>storage সিদ্ধান্তের ঝামেলা</td></tr>
+    <tr><td>Mobile / service-to-service</td><td>অস্বস্তিকর</td><td>স্বাভাবিক</td></tr>
+  </table></div>
+
+  <h3>JWT কেমন — নিজে বানিয়ে verify করি (HS256, stdlib)</h3>
+<pre><code class="language-python" data-run>import base64, hashlib, hmac, json, time
+
+def b64(b):  return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def unb64(s): return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+SECRET = b"super-secret-key"
+
+def sign(payload, secret=SECRET):
+    header = {"alg": "HS256", "typ": "JWT"}
+    h, p = b64(json.dumps(header).encode()), b64(json.dumps(payload).encode())
+    sig = hmac.new(secret, f"{h}.{p}".encode(), hashlib.sha256).digest()
+    return f"{h}.{p}.{b64(sig)}"
+
+def verify(token, secret=SECRET, now=None):
+    h, p, s = token.split(".")
+    expected = b64(hmac.new(secret, f"{h}.{p}".encode(), hashlib.sha256).digest())
+    if not hmac.compare_digest(expected, s):          # constant-time compare
+        return "INVALID signature"
+    claims = json.loads(unb64(p))
+    if claims["exp"] < (now or time.time()):
+        return "EXPIRED"
+    return claims
+
+tok = sign({"sub": "42", "role": "user", "exp": time.time() + 900})   # ১৫ মিনিট
+print("token:", tok[:40] + "...")
+print("payload (কেউ পড়তে পারে!):", json.loads(unb64(tok.split(".")[1])))
+print("verify:", verify(tok))
+
+# tamper: role=admin করার চেষ্টা
+h, p, s = tok.split(".")
+evil = json.loads(unb64(p)); evil["role"] = "admin"
+print("tampered:", verify(f"{h}.{b64(json.dumps(evil).encode())}.{s}"))
+print("expired :", verify(tok, now=time.time() + 3600))</code></pre>
+
+<pre><code class="language-python"># FastAPI — access + refresh pattern (সংক্ষিপ্ত)
+from datetime import datetime, timedelta, timezone
+import jwt     # PyJWT
+
+def create_access(user_id: int):
+    return jwt.encode({"sub": str(user_id), "type": "access",
+                       "exp": datetime.now(timezone.utc) + timedelta(minutes=15)},
+                      SECRET, algorithm="HS256")
+
+def decode(token: str):
+    return jwt.decode(token, SECRET, algorithms=["HS256"])   # algorithms স্পষ্ট দিন!</code></pre>
+
+  <h3>JWT pitfalls</h3>
+  <ul>
+    <li><b>Revocation:</b> logout/password-change/account-ban-এ পুরনো token বৈধ থাকে। সমাধান: <b>short-lived access (5–15 মিনিট) + rotating refresh token</b> (refresh DB/Redis-এ, reuse detection), বা jti denylist।</li>
+    <li><b>Storage:</b> <code>localStorage</code> → XSS-এ চুরি; HttpOnly+Secure+SameSite cookie → CSRF বিবেচনা। Refresh token সবসময় HttpOnly cookie।</li>
+    <li><b>Payload encrypted নয়, শুধু signed</b> — সংবেদনশীল ডেটা রাখবেন না।</li>
+    <li><code>alg: none</code> ও algorithm confusion (RS256↔HS256) — verify-এ <code>algorithms=[...]</code> allowlist বাধ্যতামূলক।</li>
+    <li>Clock skew: <code>leeway</code>; <code>exp</code>, <code>iat</code>, <code>aud</code>, <code>iss</code> যাচাই। Key rotation: <code>kid</code> header + JWKS।</li>
+    <li>Role/permission claims token-এ থাকলে পরিবর্তন প্রতিফলিত হতে token মেয়াদ পর্যন্ত দেরি।</li>
+  </ul>
+
+  <div class="why">
+    <p>Django session আসলে "opaque token → server-side lookup" (reference token)। JWT "self-contained value token"। Opaque token revoke সহজ কিন্তু প্রতি request-এ lookup; self-contained দ্রুত কিন্তু revoke কঠিন। বাস্তবে hybrid সবচেয়ে সাধারণ: short JWT access + server-stored refresh।</p>
+  </div>
+
+  <div class="trap">
+    <p>"JWT stateless তাই session-এর চেয়ে সবসময় ভালো scalable" — Redis lookup মাইক্রোসেকেন্ড; বেশিরভাগ ওয়েব অ্যাপে এটি bottleneck নয়, অথচ session revoke/inspect সহজ। Browser-first app-এ session cookie অনেক সময় সরল ও নিরাপদ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Session fixation কী? (Django login-এ session key rotate করে — <code>cycle_key</code>)</li>
+    <li>OAuth2 flow-গুলো (Authorization Code + PKCE, Client Credentials) কখন কোনটা?</li>
+    <li>Django <code>signed_cookies</code> session-এ SECRET_KEY leak হলে কী?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== CORS ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>CORS কী? Django ও FastAPI-তে cross-origin request কীভাবে manage করবেন?</h2>
+  <div class="say">
+    <p><b>Origin</b> = scheme + host + port। Browser <b>Same-Origin Policy</b> অন্য origin-এর response JS-কে পড়তে দেয় না। <b>CORS</b> হলো server-এর HTTP header (<code>Access-Control-Allow-Origin</code> ইত্যাদি) দিয়ে সেই নিয়ম শিথিল করার প্রটোকল। এটি <b>browser-এর enforcement</b> — server-to-server বা curl-এ CORS নেই, আর এটি authentication/security mechanism নয় (server-কে বাঁচায় না, শুধু user-এর browser-কে)। Non-simple request-এ browser আগে <b>preflight (OPTIONS)</b> পাঠায়। Django: <code>django-cors-headers</code>; FastAPI: <code>CORSMiddleware</code>।</p>
+  </div>
+
+<pre class="mermaid">
+sequenceDiagram
+  participant B as Browser (app.example.com)
+  participant S as API (api.example.com)
+  Note over B: fetch POST + JSON + Authorization header → "non-simple"
+  B->>S: OPTIONS /orders (Preflight)<br/>Origin, Access-Control-Request-Method: POST<br/>Access-Control-Request-Headers: authorization, content-type
+  S-->>B: 204 + Allow-Origin: app.example.com<br/>Allow-Methods: POST<br/>Allow-Headers: authorization, content-type<br/>Max-Age: 600
+  Note over B: preflight পাস → আসল request
+  B->>S: POST /orders (Origin + Authorization)
+  S-->>B: 201 + Access-Control-Allow-Origin: app.example.com
+  Note over B: header না থাকলে JS response পড়তে পারে না (CORS error)
+</pre>
+
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python"># pip install django-cors-headers
+INSTALLED_APPS += ["corsheaders"]
+MIDDLEWARE = ["corsheaders.middleware.CorsMiddleware",      # যত উপরে সম্ভব (CommonMiddleware-এর আগে)
+              "django.middleware.security.SecurityMiddleware", ...]
+
+CORS_ALLOWED_ORIGINS = ["https://app.example.com"]
+# CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://\w+\.example\.com$"]
+CORS_ALLOW_CREDENTIALS = True            # cookie/Authorization সহ
+CORS_ALLOW_HEADERS = ["authorization", "content-type", "x-csrftoken"]
+CORS_PREFLIGHT_MAX_AGE = 600
+# CORS_ALLOW_ALL_ORIGINS = True          # ❌ শুধু dev</code></pre>
+    </div>
+    <div data-tab="FastAPI">
+<pre><code class="language-python">from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],     # নির্দিষ্ট তালিকা
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["authorization", "content-type"],
+    max_age=600,
+)
+# allow_origins=["*"] + allow_credentials=True → কাজ করে না (নিচে trap দেখুন)</code></pre>
+    </div>
+  </div>
+
+  <h3>Simple বনাম Preflighted request</h3>
+  <ul>
+    <li><b>Simple:</b> GET/HEAD/POST + শুধু safelisted header + <code>Content-Type</code> ∈ {form-urlencoded, multipart, text/plain}। Preflight ছাড়াই যায় (কিন্তু response পড়তে CORS header লাগে)।</li>
+    <li><b>Preflight লাগে:</b> <code>application/json</code>, <code>Authorization</code> বা custom header, PUT/DELETE/PATCH।</li>
+    <li>Preflight response cache: <code>Access-Control-Max-Age</code> (Chrome সর্বোচ্চ ২ ঘণ্টা)।</li>
+  </ul>
+
+  <div class="trap">
+    <p><b>Credentials + wildcard ফাঁদ:</b> <code>Access-Control-Allow-Origin: *</code> এর সাথে <code>Allow-Credentials: true</code> browser প্রত্যাখ্যান করে। কিছু ডেভেলপার "ঠিক করতে" request-এর <code>Origin</code> header হুবহু echo করে দেয় — এতে যেকোনো evil site credentials সহ আপনার API পড়তে পারে (সবচেয়ে সাধারণ CORS misconfiguration)। সবসময় allowlist। আর <code>null</code> origin allow করবেন না। CORS error মানে "server request পায়নি" নয় — request প্রায়ই server-এ পৌঁছে গেছে (state-changing হলে ঘটে গেছে!), শুধু browser response ব্লক করেছে।</p>
+  </div>
+
+  <div class="note">
+    <p>সবচেয়ে ভালো উপায় প্রায়ই CORS এড়ানো: frontend ও API একই origin-এ রাখা (Nginx-এ <code>/api</code> proxy)। তাহলে cookie, CSRF, preflight সব সহজ। Vary: <code>Origin</code> header দিন যাতে CDN ভুল cache না করে (library করে দেয়)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>CORS কি CSRF ঠেকায়? (না — simple POST form cross-origin পাঠানো যায়; CORS শুধু response পড়া ঠেকায়)</li>
+    <li>Preflight কেন 401 পায়? (auth middleware CORS-এর আগে চলছে — CORS middleware সবার বাইরে)</li>
+    <li>Dev-এ proxy (Vite <code>server.proxy</code>) বনাম CORS?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== RATE LIMIT ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Rate limiting / throttling — DRF বনাম FastAPI</h2>
+  <div class="say">
+    <p>Rate limiting প্রতি client (IP/user/API key) এর request হার সীমিত করে — abuse, brute-force, scraping ও resource exhaustion ঠেকায়। <b>DRF</b>-এ built-in throttle class (<code>AnonRateThrottle</code>, <code>UserRateThrottle</code>, <code>ScopedRateThrottle</code>) cache backend-এ count রাখে; <b>FastAPI</b>-তে built-in নেই — <code>slowapi</code>, <code>fastapi-limiter</code> (Redis) বা নিজস্ব dependency/middleware; সবচেয়ে ভালো edge-এ (Nginx <code>limit_req</code>, API gateway, Cloudflare)। Algorithm: fixed window, sliding window, <b>token bucket</b>, leaky bucket। Multi-replica হলে counter অবশ্যই shared (Redis) — in-memory per-process limit ভুল ফল দেয়।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="DRF">
+<pre><code class="language-python"># settings.py
+REST_FRAMEWORK = {
+    "DEFAULT_THROTTLE_CLASSES": ["rest_framework.throttling.AnonRateThrottle",
+                                 "rest_framework.throttling.UserRateThrottle"],
+    "DEFAULT_THROTTLE_RATES": {"anon": "20/min", "user": "200/min", "login": "5/min"},
+}
+# cache backend = Redis হতে হবে (LocMemCache প্রতি process আলাদা!)
+
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
+
+class LoginView(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "login"          # কড়া সীমা: brute-force রোধ
+
+class BurstThrottle(SimpleRateThrottle):       # custom: API key অনুযায়ী
+    scope = "burst"
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope,
+                                    "ident": request.headers.get("X-API-Key") or self.get_ident(request)}</code></pre>
+      <p>DRF throttle <b>fixed-window-ish</b> (timestamp list ধরে sliding history রাখে, cache-এ list); cache race-এ সামান্য ছাড় হতে পারে — কঠোর limit-এর জন্য Redis Lua/atomic।</p>
+    </div>
+    <div data-tab="FastAPI">
+<pre><code class="language-python"># slowapi (Flask-Limiter-এর অনুরূপ), Redis storage
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+limiter = Limiter(key_func=get_remote_address, storage_uri="redis://redis:6379/2")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+@app.post("/login")
+@limiter.limit("5/minute")
+async def login(request: Request): ...
+
+# custom: Redis sliding window dependency
+async def rate_limit(request: Request, r=Depends(get_redis), limit=100, window=60):
+    key = f"rl:{request.client.host}:{int(time.time()) // window}"
+    n = await r.incr(key)
+    if n == 1: await r.expire(key, window)
+    if n > limit:
+        raise HTTPException(429, "Too Many Requests", headers={"Retry-After": str(window)})</code></pre>
+    </div>
+  </div>
+
+  <h3>Algorithm তুলনা</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Algorithm</th><th>কীভাবে</th><th>সুবিধা</th><th>দুর্বলতা</th></tr>
+    <tr><td>Fixed window</td><td>প্রতি মিনিটে counter reset</td><td>সবচেয়ে সরল, কম memory</td><td>boundary burst: ১১:৫৯:৫৯-এ N + ১২:০০:০০-এ N = ২N দ্রুত</td></tr>
+    <tr><td>Sliding window log</td><td>প্রতি request timestamp রাখে</td><td>নিখুঁত</td><td>বেশি memory</td></tr>
+    <tr><td>Sliding window counter</td><td>দুই window-র weighted গড়</td><td>সস্তা + প্রায় নিখুঁত</td><td>আনুমানিক</td></tr>
+    <tr><td><b>Token bucket</b></td><td>bucket-এ rate হারে token জমে; request = ১ token</td><td>burst অনুমোদন + গড় হার সীমিত</td><td>দুটি প্যারামিটার (capacity, rate) tune</td></tr>
+    <tr><td>Leaky bucket</td><td>queue + ধ্রুব হারে drain</td><td>smooth output হার</td><td>burst এ latency/drop</td></tr>
+  </table></div>
+
+  <h3>Token bucket — runnable (fake clock)</h3>
+<pre><code class="language-python" data-run>class TokenBucket:
+    def __init__(self, capacity, rate):          # rate = token/sec
+        self.capacity, self.rate = capacity, rate
+        self.tokens, self.last = capacity, 0.0
+    def allow(self, now, cost=1):
+        # শেষবার থেকে যত সময় গেছে তত token জমা (capacity পর্যন্ত)
+        self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+        if self.tokens >= cost:
+            self.tokens -= cost
+            return True
+        return False
+
+tb = TokenBucket(capacity=5, rate=1)             # burst ৫, গড় ১/সেকেন্ড
+print("t=0.0 burst of 8:", [tb.allow(0.0) for _ in range(8)])
+print("t=2.0 (২ token জমেছে):", [tb.allow(2.0) for _ in range(3)])
+print("t=10  (bucket ভর্তি, ৫-এ সীমিত):", [tb.allow(10.0) for _ in range(7)])</code></pre>
+
+  <div class="widget" id="tbw">
+    <p><b>Token Bucket Visual:</b> bucket-এ প্রতি সেকেন্ডে token জমে। "Request" চাপুন বা "Burst ×10" পাঠিয়ে দেখুন কখন 429 আসে।</p>
+    <div class="row">
+      <label>Capacity <input type="number" id="tbCap" value="8" min="1" max="30" style="width:60px"></label>
+      <label>Refill/sec <input type="number" id="tbRate" value="2" min="1" max="20" style="width:60px"></label>
+      <button class="primary" id="tbReq">Request</button><button id="tbBurst">Burst ×10</button><button id="tbReset">Reset</button>
+    </div>
+    <div class="stage"><div id="tbBar" style="display:flex;gap:4px;flex-wrap:wrap;min-height:28px"></div></div>
+    <div class="row"><span class="pill g" id="tbOk">allowed 0</span><span class="pill r" id="tbNo">rejected (429) 0</span><span class="pill" id="tbTok">tokens –</span></div>
+  </div>
+
+  <div class="warn">
+    <p>Client identify করা কঠিন: IP-based limit NAT/মোবাইল carrier-এর পেছনে অনেক user-কে একই ধরে (অন্যায্য), আবার attacker IP rotate করে। User/API-key ভিত্তিক + IP-ভিত্তিক দুটো স্তর, login-এর জন্য কড়া (username+IP)। Response-এ <code>429</code> + <code>Retry-After</code> + <code>X-RateLimit-Remaining</code>।</p>
+  </div>
+
+  <div class="trap">
+    <p>Rate limiter-এর counter process memory-তে রাখলে ৪ worker × ৪ pod = ১৬টি আলাদা counter → সীমা ১৬ গুণ ঢিলা। Redis (atomic <code>INCR</code>/Lua) বা gateway-level। আবার Redis down হলে limiter fail-open (সব অনুমতি) না fail-closed — সচেতন সিদ্ধান্ত নিন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Distributed rate limit atomic করতে Redis Lua script কেন? (read-modify-write race)</li>
+    <li>Rate limit বনাম quota বনাম throttle (delay) বনাম load shedding?</li>
+    <li>Login brute-force রোধে আর কী? (progressive delay, CAPTCHA, account lockout trade-off, <code>django-axes</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== CELERY ===================== -->
+<section class="qa" data-level="mid">
+  <h2>Background task ও message queue — Celery কখন, কীভাবে?</h2>
+  <div class="say">
+    <p>Request cycle-এ যা ১–২ সেকেন্ডের বেশি লাগে বা fail হলেও retry করা দরকার (email, PDF/report, image processing, webhook, ML inference) তা <b>task queue</b>-তে পাঠাই: web process <b>broker</b>-এ (Redis/RabbitMQ) message রাখে, আলাদা <b>worker</b> তা consume করে চালায়। Django-তে Celery de-facto; বিকল্প RQ, Dramatiq, Huey, Arq (asyncio)। FastAPI-তে ছোট কাজে <code>BackgroundTasks</code> (একই process-এ, response-এর পর — durable নয়)।</p>
+  </div>
+
+<pre><code class="language-python"># tasks.py
+from celery import shared_task
+
+@shared_task(bind=True, autoretry_for=(ConnectionError,), retry_backoff=True,
+             retry_kwargs={"max_retries": 5}, acks_late=True)
+def send_invoice(self, order_id: int):          # idempotent হতে হবে!
+    order = Order.objects.get(pk=order_id)
+    ...
+
+# view
+def checkout(request):
+    order = create_order(...)
+    transaction.on_commit(lambda: send_invoice.delay(order.id))   # commit-এর পরে enqueue!
+    return JsonResponse({"order": order.id, "status": "processing"}, status=202)</code></pre>
+
+  <ul>
+    <li><b>Argument-এ ছোট জিনিস (id)</b> দিন, object নয় — payload ছোট, পুরনো state এড়ানো।</li>
+    <li><b><code>transaction.on_commit</code></b>: commit হওয়ার আগে task চালু হলে worker row পায় না (race)।</li>
+    <li><b>At-least-once delivery:</b> task একাধিকবার চলতে পারে (<code>acks_late</code>, worker crash) → <b>idempotent</b> বানান (idempotency key, upsert, status check)।</li>
+    <li><b>Visibility timeout</b> (Redis broker): দীর্ঘ task visibility timeout ছাড়ালে আবার deliver হয় → duplicate।</li>
+    <li><b>Result backend</b> সবসময় দরকার নেই; দিলে TTL।</li>
+    <li>CPU-heavy/দীর্ঘ কাজে আলাদা queue ও worker pool (<code>-Q heavy</code>), prefetch multiplier 1; Beat scheduler একাধিক চালাবেন না।</li>
+    <li>FastAPI <code>BackgroundTasks</code>: process restart-এ হারায়, retry নেই, worker-এ load ফেলে — সিরিয়াস কাজে queue।</li>
+  </ul>
+
+  <div class="trap">
+    <p>Task-এ non-idempotent side effect (টাকা কাটা, email পাঠানো) retry-সহ চালালে double charge/duplicate email। Exactly-once অসম্ভবের কাছাকাছি — at-least-once + idempotency-ই বাস্তব সমাধান।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Redis বনাম RabbitMQ broker হিসেবে? (RabbitMQ durable routing, ack; Redis সরল ও দ্রুত কিন্তু durability দুর্বল)</li>
+    <li>Dead-letter queue, poison message কী?</li>
+    <li>Outbox pattern কেন? (DB write ও message publish atomic করতে)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== SECRETS ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Environment isolation ও secrets (env vars) কীভাবে manage করবেন?</h2>
+  <div class="say">
+    <p><b>12-factor</b> নীতি: config কোড থেকে আলাদা, environment variable-এ। Code একটাই, dev/staging/prod শুধু config আলাদা। Secrets (<code>SECRET_KEY</code>, DB password, API key) <b>কখনো git-এ নয়</b>। Local: <code>.env</code> (gitignored) + <code>python-decouple</code>/<code>django-environ</code>/<code>pydantic-settings</code>। Production: secret manager (AWS Secrets Manager/SSM, HashiCorp Vault, GCP Secret Manager, K8s Secrets + external-secrets) — rotation ও audit সহ। Environment isolation: virtualenv/Docker image, আলাদা DB/credentials/network প্রতি environment।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python"># settings.py — django-environ / decouple
+import environ
+env = environ.Env(DEBUG=(bool, False))
+environ.Env.read_env(BASE_DIR / ".env")          # শুধু local; prod-এ real env var
+
+SECRET_KEY = env("DJANGO_SECRET_KEY")            # না থাকলে ImproperlyConfigured — fail fast
+DEBUG = env("DEBUG")
+DATABASES = {"default": env.db("DATABASE_URL")}  # postgres://user:pw@host/db
+ALLOWED_HOSTS = env.list("ALLOWED_HOSTS")
+
+# settings split: settings/base.py, dev.py, prod.py → DJANGO_SETTINGS_MODULE env var</code></pre>
+    </div>
+    <div data-tab="FastAPI (pydantic-settings)">
+<pre><code class="language-python">from functools import lru_cache
+from pydantic import SecretStr, PostgresDsn
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="APP_")
+    database_url: PostgresDsn
+    jwt_secret: SecretStr                     # repr/log-এ ******
+    debug: bool = False
+    redis_url: str = "redis://localhost:6379/0"
+
+@lru_cache
+def get_settings() -> Settings:               # একবারই parse
+    return Settings()                         # missing/invalid হলে startup-এ error
+
+@app.get("/info")
+def info(s: Settings = Depends(get_settings)): ...
+# test: app.dependency_overrides[get_settings] = lambda: Settings(...)</code></pre>
+    </div>
+  </div>
+
+  <p>Typed settings কীভাবে fail-fast করে — stdlib-এ ছোট নমুনা:</p>
+<pre><code class="language-python" data-run>import os
+
+def load_settings(env):
+    def required(k):
+        if k not in env: raise RuntimeError(f"missing required env var: {k}")
+        return env[k]
+    def boolean(k, default=False):
+        return env.get(k, str(default)).lower() in ("1", "true", "yes")
+    s = {"secret_key": required("DJANGO_SECRET_KEY"),
+         "debug": boolean("DEBUG"),
+         "allowed_hosts": [h for h in env.get("ALLOWED_HOSTS", "").split(",") if h]}
+    # নিরাপত্তা guard: production-এ DEBUG নিষিদ্ধ
+    if env.get("ENV") == "prod" and s["debug"]:
+        raise RuntimeError("DEBUG must be False in prod")
+    return s
+
+def mask(v): return v[:2] + "***" if v else v
+
+print("OK :", {k: (mask(v) if k == "secret_key" else v)
+               for k, v in load_settings({"DJANGO_SECRET_KEY": "abc123xyz", "ALLOWED_HOSTS": "a.com,b.com"}).items()})
+for bad in ({}, {"DJANGO_SECRET_KEY": "x", "ENV": "prod", "DEBUG": "true"}):
+    try: load_settings(bad)
+    except RuntimeError as e: print("FAIL:", e)</code></pre>
+
+  <h3>Best practices</h3>
+  <ul>
+    <li><b>.gitignore-এ <code>.env</code></b>; repo-তে <code>.env.example</code> (ফাঁকা মান)। Pre-commit secret scanner (<code>gitleaks</code>, <code>detect-secrets</code>)। Commit হয়ে গেলে history থেকে মোছা যথেষ্ট নয় — <b>secret rotate করুন</b>।</li>
+    <li><b>Docker image-এ secret bake করবেন না</b> (layer-এ থেকে যায়); runtime-এ env/secret mount। <code>docker build --secret</code> build-time secret-এর জন্য।</li>
+    <li><b>Env var-এর সীমা:</b> process listing, crash dump, child process-এ inherit হয়, log-এ <code>printenv</code> leak। বেশি সংবেদনশীল হলে file-mounted secret (K8s secret volume) বা runtime-এ secret manager API থেকে fetch।</li>
+    <li><b>Rotation:</b> DB password/API key নিয়মিত পাল্টান; <code>SECRET_KEY</code> rotate করলে Django-তে <code>SECRET_KEY_FALLBACKS</code> (4.1+) ব্যবহার করে ধীরে সরান, নইলে সব session/signed data বাতিল।</li>
+    <li><b>Per-environment isolation:</b> আলাদা DB ও cloud account/project, prod credential developer-এর laptop-এ নয়, IAM role (instance profile) দিয়ে long-lived key এড়ান।</li>
+    <li><b>Dependencies:</b> <code>venv</code>/<code>uv</code>/Poetry + lockfile; Docker multi-stage; pinned versions + hash checking।</li>
+    <li><b>Logging:</b> secret/PII/Authorization header mask করুন (Django <code>sensitive_variables</code>, <code>sensitive_post_parameters</code>)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"<code>.env</code> file prod server-এ রাখলেই secure" — file permission, backup, deploy script সবখানে ছড়ায়। আর <code>SECRET_KEY</code> default/hard-coded রাখলে session forging ও signed data (password reset token) জাল করা সম্ভব; leak হলে RCE পর্যন্ত গড়াতে পারে (pickle serializer থাকলে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Secret অ্যাপ বন্ধ না করে rotate কীভাবে? (dual-key window, <code>SECRET_KEY_FALLBACKS</code>, DB user দুটো)</li>
+    <li>K8s Secret base64 মানে এনক্রিপ্টেড? (না — encode মাত্র; etcd encryption + RBAC + external secrets)</li>
+    <li>pydantic <code>SecretStr</code> কী লাভ দেয়?</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) আপনার API-তে Authorization header দিয়ে Bearer token যায় (cookie নেই)। CSRF সুরক্ষা কি দরকার?</p>
+  <ul>
+    <li>হ্যাঁ, সব POST-এ সবসময়</li>
+    <li data-correct>না — browser Authorization header স্বয়ংক্রিয়ভাবে attach করে না, তাই CSRF বিপদ নেই; cookie-based auth হলে দরকার</li>
+    <li>শুধু GET-এ দরকার</li>
+    <li>CORS চালু থাকলে দরকার নেই</li>
+  </ul>
+  <div class="explain">CSRF-এর মূল শর্ত: browser নিজে credential (cookie) পাঠায়। Header-token explicit JS থেকে যায়, cross-site form থেকে নয়। কিন্তু token localStorage-এ থাকলে XSS ঝুঁকি আলাদা।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) CORS config: <code>allow_origins=["*"]</code>, <code>allow_credentials=True</code>। কী ঘটবে?</p>
+  <ul>
+    <li>সব origin credentials সহ সফল হবে</li>
+    <li data-correct>Spec অনুযায়ী browser wildcard + credentials প্রত্যাখ্যান করে; "ঠিক করতে" Origin echo করলে security hole</li>
+    <li>শুধু GET কাজ করবে</li>
+    <li>Server 500 দেবে</li>
+  </ul>
+  <div class="explain">Credentials থাকলে <code>Allow-Origin</code> নির্দিষ্ট origin হতে হয়। Reflect-any-origin + credentials = যেকোনো সাইট ভিকটিমের session দিয়ে আপনার API পড়তে পারে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) Product page-এর hot cache key TTL শেষ হতেই DB CPU ১০০%। সবচেয়ে সম্ভাব্য সমস্যা ও সমাধান?</p>
+  <ul>
+    <li>Redis ধীর — আরও RAM দিন</li>
+    <li data-correct>Cache stampede — single-flight lock, TTL jitter, stale-while-revalidate/early refresh</li>
+    <li>Cache avalanche নয়, শুধু TTL বাড়ান ১০ বছর</li>
+    <li>Write-behind চালু করুন</li>
+  </ul>
+  <div class="explain">একসাথে অনেক request miss করে সবাই DB-তে যায়। Lock বা probabilistic early refresh একটিমাত্র recompute করায়। ১০ বছর TTL invalidation সমস্যা তৈরি করে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) SQLAlchemy async-এ <code>author.books</code> access করলে <code>MissingGreenlet</code>। সঠিক সমাধান?</p>
+  <ul>
+    <li><code>sync_to_async</code> দিয়ে wrap করা</li>
+    <li data-correct><code>selectinload(Author.books)</code> দিয়ে আগেই eager load, বা <code>lazy="raise"</code> রেখে ভুল ধরা</li>
+    <li>pool_size বাড়ানো</li>
+    <li><code>await author.books</code></li>
+  </ul>
+  <div class="explain">Lazy load implicit sync I/O চায়; async context-এ সম্ভব নয়। Query-র সময়েই relationship load করতে হয়। (<code>AsyncAttrs.awaitable_attrs</code> আরেকটি বিকল্প।)</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) User password বদলাল, কিন্তু পুরনো JWT access token (মেয়াদ ২৪ ঘণ্টা) এখনও কাজ করছে। কী উন্নতি করবেন?</p>
+  <ul>
+    <li>Payload encrypt করবেন</li>
+    <li data-correct>Access token ছোট মেয়াদের (৫–১৫ মিনিট) + server-side refresh token (rotation, revoke) ও দরকারে jti denylist / token-version claim</li>
+    <li>Token localStorage থেকে sessionStorage-এ সরাবেন</li>
+    <li>HS256 থেকে HS512</li>
+  </ul>
+  <div class="explain">Stateless JWT revoke করা যায় না — তাই মেয়াদ কমিয়ে ও refresh-টা server-controlled করে window ছোট করা হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) ৩টি pod × ৪ Gunicorn worker, rate limit "১০০/মিনিট" LocMemCache-এ। বাস্তবে প্রতি client কত request পাবে?</p>
+  <ul>
+    <li>১০০ — Django সামলে নেয়</li>
+    <li data-correct>প্রায় ১২ × ১০০ = ১২০০ পর্যন্ত — প্রতি process-এ আলাদা counter; shared Redis/gateway লাগবে</li>
+    <li>৩০০</li>
+    <li>০, সব reject</li>
+  </ul>
+  <div class="explain">Per-process memory counter scale-out-এ অর্থহীন। Redis atomic counter (বা Nginx/gateway-level limit) ব্যবহার করুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) Django app Nginx-এর পেছনে; user-রা <code>/login</code>-এ infinite redirect loop পাচ্ছে (<code>SECURE_SSL_REDIRECT=True</code>)। কারণ?</p>
+  <ul>
+    <li>CSRF token মেয়াদোত্তীর্ণ</li>
+    <li data-correct>Nginx → Gunicorn plain HTTP; Django <code>request.is_secure()</code> false দেখে বারবার HTTPS-এ redirect করে। <code>X-Forwarded-Proto</code> পাঠিয়ে <code>SECURE_PROXY_SSL_HEADER</code> সেট করুন</li>
+    <li>ALLOWED_HOSTS ভুল</li>
+    <li>HSTS বন্ধ</li>
+  </ul>
+  <div class="explain">TLS Nginx-এ terminate হলে app জানে না মূল scheme কী ছিল — proxy header + Django setting দরকার (এবং proxy যেন client-এর header overwrite করে)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৮) Load balancer round-robin; একটি instance GC pause-এ ধীর, ওর পেছনে request জমছে। কোনটি সবচেয়ে কার্যকর?</p>
+  <ul>
+    <li>Sticky session চালু</li>
+    <li data-correct>Least-connections/latency-aware algorithm + health check ও outlier ejection</li>
+    <li>IP-hash</li>
+    <li>Worker সংখ্যা কমানো</li>
+  </ul>
+  <div class="explain">Round-robin অন্ধভাবে বিতরণ করে। Active connection/latency দেখে routing ও ব্যর্থ instance সরানো ধীর node-এর প্রভাব কমায়।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Scaling-এর প্রথম পদক্ষেপ?</div><div class="b">Measure — bottleneck খুঁজুন (সাধারণত DB)। তারপর stateless + horizontal, pooling, cache, queue।</div></div>
+  <div class="fcard"><div class="f">PgBouncer কেন?</div><div class="b">অনেক client connection → অল্প real Postgres connection (transaction pooling); max_connections বাঁচায়। Prepared statement/<code>SET</code> সমস্যা সচেতন থাকুন।</div></div>
+  <div class="fcard"><div class="f">select_related vs prefetch_related?</div><div class="b">select_related: JOIN (FK/OneToOne)। prefetch_related: ২য় query + Python-এ join (M2M/reverse FK)। N+1 সমাধান।</div></div>
+  <div class="fcard"><div class="f">Cache-aside?</div><div class="b">Read: cache → miss হলে DB → cache set (TTL)। Write: DB update + cache delete।</div></div>
+  <div class="fcard"><div class="f">Cache stampede সমাধান?</div><div class="b">Single-flight lock, TTL jitter, stale-while-revalidate / probabilistic early refresh।</div></div>
+  <div class="fcard"><div class="f">MissingGreenlet?</div><div class="b">SQLAlchemy async-এ lazy load → eager load (<code>selectinload</code>), <code>expire_on_commit=False</code>।</div></div>
+  <div class="fcard"><div class="f">CSRF কখন দরকার?</div><div class="b">Cookie-based auth (browser auto-send)। Bearer header token API-তে নয়।</div></div>
+  <div class="fcard"><div class="f">CORS কী ঠেকায়?</div><div class="b">Browser-এ JS-কে cross-origin response পড়া। CSRF বা server-side access ঠেকায় না। Preflight = OPTIONS।</div></div>
+  <div class="fcard"><div class="f">JWT-র বড় দুর্বলতা?</div><div class="b">Revoke করা কঠিন; encrypted নয় (signed); storage ঝুঁকি। সমাধান: short access + rotating refresh।</div></div>
+  <div class="fcard"><div class="f">Token bucket vs fixed window?</div><div class="b">Token bucket burst অনুমোদন করে গড় হার সীমিত করে; fixed window boundary-তে ২x burst দেয়।</div></div>
+  <div class="fcard"><div class="f"><code>manage.py check --deploy</code>?</div><div class="b">Production security settings (HSTS, SSL redirect, secure cookies, DEBUG, SECRET_KEY…) audit করে warning দেয়।</div></div>
+  <div class="fcard"><div class="f">12-factor config rule?</div><div class="b">Config environment-এ, কোডে নয়; secret git-এ নয়; fail-fast validation; rotate করুন।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Scale: measure → stateless app + LB + autoscale → DB (N+1, index, PgBouncer, replica) → cache → queue → CDN/edge limit → observability।</li>
+  <li>LB: L7, health check (liveness ≠ readiness), draining, timeout chain মিল, sticky এড়ান, real client IP (<code>X-Forwarded-For</code> trusted hop)।</li>
+  <li>Async: I/O-bound-এ জেতে; CPU/blocking-এ নয়; <code>gather</code> + semaphore; downstream-এ backpressure।</li>
+  <li>Cache: cache-aside + TTL (+jitter) + invalidate on write + stampede lock; user-specific key সাবধান; HTTP <code>Cache-Control</code>/ETag।</li>
+  <li>Async ORM: eager load, <code>expire_on_commit=False</code>, pool = pods×workers×(size+overflow) ≤ DB limit, এক session = এক concurrent op।</li>
+  <li>Prod security: HTTPS+HSTS, secure/HttpOnly/SameSite cookies, <code>DEBUG=False</code>, <code>ALLOWED_HOSTS</code>, headers, <code>check --deploy</code>, dependency scan।</li>
+  <li>CSRF (cookie auth), XSS (escape+CSP), SQLi (parameterize), clickjacking (frame-ancestors)।</li>
+  <li>Session = opaque server lookup; JWT = self-contained। JWT: short expiry + refresh rotation; <code>algorithms</code> allowlist।</li>
+  <li>CORS = browser header protocol; preflight; allowlist; credentials + <code>*</code> নিষিদ্ধ; CORS middleware সবার বাইরে।</li>
+  <li>Rate limit: shared store (Redis), token bucket/sliding window, <code>429 + Retry-After</code>; edge-এ সবচেয়ে ভালো।</li>
+  <li>Queue: <code>on_commit</code> enqueue, idempotent task, at-least-once।</li>
+  <li>Secrets: env/secret manager, <code>.env</code> gitignored, pydantic-settings/decouple, rotate, image-এ bake নয়।</li>
+  <li>আরও দেখুন: <a href="web-server-basics.html">Server, WSGI/ASGI ও Request Lifecycle</a>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+
+  /* ---------------- Load Balancer Simulator ---------------- */
+  var servers = [
+    {name:"S1", weight:3, alive:true, slow:false},
+    {name:"S2", weight:2, alive:true, slow:false},
+    {name:"S3", weight:1, alive:true, slow:false}
+  ];
+  var ctl = document.getElementById("lbCtl");
+  function drawCtl(){
+    ctl.innerHTML = servers.map(function(s,i){
+      return '<span class="pill b">'+s.name+'</span>' +
+        ' weight <input type="number" data-i="'+i+'" data-k="weight" value="'+s.weight+'" min="1" max="9" style="width:52px">' +
+        ' <label><input type="checkbox" data-i="'+i+'" data-k="alive" '+(s.alive?'checked':'')+'> alive</label>' +
+        ' <label><input type="checkbox" data-i="'+i+'" data-k="slow" '+(s.slow?'checked':'')+'> slow (৪x)</label>';
+    }).join("<br>");
+    Array.prototype.forEach.call(ctl.querySelectorAll("input"), function(inp){
+      inp.onchange = function(){
+        var i = +inp.getAttribute("data-i"), k = inp.getAttribute("data-k");
+        servers[i][k] = (k==="weight") ? Math.max(1, Math.min(9, +inp.value||1)) : inp.checked;
+      };
+    });
+  }
+  drawCtl();
+  var seed = 7;
+  function rnd(){ seed = (seed*1103515245 + 12345) & 0x7fffffff; return seed/0x7fffffff; }
+  function run(){
+    seed = 7;
+    var algo = document.getElementById("lbAlgo").value;
+    var live = servers.filter(function(s){return s.alive;});
+    var stage = document.getElementById("lbStage"), log = document.getElementById("lbLog");
+    if(!live.length){ stage.innerHTML=""; log.textContent="সব server down — 503 Service Unavailable!"; return; }
+    var N = 120, count = {}, active = {}, ends = {}, maxActive = {};
+    servers.forEach(function(s){count[s.name]=0; active[s.name]=0; ends[s.name]=[]; maxActive[s.name]=0;});
+    // weighted sequence
+    var seq = []; live.forEach(function(s){ for(var k=0;k<(algo==="wrr"?s.weight:1);k++) seq.push(s); });
+    var rr = 0;
+    for(var t=0;t<N;t++){
+      // finish requests
+      live.forEach(function(s){ ends[s.name] = ends[s.name].filter(function(e){return e>t;}); active[s.name]=ends[s.name].length; });
+      var pick;
+      if(algo==="rr" || algo==="wrr"){ pick = seq[rr % seq.length]; rr++; }
+      else if(algo==="lc"){
+        pick = live[0];
+        live.forEach(function(s){ if(active[s.name] < active[pick.name]) pick = s; });
+      } else {
+        var ip = Math.floor(rnd()*40);                    // ৪০টি client IP; কিছু "heavy" IP
+        if(rnd() < .35) ip = ip % 4;                       // হাতে-গোনা IP বেশি request করে
+        pick = live[(ip*2654435761>>>0) % live.length];
+      }
+      var dur = Math.round((2 + rnd()*10) * (pick.slow?4:1));   // request-এর স্থায়িত্ব (tick)
+      ends[pick.name].push(t+dur); active[pick.name]++;
+      if(active[pick.name]>maxActive[pick.name]) maxActive[pick.name]=active[pick.name];
+      count[pick.name]++;
+    }
+    var max = Math.max.apply(null, servers.map(function(s){return count[s.name];})) || 1;
+    stage.innerHTML = servers.map(function(s){
+      var w = Math.round(count[s.name]/max*100);
+      return '<div style="display:flex;align-items:center;gap:8px;margin:5px 0"><span style="width:84px;font:13px var(--mono)">'+s.name+(s.alive?'':' ✖')+'</span>'+
+        '<div style="flex:1;background:var(--surface-2);border-radius:6px"><div style="width:'+w+'%;height:20px;border-radius:6px;background:'+(s.alive?'var(--accent)':'var(--bad)')+'"></div></div>'+
+        '<span class="pill '+(s.alive?(s.slow?'y':'g'):'r')+'">'+count[s.name]+' req · peak '+maxActive[s.name]+' concurrent</span></div>';
+    }).join("");
+    var note = {rr:"Round-robin: সমান ভাগ (weight উপেক্ষা)। Slow server-এ peak concurrent বেড়ে যায়।",
+                wrr:"Weighted RR: weight অনুপাতে ভাগ। Static — real load দেখে না।",
+                lc:"Least-connections: slow server কম request পায়, কারণ তার active connection বেশিক্ষণ থাকে।",
+                hash:"IP-hash: একই IP একই server-এ (stickiness)। কিছু heavy IP থাকায় বিতরণ অসম হতে পারে।"}[algo];
+    log.textContent = note + (live.length<servers.length ? "\n(down server-গুলো rotation থেকে বাদ — health check)" : "");
+  }
+  document.getElementById("lbRun").onclick = run;
+
+  /* ---------------- Token Bucket ---------------- */
+  var tokens = 8, ok = 0, no = 0, last = Date.now();
+  var cap = document.getElementById("tbCap"), rate = document.getElementById("tbRate");
+  function capv(){ return Math.max(1, Math.min(30, +cap.value||1)); }
+  function ratev(){ return Math.max(1, Math.min(20, +rate.value||1)); }
+  function refill(){
+    var now = Date.now();
+    tokens = Math.min(capv(), tokens + (now-last)/1000*ratev());
+    last = now;
+  }
+  function drawTb(){
+    refill();
+    var bar = document.getElementById("tbBar"), html = "";
+    for(var i=0;i<capv();i++){
+      var f = Math.max(0, Math.min(1, tokens - i));
+      html += '<div style="width:22px;height:28px;border-radius:6px;border:1px solid var(--line);background:linear-gradient(to top,var(--accent) '+(f*100)+'%,var(--surface-2) '+(f*100)+'%)"></div>';
+    }
+    bar.innerHTML = html;
+    document.getElementById("tbOk").textContent = "allowed " + ok;
+    document.getElementById("tbNo").textContent = "rejected (429) " + no;
+    document.getElementById("tbTok").textContent = "tokens " + tokens.toFixed(1) + " / " + capv();
+  }
+  function req(){ refill(); if(tokens>=1){tokens-=1; ok++;} else {no++;} drawTb(); }
+  document.getElementById("tbReq").onclick = req;
+  document.getElementById("tbBurst").onclick = function(){ for(var i=0;i<10;i++) req(); };
+  document.getElementById("tbReset").onclick = function(){ tokens=capv(); ok=0; no=0; last=Date.now(); drawTb(); };
+  setInterval(function(){ if(document.getElementById("tbBar")) drawTb(); }, 200);
+  drawTb();
+})();
+</script>
+</body>
+</html>

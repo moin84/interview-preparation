@@ -1,0 +1,975 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Profiling, Performance ও Memory Optimization — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-profiling">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Performance</span>
+  <h1>Profiling, Performance ও Memory Optimization</h1>
+  <p class="lead">"Code ধীর — কী করবেন?" এই প্রশ্নের Junior উত্তর: "কিছু একটা optimize করব।" Senior উত্তর: "আগে measure — কোথায় সময়/memory যাচ্ছে, কোন tool দিয়ে, কত overhead-এ; তারপর সবচেয়ে বড় bottleneck, তারপর আবার measure।" এই পেজে profiler-এর ধরন (deterministic vs sampling), Linux <code>perf</code>, <code>cProfile</code> পড়া, <code>tracemalloc</code>, algorithmic ও C-level optimization এবং production-এ slow endpoint / memory leak debug-এর পুরো গল্প।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Profiler Simulator + Amdahl Calculator + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Performance কাজ একটি <b>loop</b> — Measure → Find bottleneck → Hypothesize → Change one thing → Measure again। অনুমান-ভিত্তিক optimization প্রায় সবসময় ভুল জায়গায় সময় নষ্ট করে।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  A["Define goal<br/>(SLO: p95 ৩০০ms-এর নিচে)"] --> B["Reproduce &amp; baseline<br/>(benchmark / load test)"]
+  B --> C["Profile<br/>(cProfile / py-spy / tracemalloc)"]
+  C --> D{"Bottleneck<br/>কোথায়?"}
+  D -- "Algorithm / data structure" --> E["Big-O, set/dict,<br/>বাড়তি কাজ বাদ"]
+  D -- "I/O (DB, network)" --> F["Query, index, batch,<br/>cache, async"]
+  D -- "CPU-bound Python" --> G["NumPy, Cython,<br/>multiprocessing, PyPy"]
+  D -- "Memory" --> H["generator, slots,<br/>chunking, leak fix"]
+  E --> I["পরিবর্তন করে<br/>আবার measure"]
+  F --> I
+  G --> I
+  H --> I
+  I -- "লক্ষ্য পূরণ হয়নি" --> C
+  I -- "পূরণ" --> J["Regression test /<br/>monitoring রাখুন"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Software profiling কী? কখন optimize করবেন, কখন নয়?</h2>
+  <div class="say">
+    <p><b>Profiling</b> মানে running program-এর ব্যবহার (CPU time, function call count, memory, I/O wait) <b>মেপে</b> দেখা — কোথায় সময় বা সম্পদ যাচ্ছে। Optimize করবেন যখন (১) একটি স্পষ্ট লক্ষ্য/SLO পূরণ হচ্ছে না, (২) profile দেখিয়েছে নির্দিষ্ট hot path, (৩) উন্নতির business-impact আছে (cost, latency, conversion)। "Premature optimization is the root of all evil" (Knuth) — পুরো উক্তিতে বলা আছে "<i>about 97% of the time</i>", অর্থাৎ বাকি ৩% critical path-এ optimize করা ঠিক।</p>
+  </div>
+
+  <h3>Optimize করার সিদ্ধান্তের চেকলিস্ট</h3>
+  <ul>
+    <li><b>Correct আগে, fast পরে</b> — test ছাড়া optimize করলে আচরণ ভাঙার ঝুঁকি।</li>
+    <li><b>Measure first</b> — "মনে হচ্ছে এই loop ধীর" প্রায়ই ভুল; আসল সমস্যা DB query বা JSON serialization।</li>
+    <li><b>80/20 (Pareto)</b> — সাধারণত ~২০% code ~৮০% সময় নেয় (hot path)। বাকি ৮০% code optimize করা অপচয়।</li>
+    <li><b>Amdahl's law</b> — একটি অংশের গতি যতই বাড়ান, সামগ্রিক speedup সীমিত: <code>Speedup = 1 / ((1−p) + p/s)</code>, যেখানে <code>p</code> = ঐ অংশে ব্যয়িত সময়ের ভগ্নাংশ, <code>s</code> = ঐ অংশের speedup। যে অংশ মোট সময়ের ১০%, তাকে অসীম দ্রুত করলেও সর্বোচ্চ ১.১১x।</li>
+    <li><b>Before/after profile</b> রাখুন; উন্নতি প্রমাণ না থাকলে PR-এ "optimization" বলবেন না। Micro-benchmark আর production-এর আচরণ আলাদা (cache warm, data size, concurrency)।</li>
+    <li><b>Cost-benefit</b> — ৫ দিন খরচ করে ২ms বাঁচালে লাভ নেই; ২০ ঘণ্টায় ২০ লাখ requests/day-এর p99 অর্ধেক হলে লাভ। Server cost কমানো, user experience, SEO, timeout/ SLA — business-এর ভাষায় বলুন।</li>
+    <li><b>Optimization-এর ক্রম:</b> ১) কাজটা কি একদমই করা দরকার? (বাদ দিন) ২) Algorithm/data structure ৩) I/O batching/caching ৪) Library (NumPy) ৫) Parallelism ৬) Native code (Cython/Rust)। উপরের ধাপ সস্তা ও বড় লাভ।</li>
+  </ul>
+
+<pre><code class="language-python" data-run>def amdahl(p, s):
+    """p = hot path-এর ভগ্নাংশ (0..1), s = ঐ অংশের speedup"""
+    return 1 / ((1 - p) + p / s)
+
+print("hot path মোট সময়ের কত ভাগ → 10x দ্রুত করলে সামগ্রিক speedup:")
+for p in (0.10, 0.50, 0.80, 0.95):
+    print(f"  p={p:.0%}: 10x → {amdahl(p, 10):.2f}x   (অসীম দ্রুত করলেও সর্বোচ্চ {1/(1-p):.2f}x)")
+
+# Business impact: 5ms বাঁচানো কি সার্থক?
+reqs_per_day, saved_ms = 20_000_000, 5
+print("\nদিনে বাঁচা CPU সময়:", reqs_per_day * saved_ms / 1000 / 3600, "ঘণ্টা")</code></pre>
+
+  <div class="widget" id="amdw">
+    <p><b>Amdahl Calculator:</b> hot path মোট সময়ের কত শতাংশ, আর আপনি সেটিকে কত গুণ দ্রুত করেছেন — সামগ্রিক লাভ কত?</p>
+    <div class="row">
+      <label>hot path: <input type="range" id="amP" min="1" max="99" value="30" style="width:180px"> <b id="amPv">30%</b></label>
+      <label>speedup: <input type="range" id="amS" min="1" max="100" value="10" style="width:180px"> <b id="amSv">10x</b></label>
+    </div>
+    <div class="log" id="amOut"></div>
+  </div>
+
+  <div class="trap">
+    <p>"Knuth বলেছেন optimization করা খারাপ" — উক্তিটি অসম্পূর্ণ উদ্ধৃত। আরেকটি ফাঁদ: "Python ধীর, তাই Go/Rust-এ rewrite করব" — আগে profile। বেশিরভাগ web app I/O-bound; rewrite-এ সমস্যা বদলায় না। উত্তরে বলুন: "আমি আগে baseline নেব, তারপর hot path বের করব।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Performance requirement কীভাবে সংজ্ঞায়িত করবেন? (SLO: p50/p95/p99 latency, throughput, memory ceiling)</li>
+    <li>Mean বনাম percentile কেন? (tail latency; average লুকিয়ে ফেলে)</li>
+    <li>Benchmark-এর ফাঁদ? (cold vs warm cache, GC, CPU frequency scaling, noisy neighbour, dead-code elimination না থাকলেও ভুল input size)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Python-এর common profiling tools — কোনটা কখন?</h2>
+  <div class="say">
+    <p>সংক্ষেপে: <b>CPU hot function</b> → <code>cProfile</code>/<code>pstats</code> (বা <code>PyInstrument</code>); <b>line-level</b> → <code>line_profiler</code>; <b>memory</b> → <code>tracemalloc</code>/<code>memray</code>/<code>memory_profiler</code>; <b>চলমান production process</b> → <code>py-spy</code>; <b>CPU+memory+GPU একসাথে, native code সহ</b> → <code>Scalene</code>; <b>visualize</b> → <code>SnakeViz</code> (cProfile output), flame graph, <code>VizTracer</code> (timeline)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Tool</th><th>ধরন</th><th>কী দেয়</th><th>কখন ব্যবহার</th><th>Overhead / নোট</th></tr>
+    <tr><td><code>cProfile</code></td><td>Deterministic (C)</td><td>per-function ncalls/tottime/cumtime</td><td>প্রথম পদক্ষেপ, script/test-এর hot function</td><td>মাঝারি; অনেক ছোট call-এ ফল বিকৃত। stdlib</td></tr>
+    <tr><td><code>profile</code></td><td>Deterministic (pure Python)</td><td>cProfile-এর মতো</td><td>profiler নিজে extend করতে হলে</td><td>অনেক ধীর; সাধারণ কাজে cProfile</td></tr>
+    <tr><td><code>PyInstrument</code></td><td><b>Statistical</b> (sampling, wall-clock)</td><td>call-tree, readable HTML/terminal</td><td>web request/ফাংশন tree দ্রুত দেখতে (Django/FastAPI middleware আছে)</td><td>কম overhead; async-aware</td></tr>
+    <tr><td><code>line_profiler</code></td><td>Deterministic (line trace)</td><td>প্রতি line-এর সময় (<code>@profile</code> decorator)</td><td>hot function চিহ্নিত হওয়ার পর ভেতরে কোন line</td><td>বেশি overhead; শুধু নির্বাচিত function-এ</td></tr>
+    <tr><td><code>memory_profiler</code></td><td>Line-level RSS sampling</td><td>প্রতি line-এ memory</td><td>পুরনো প্রজেক্ট/সরল দেখা</td><td>ধীর; <b>maintenance প্রায় বন্ধ</b> — নতুনে <code>tracemalloc</code>/<code>memray</code>/Scalene</td></tr>
+    <tr><td><code>tracemalloc</code></td><td>Allocation tracing (stdlib)</td><td>কোন line কত memory allocate; snapshot diff</td><td>memory leak/growth</td><td>~১.৫–২x memory/CPU overhead; শুধু Python allocator</td></tr>
+    <tr><td><code>py-spy</code></td><td>Statistical, <b>out-of-process</b></td><td>top/dump/flame graph</td><td>চলমান production process — restart/code change ছাড়া</td><td>অতি কম; ptrace permission লাগে; Rust-এ লেখা</td></tr>
+    <tr><td><code>Scalene</code></td><td>Sampling (CPU+memory+GPU)</td><td>line-level, Python vs native সময় পৃথক, memory growth</td><td>NumPy/native-heavy code, "Python না C-তে সময় যাচ্ছে?"</td><td>কম overhead; AI-suggestion feature আছে</td></tr>
+    <tr><td><code>SnakeViz</code></td><td>Viewer</td><td><code>cProfile</code> <code>.prof</code>-এর interactive icicle/sunburst</td><td>বড় cProfile output পড়তে</td><td>নিজে profile করে না</td></tr>
+    <tr><td><code>VizTracer</code></td><td>Tracing (deterministic)</td><td>timeline (Perfetto/Chrome tracing), multi-process/async</td><td>কখন কী ঘটল — concurrency/ordering</td><td>output বড়, overhead আছে</td></tr>
+    <tr><td><code>Pyflame</code></td><td>Statistical (ptrace)</td><td>flame graph</td><td>—</td><td><b>archived/unmaintained</b>, আধুনিক Python-এ কাজ করে না — <code>py-spy</code> ব্যবহার করুন</td></tr>
+    <tr><td><code>memray</code></td><td>Allocation tracing (native সহ)</td><td>flame graph, leak report, native frames</td><td>গুরুতর memory বিশ্লেষণ (Bloomberg)</td><td>বেশি overhead; Linux/macOS</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>সোর্স নোটে <code>PyInstrument</code> "general performance profiling"-এ <code>cProfile</code>-এর সাথে একই সারিতে — কিন্তু <b>PyInstrument statistical (sampling)</b>, cProfile deterministic; দুটির আচরণ আলাদা (পরের প্রশ্ন)। <code>Py-Spy</code> ও <code>Scalene</code> একসাথে "real-time" বলা হয়েছে — Scalene আসলে development-এ অধিক ব্যবহৃত, py-spy production-friendly। <code>Pyflame</code> এখন প্রায় মৃত। <code>memory_profiler</code>-ও বর্তমানে কার্যত unmaintained। এই তালিকা মুখস্থ নয় — "কোন সমস্যায় কোনটা" মনে রাখুন।</p>
+  </div>
+
+<pre><code class="language-bash"># cProfile — script পুরোটা, sort করে
+python -m cProfile -o out.prof -s cumulative myscript.py
+snakeviz out.prof                       # browser-এ visualization
+
+# line_profiler
+pip install line_profiler
+kernprof -l -v myscript.py              # function-এ @profile লাগে
+
+# py-spy — চলমান process (PID 1234), restart ছাড়া
+py-spy top  --pid 1234                  # live top-like view
+py-spy dump --pid 1234                  # এই মুহূর্তের সব thread-এর stack
+py-spy record -o flame.svg --pid 1234 --duration 30
+
+# memray
+memray run -o out.bin myscript.py &amp;&amp; memray flamegraph out.bin
+
+# pyinstrument
+pyinstrument myscript.py</code></pre>
+
+  <div class="follow"><ul>
+    <li>Production-এ চলমান Django process profile করবেন কীভাবে? (py-spy dump/record; sampling middleware; APM)</li>
+    <li>py-spy কেন code বদল ছাড়া কাজ করে? (অন্য process-এর memory পড়ে interpreter-এর frame list বুঝে — ptrace/process_vm_readv)</li>
+    <li>Docker-এ py-spy চলে না কেন? (<code>SYS_PTRACE</code> capability লাগে; Kubernetes-এ securityContext)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Deterministic বনাম Statistical (sampling) profiling</h2>
+  <div class="say">
+    <p><b>Deterministic (tracing)</b> profiler প্রতিটি function call/return/exception-এ hook বসিয়ে <b>সব event</b> রেকর্ড করে — সঠিক call count, কিন্তু overhead বেশি এবং "observer effect": ছোট function বেশি বার call হলে profiler নিজেই তাদের বেশি ধীর দেখায়। <b>Statistical (sampling)</b> profiler নির্দিষ্ট interval-এ (যেমন ১০ms, ১০০Hz) call stack-এর snapshot নেয়; কোন function কতগুলো sample-এ ছিল তা থেকে সময়ের <b>অনুমান</b> করে — overhead খুব কম, production-এ ব্যবহারযোগ্য, কিন্তু ছোট/দ্রুত function ধরা পড়তে পারে না এবং call count দেয় না।</p>
+  </div>
+
+<pre class="mermaid">
+sequenceDiagram
+  participant P as Program
+  participant D as Deterministic profiler
+  participant S as Sampling profiler
+  Note over P,D: Tracing — প্রতিটি event-এ hook
+  P->>D: call f()
+  D-->>D: timestamp + record
+  P->>D: call g()
+  D-->>D: timestamp + record
+  P->>D: return g, return f
+  Note over P,S: Sampling — নির্দিষ্ট বিরতিতে stack দেখা
+  S->>P: tick (10ms) → stack = [main, f]
+  S->>P: tick (10ms) → stack = [main, f, g]
+  S->>P: tick (10ms) → stack = [main, h]
+  Note over S: f=২ sample, g=১, h=১ → সময় ≈ sample × interval
+</pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Deterministic</th><th>Statistical (sampling)</th></tr>
+    <tr><td>পদ্ধতি</td><td>প্রতিটি call/return hook (<code>sys.setprofile</code>, 3.12+ <code>sys.monitoring</code>)</td><td>Timer/signal বা বাইরের process থেকে stack snapshot</td></tr>
+    <tr><td>সঠিকতা</td><td>Call count <b>নির্ভুল</b>; সময়ে overhead-জনিত বিকৃতি</td><td>সময় <b>আনুমানিক</b> (sample যত বেশি, তত ভালো); call count নেই</td></tr>
+    <tr><td>Overhead</td><td>বেশি (প্রায়ই ২–১০x ধীর বিশেষত ছোট function-heavy কোডে)</td><td>খুব কম (সাধারণত &lt; ১–৫%)</td></tr>
+    <tr><td>Observer effect</td><td>বড় — ছোট, বারবার call হওয়া function অতিরঞ্জিত</td><td>ছোট</td></tr>
+    <tr><td>ছোট function</td><td>ধরে</td><td>sample-এর ফাঁকে পড়ে যেতে পারে</td></tr>
+    <tr><td>Production</td><td>সাধারণত না</td><td>হ্যাঁ (py-spy, PyInstrument)</td></tr>
+    <tr><td>Wall vs CPU time</td><td>cProfile default wall clock (<code>time.perf_counter</code>)</td><td>wall বা CPU-only (tool-নির্ভর) — I/O wait দেখতে wall</td></tr>
+    <tr><td>উদাহরণ</td><td>cProfile, profile, line_profiler, VizTracer</td><td>py-spy, PyInstrument, Scalene, perf</td></tr>
+  </table></div>
+
+  <div class="widget" id="profw">
+    <p><b>Profiler Simulator:</b> একটি program প্রতি ১০ms-এর loop-এ চলে (১০০ iteration = ১০০০ms): <code>A</code> ০–৬ms, <code>B</code> ৬–৯ms, <code>C</code> ৯–১০ms (C আবার প্রতি iteration-এ ৫০ বার call হয় — ছোট helper)। Sampling interval, শুরুর offset ও jitter বদলে দেখুন sampler কত ভুল করে, আর deterministic profiler-এ per-call overhead কীভাবে C-কে ফুলিয়ে দেয়।</p>
+    <div class="row">
+      <label>sampling interval: <input type="range" id="pfT" min="1" max="50" value="10" style="width:150px"> <b id="pfTv">10ms</b></label>
+      <label>শুরুর offset: <input type="range" id="pfO" min="0" max="9.5" step="0.5" value="0" style="width:130px"> <b id="pfOv">0ms</b></label>
+      <label><input type="checkbox" id="pfJ"> random jitter</label>
+      <label>tracing overhead/call: <input type="range" id="pfC" min="0" max="20" value="5" style="width:110px"> <b id="pfCv">5µs</b></label>
+    </div>
+    <div class="stage"><div class="tablewrap"><table id="pfTable"></table></div></div>
+    <div class="log" id="pfLog"></div>
+  </div>
+
+  <div class="why">
+    <p><b>Aliasing:</b> sampling interval যদি program-এর কোনো periodic ক্রিয়ার সাথে মিলে যায় (এখানে ১০ms), প্রতিবার একই function-এ sample পড়ে — ফল সম্পূর্ণ ভুল (যেমন offset 0 আর interval 10 → সবসময় A)। এজন্য প্রকৃত sampler-এ <b>jitter</b>/অমিল interval (প্রাইম-ঘেঁষা, যেমন py-spy-র ১০০Hz তবু কাজ করে কারণ workload-এর timing স্বাভাবিকভাবে অনিয়মিত) ব্যবহার হয়। আর CPython-এ <code>cProfile</code> function call ও C-function call hook করে; ছোট ও frequent call-এ hook-এর সময় ফলাফলের মধ্যে মিশে যায়।</p>
+  </div>
+
+  <div class="warn">
+    <p>Sampling profiler-এর ফল <b>wall clock নাকি CPU time</b> — জানুন। I/O-bound কাজে wall-clock sampling-এ দেখা যাবে program <code>socket.recv</code>-এ অপেক্ষা করছে (সঠিক ও দরকারি), আর CPU-only mode-এ সেটি দেখাই যাবে না। GIL-এর জন্য অপেক্ষা (thread contention) আলাদা করে বোঝার জন্য py-spy-তে <code>--gil</code> ও <code>--idle</code> flag আছে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Profiler চালানোর ফলে code ধীর হলে ফল বিশ্বাসযোগ্য কি? (relative distribution মোটামুটি, কিন্তু ছোট-call heavy হলে বিকৃত → sampling cross-check)</li>
+    <li>কখন deterministic বেছে নেবেন? (call count জানা দরকার, unit-test-এর ছোট scenario, line-level)</li>
+    <li>Async code profile? (cProfile coroutine-কে বিভ্রান্তিকরভাবে দেখায় — PyInstrument async mode / py-spy)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>cProfile</code> চালানো ও output পড়া (<code>ncalls / tottime / cumtime / percall</code>, <code>pstats</code>)</h2>
+  <div class="say">
+    <p><code>cProfile</code> function-ভিত্তিক deterministic profile দেয়। কলাম: <b>ncalls</b> (call সংখ্যা; <code>a/b</code> হলে a মোট, b primitive/non-recursive), <b>tottime</b> (শুধু ঐ function-এর নিজের সময়, sub-call বাদে), <b>cumtime</b> (sub-call সহ মোট), <b>percall</b> (দুটি — <code>tottime/ncalls</code> ও <code>cumtime/primitive calls</code>)। Hot spot খুঁজতে <code>tottime</code> দিয়ে sort (কে নিজে ধীর), call chain বুঝতে <code>cumulative</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import cProfile, pstats, io
+
+def slow_sum(n):                      # tottime বেশি হবে — নিজেই কাজ করে
+    total = 0
+    for i in range(n):
+        total += i * i
+    return total
+
+def helper(x):                        # ছোট কিন্তু বহুবার
+    return x % 7
+
+def many_calls(n):
+    return sum(helper(i) for i in range(n))
+
+def build_strings(n):
+    s = ""
+    for i in range(n):
+        s += str(i)                   # quadratic-ish (CPython optimization সত্ত্বেও ঝুঁকিপূর্ণ)
+    return len(s)
+
+def main():
+    slow_sum(300_000)
+    many_calls(100_000)
+    build_strings(20_000)
+
+pr = cProfile.Profile()
+pr.enable()
+main()
+pr.disable()
+
+for key in ("tottime", "cumulative"):
+    s = io.StringIO()
+    pstats.Stats(pr, stream=s).strip_dirs().sort_stats(key).print_stats(8)
+    print(f"===== sort by {key} =====")
+    print(s.getvalue()[:1800])
+
+# কে কাকে call করেছে?
+s = io.StringIO()
+pstats.Stats(pr, stream=s).strip_dirs().print_callers("helper")
+print(s.getvalue()[:900])</code></pre>
+
+  <p>Output পড়ার নিয়ম (সংখ্যা আপনার মেশিনে আলাদা হবে): <code>helper</code>-এ <code>ncalls = 100000</code>, প্রতি call খুব ছোট (<code>percall ≈ মাইক্রোসেকেন্ড</code>) কিন্তু মোট <code>tottime</code> উল্লেখযোগ্য; <code>slow_sum</code>-এ ncalls ১ কিন্তু tottime বড় — এটি loop-ভিত্তিক hot spot (NumPy/algorithm দিয়ে সমাধানের প্রার্থী)। <code>&lt;genexpr&gt;</code> ও <code>{built-in method builtins.sum}</code> আলাদা entry হিসেবে আসে।</p>
+
+  <details>
+    <summary>Command line, context manager, decorator ও file-এ সংরক্ষণ</summary>
+<pre><code class="language-python">import cProfile, pstats, functools
+
+# ১) CLI
+#   python -m cProfile -o out.prof -s cumulative app.py
+#   python -c "import pstats; pstats.Stats('out.prof').sort_stats('tottime').print_stats(15)"
+
+# ২) Python 3.8+: context manager
+with cProfile.Profile() as pr:
+    main()
+pstats.Stats(pr).sort_stats("cumulative").print_stats(10)
+pr.dump_stats("out.prof")          # SnakeViz / gprof2dot-এর জন্য
+
+# ৩) reusable decorator
+def profiled(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with cProfile.Profile() as pr:
+            result = fn(*a, **kw)
+        pstats.Stats(pr).sort_stats("cumulative").print_stats(10)
+        return result
+    return wrapper</code></pre>
+  </details>
+
+  <div class="trap">
+    <p>(১) <b>tottime বনাম cumtime</b> ভুলবেন না: <code>main()</code>-এর cumtime সবসময় বড়, কিন্তু সেটা সমস্যা নয় — সবচেয়ে বড় <b>tottime</b> দেখুন। (২) <code>cProfile</code> <b>wall-clock</b> মাপে — I/O wait, <code>time.sleep</code>, lock-অপেক্ষাও গোনা হয়। (৩) Thread-এ শুধু যে thread-এ <code>enable()</code> করেছেন তাকেই profile করে। (৪) Recursive function-এ <code>ncalls</code> "total/primitive" দেখায়। (৫) Profiler চালু থাকলে program ধীর — absolute সংখ্যা নয়, relative দেখুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django view profile করার সহজ উপায়? (<code>cProfile</code> middleware, <code>django-silk</code>, <code>django-debug-toolbar</code>, PyInstrument middleware)</li>
+    <li>Flame graph আর <code>pstats</code> table-এর পার্থক্য? (visual stack aggregation বনাম flat/caller-callee table)</li>
+    <li>Python 3.12-এ profiling hook-এর পরিবর্তন? (<code>sys.monitoring</code> — PEP 669, কম overhead)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>timeit</code>, <code>time.perf_counter</code> — micro-benchmark সঠিকভাবে</h2>
+  <div class="say">
+    <p>ছোট code snippet-এর তুলনায় <code>timeit</code>: এটি বহুবার চালায় (<code>number</code>), বারবার সেট (<code>repeat</code>) করে এবং GC বন্ধ রাখে; <b>সবচেয়ে ছোট</b> (min) সময় নেওয়া উচিত (noise কম)। ম্যানুয়াল time মাপতে <code>time.perf_counter()</code> (সবচেয়ে উঁচু resolution, monotonic); <code>time.time()</code> wall clock (NTP-তে লাফাতে পারে) benchmark-এ নয়; <code>time.process_time()</code> শুধু CPU time।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import timeit, time
+
+# তুলনা: কম repeat দিয়ে min নিন
+stmt_list = "[i * 2 for i in range(1000)]"
+stmt_map  = "list(map(lambda i: i * 2, range(1000)))"
+for name, stmt in (("comprehension", stmt_list), ("map+lambda", stmt_map)):
+    t = min(timeit.repeat(stmt, number=2000, repeat=5))
+    print(f"{name:14s} {t / 2000 * 1e6:8.1f} µs/loop")
+
+# setup আলাদা — setup-এর সময় ধরা হয় না
+t = min(timeit.repeat("x in data", setup="data = list(range(10000)); x = 9999", number=2000, repeat=3))
+t2 = min(timeit.repeat("x in data", setup="data = set(range(10000)); x = 9999", number=2000, repeat=3))
+print(f"list: {t:.5f}s  set: {t2:.5f}s  → set ≈ {t / t2:.0f}x দ্রুত")
+
+# perf_counter দিয়ে ম্যানুয়াল + context manager
+from contextlib import contextmanager
+@contextmanager
+def stopwatch(label):
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"{label}: {(time.perf_counter() - start) * 1000:.2f} ms")
+
+with stopwatch("sorted 200k"):
+    sorted(range(200_000, 0, -1))
+
+print(time.get_clock_info("perf_counter").resolution)</code></pre>
+
+  <div class="trap">
+    <p>এক বার চালিয়ে time মাপা (<code>start = time.time(); f(); print(time.time()-start)</code>) — noise, cold cache, GC, CPU frequency-র কারণে অর্থহীন হতে পারে। আর <code>timeit</code>-এ result ব্যবহার না করলে optimizer না থাকলেও (Python-এ নেই) অর্থবহ কাজ নিশ্চিত করুন; JIT-সমৃদ্ধ PyPy-তে warm-up লাগে। Production load-এর বদলে micro-benchmark-এ বিশ্বাস নয়: <code>pytest-benchmark</code>/<code>pyperf</code> (statistically rigorous) ব্যবহার করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>pytest-benchmark</code> বা <code>pyperf</code> কেন <code>timeit</code>-এর চেয়ে ভালো? (calibration, outlier, system-tuning, comparison)</li>
+    <li>CI-তে performance regression কীভাবে ধরবেন? (benchmark threshold, <code>asv</code>, trend)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Linux <code>perf</code> Python profiling-এ কীভাবে সাহায্য করে? (flame graph, <code>-X perf</code>, py-spy <code>--native</code>)</h2>
+  <div class="say">
+    <p><code>perf</code> হলো Linux kernel-এর CPU profiler (hardware counter + timer sampling) — সিস্টেম-ব্যাপী, kernel + native code সহ। সমস্যা: CPython-এ সব Python function একই C function (<code>_PyEval_EvalFrameDefault</code>) দিয়ে চলে, তাই পুরনো <code>perf</code> শুধু দেখাত "interpreter loop" — Python function-এর নাম নয়। <b>Python 3.12</b> থেকে <b>perf trampoline</b> (<code>python -X perf</code> বা <code>PYTHONPERFSUPPORT=1</code>) প্রতিটি Python function-এর জন্য ছোট trampoline বানিয়ে <code>/tmp/perf-&lt;pid&gt;.map</code>-এ নাম লেখে — ফলে <code>perf report</code>/flame graph-এ Python function-এর নাম আসে, পাশাপাশি C extension, libc, kernel (syscall, page fault) একই ছবিতে।</p>
+  </div>
+
+<pre><code class="language-bash"># (১) Python 3.12+ — function নামসহ perf
+perf record -F 99 -g -- python -X perf myscript.py       # 99Hz, call-graph
+perf report --stdio | head -40
+
+# 3.13+: perf_jit backend — আরো তথ্য (DWARF/JIT dump)
+perf record -F 99 -g -k 1 -- python -X perf_jit myscript.py
+perf inject --jit -i perf.data -o perf.jit.data
+
+# চলমান process-এ চালু/বন্ধ (code থেকে)
+#   import sys; sys.activate_stack_trampoline("perf"); ...; sys.deactivate_stack_trampoline()
+
+# (২) Flame graph (Brendan Gregg-এর FlameGraph tools)
+perf script | stackcollapse-perf.pl | flamegraph.pl &gt; flame.svg
+
+# (৩) চলমান process-এ attach
+perf record -F 99 -g -p 1234 -- sleep 30
+
+# (৪) py-spy native frame সহ
+py-spy record --native -o flame.svg -- python myscript.py
+sudo py-spy record --native --pid 1234 --duration 30
+
+# (৫) cache-miss, branch-miss, syscall count
+perf stat -e cycles,instructions,cache-misses,branch-misses python myscript.py
+perf trace -s python myscript.py          # syscall summary</code></pre>
+
+  <h3>কখন <code>perf</code>/native profiler দরকার</h3>
+  <ul>
+    <li>সময় যাচ্ছে <b>C extension-এ</b> (NumPy, pandas, <code>json</code>, <code>re</code>, <code>pydantic-core</code>, <code>psycopg</code>) — cProfile শুধু "C function-এ" বলে, ভেতরে নয়।</li>
+    <li><b>Kernel-level</b> কারণ সন্দেহ: syscall, page fault, context switch, disk/network wait।</li>
+    <li>পুরো সিস্টেমের (Python + অন্য process + native lib) মিলিত ছবি; flame graph-এ চওড়া bar = বেশি সময়।</li>
+    <li>CPU-micro-architecture: cache miss, branch misprediction (<code>perf stat</code>)।</li>
+    <li><b>eBPF</b>-ভিত্তিক tool (<code>bcc</code>, <code>bpftrace</code>, <code>perf</code> + BPF, Parca/Pyroscope continuous profiling) — kernel-এ কম overhead-এ সব process-এর stack sampling; fleet-wide continuous profiling-এ ব্যবহার।</li>
+  </ul>
+
+  <div class="tablewrap"><table>
+    <tr><th>চাই</th><th>Tool</th></tr>
+    <tr><td>শুধু Python function, development</td><td>cProfile / PyInstrument</td></tr>
+    <tr><td>Production, restart ছাড়া</td><td>py-spy</td></tr>
+    <tr><td>Python + native + kernel একসাথে</td><td>perf (+ <code>-X perf</code>), py-spy <code>--native</code></td></tr>
+    <tr><td>Fleet-wide continuous</td><td>eBPF/Parca/Pyroscope/Datadog Profiler</td></tr>
+    <tr><td>Python vs native সময় আলাদা + memory</td><td>Scalene</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p>Python 3.12-এর trampoline compile-time/OS সমর্থিত থাকলে কাজ করে (Linux, x86-64/aarch64 সাধারণত)। <code>perf</code> চালাতে <code>kernel.perf_event_paranoid</code> ও permission দেখুন; container-এ <code>SYS_ADMIN</code>/<code>SYS_PTRACE</code> লাগতে পারে। Python 3.15-এর release note-এ built-in sampling profiler (PEP 799-এর <code>profiling</code> package) আনার কথা আছে — ব্যবহারের আগে নিজের version-এর docs যাচাই করুন।</p>
+  </div>
+
+  <div class="trap">
+    <p>"perf দিয়ে Python code profile করা যায় না" — পুরনো ধারণা; 3.12-এর আগেও <code>perf-map-agent</code>-ধরনের hack ছিল, এখন সরাসরি সমর্থিত। আবার উল্টো ভুল: "perf Python-aware" — <code>-X perf</code> ছাড়া সব Python frame একই interpreter function হিসেবে দেখায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Flame graph-এর x-axis কী বোঝায়? (সময় নয় — alphabetical stack, প্রস্থ = sample-এর অনুপাত); y = stack depth</li>
+    <li>Off-CPU বনাম On-CPU profiling? (I/O/lock-অপেক্ষা বনাম CPU ব্যবহার — wall-clock vs CPU sampling)</li>
+    <li>Production-এ continuous profiling-এর overhead নিয়ন্ত্রণ? (১%-এর কম, নিম্ন Hz, sampling)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Memory profiling: <code>tracemalloc</code>, <code>sys.getsizeof</code> বনাম deep size, object internals, <code>__slots__</code>, generators</h2>
+  <div class="say">
+    <p><code>tracemalloc</code> (stdlib) প্রতিটি allocation কোন <b>file:line</b> থেকে হয়েছে track করে; <code>take_snapshot()</code> দুটি মুহূর্তে নিয়ে <code>compare_to()</code> করলে বোঝা যায় কোথায় memory <b>বেড়েছে</b> — leak খোঁজার প্রধান উপায়। <code>sys.getsizeof(obj)</code> শুধু object-এর নিজের (shallow) আকার দেয়, ভেতরের reference-করা object গোনে না — তাই container-এ বিভ্রান্তিকর।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import tracemalloc, sys
+
+# ---- ১) snapshot diff: কোথায় memory বাড়ল?
+tracemalloc.start()
+snap1 = tracemalloc.take_snapshot()
+
+cache = {}                                   # "leak" — কখনো পরিষ্কার হয় না
+def handle(i):
+    cache[i] = f"{i:08d}" * 125             # প্রতি request-এ নতুন ~১KB string জমছে (constant "x"*1000 হলে compiler একই object শেয়ার করত!)
+
+for i in range(2000):
+    handle(i)
+
+snap2 = tracemalloc.take_snapshot()
+for stat in snap2.compare_to(snap1, "lineno")[:3]:
+    print(stat)                              # size_diff, count_diff, file:line
+
+cur, peak = tracemalloc.get_traced_memory()
+print(f"current={cur/1e6:.2f} MB, peak={peak/1e6:.2f} MB")
+tracemalloc.stop()
+
+# ---- ২) getsizeof শুধু shallow
+data = {"name": "x" * 1000, "tags": ["a" * 100] * 50}
+print("getsizeof(dict) =", sys.getsizeof(data))        # ভেতরের string/list গোনে না
+
+def deep_size(o, seen=None):
+    seen = set() if seen is None else seen
+    if id(o) in seen:
+        return 0
+    seen.add(id(o))
+    size = sys.getsizeof(o)
+    if isinstance(o, dict):
+        size += sum(deep_size(k, seen) + deep_size(v, seen) for k, v in o.items())
+    elif isinstance(o, (list, tuple, set, frozenset)):
+        size += sum(deep_size(i, seen) for i in o)
+    elif hasattr(o, "__dict__"):
+        size += deep_size(vars(o), seen)
+    return size
+print("deep_size       =", deep_size(data))
+
+# ---- ৩) object internals
+print("int:", sys.getsizeof(0), sys.getsizeof(2**30), sys.getsizeof(2**100))   # arbitrary precision
+print("empty list/tuple/dict:", sys.getsizeof([]), sys.getsizeof(()), sys.getsizeof({}))
+l = []
+sizes = set()
+for i in range(40):
+    l.append(i); sizes.add(sys.getsizeof(l))
+print("list over-allocation ধাপ:", sorted(sizes))     # প্রতিবার বাড়ে না — amortized O(1) append
+
+# ---- ৪) generator বনাম list
+import itertools
+big_list = [i * i for i in range(100_000)]
+big_gen = (i * i for i in range(100_000))
+print("list:", sys.getsizeof(big_list), "bytes | generator:", sys.getsizeof(big_gen), "bytes")
+print(sum(big_gen) == sum(big_list))</code></pre>
+
+  <h3><code>__slots__</code> ও memory layout</h3>
+<pre><code class="language-python" data-run>import tracemalloc
+
+class Plain:
+    def __init__(self, a, b, c): self.a, self.b, self.c = a, b, c
+class Slotted:
+    __slots__ = ("a", "b", "c")
+    def __init__(self, a, b, c): self.a, self.b, self.c = a, b, c
+
+def measure(cls, n=50_000):
+    tracemalloc.start()
+    objs = [cls(1, 2, 3) for _ in range(n)]
+    cur, _ = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return cur / n
+
+p, s = measure(Plain), measure(Slotted)
+print(f"Plain   ≈ {p:.0f} bytes/object")
+print(f"Slotted ≈ {s:.0f} bytes/object   (সঞ্চয় ≈ {100*(1-s/p):.0f}%)")
+# সংখ্যা Python version-এ বদলায় (3.11+ plain object আগের চেয়ে হালকা)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>কৌশল</th><th>কখন</th><th>খরচ</th></tr>
+    <tr><td>Generator / iterator</td><td>stream processing, বড় file, pipeline</td><td>একবার-ব্যবহার, random access নেই, <code>len()</code> নেই</td></tr>
+    <tr><td><code>__slots__</code></td><td>লাখো ছোট object</td><td>dynamic attr নেই, inheritance gotcha (<a href="py-meta.html">Metaprogramming</a>)</td></tr>
+    <tr><td><code>array</code>/NumPy/<code>bytes</code></td><td>বিশাল numeric/binary data</td><td>type বাঁধা (<a href="py-ds-stdlib.html">DS পেজ</a>)</td></tr>
+    <tr><td><code>sys.intern</code>/shared string</td><td>পুনরাবৃত্ত বহু string</td><td>নিজে manage</td></tr>
+    <tr><td>Chunked/batch processing, <code>iterparse</code>, DB server-side cursor</td><td>dataset RAM-এ ধরে না</td><td>কোড জটিল</td></tr>
+    <tr><td><code>weakref</code>/cache eviction (LRU, TTL)</td><td>unbounded cache</td><td>hit-rate trade-off</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>CPython-এ প্রতিটি object-এর header আছে (refcount + type pointer, ১৬ byte) — তাই ছোট int-ও ~২৮ byte। <code>list</code> object-এ শুধু pointer থাকে (৮ byte/slot) আর element আলাদা heap-এ; তাই <code>getsizeof(list)</code> element-এর আকার ধরে না। Memory ছোট object-এর জন্য <code>pymalloc</code> arena/pool থেকে আসে এবং OS-এ ফেরত যায় ধীরে (fragmentation) — তাই "Python memory ফেরত দেয় না" অভিযোগ সবসময় leak নয়, অনেক সময় fragmentation। <code>tracemalloc</code> শুধু Python allocator-এর হিসাব রাখে; C-extension-এর <code>malloc</code> দেখে না (সেজন্য <code>memray</code>)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"<code>sys.getsizeof</code> দিয়ে object-এর মোট memory জানা যায়" — না, এটি shallow। আর "<code>del x</code> করলে memory সাথে সাথে OS-এ ফেরত যায়" — না; refcount শূন্য হলে Python-এর কাছে ফেরত আসে, OS-এ নয় (সবসময়)। <code>gc.collect()</code> শুধু reference cycle পরিষ্কার করে। আর <code>tracemalloc</code> চালু থাকলে সবকিছু ধীর ও memory-heavy — production-এ সাবধানে (<code>PYTHONTRACEMALLOC=1</code> বা স্বল্পক্ষণ)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>RSS বনাম Python heap বনাম <code>tracemalloc</code> সংখ্যা — তফাত কেন? (C extension, fragmentation, mmap, shared libs)</li>
+    <li>Reference cycle ও <code>gc</code> (generational, <code>gc.get_objects()</code>, <code>objgraph</code>) কীভাবে leak খুঁজতে সাহায্য করে? (<a href="py-memory.html">Memory Management পেজ</a>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Code-level optimization: algorithm, data structure, idioms (measured)</h2>
+  <div class="say">
+    <p>সবচেয়ে বড় জয় সাধারণত <b>algorithm/data structure</b> বদলে আসে (O(n²) → O(n)); তারপর বাড়তি কাজ বাদ দেওয়া, built-in/C-implemented function (<code>sum</code>, <code>sorted</code>, <code>str.join</code>, comprehension) ব্যবহার, আর শেষে ছোটখাটো micro-optimization (local variable binding)। প্রতিটি পরিবর্তন measure করুন।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import timeit
+
+def bench(label, stmt, setup="pass", number=200):
+    t = min(timeit.repeat(stmt, setup, number=number, repeat=3)) / number
+    print(f"{label:34s} {t * 1e6:10.1f} µs")
+
+# ১) list-এ `in` O(n) বনাম set O(1)
+bench("x in list (10k)",  "x in data", "data=list(range(10000)); x=9999")
+bench("x in set  (10k)",  "x in data", "data=set(range(10000));  x=9999")
+
+# ২) String concat বনাম join
+bench("s += str(i) loop (5k)", "s=''\nfor i in range(5000): s += str(i)")
+bench("''.join(generator)",     "''.join(str(i) for i in range(5000))")
+bench("''.join(list comp)",     "''.join([str(i) for i in range(5000)])")
+
+# ৩) loop বনাম comprehension বনাম built-in
+bench("for + append",   "r=[]\nfor i in range(5000): r.append(i*2)")
+bench("list comp",      "[i*2 for i in range(5000)]")
+bench("sum(range)",     "sum(range(5000))")
+bench("manual sum loop","t=0\nfor i in range(5000): t+=i")
+
+# ৪) attribute/global lookup — local-এ bind
+bench("math.sqrt in loop", "import math\nfor i in range(2000): math.sqrt(i)")
+bench("local sqrt binding","from math import sqrt\nfor i in range(2000): sqrt(i)")
+
+# ৫) duplicate/intersection O(n²) বনাম O(n)
+setup = "a=list(range(1500)); b=list(range(750,2250))"
+bench("common (nested `in` list)", "[x for x in a if x in b]", setup, number=5)
+bench("common (set intersection)", "set(a) &amp; set(b)", setup, number=5)
+
+# ৬) dict.get / setdefault / Counter বনাম বারবার count()
+setup = "words=['a','b','c','a','b','a']*500"
+bench("words.count(w) for each", "{w: words.count(w) for w in set(words)}", setup)
+bench("Counter(words)", "from collections import Counter; Counter(words)", setup)</code></pre>
+
+  <h3>চেকলিস্ট (প্রভাবের ক্রমে)</h3>
+  <ol>
+    <li><b>Algorithm/Big-O:</b> nested loop-এ <code>x in list</code> → <code>set</code>/<code>dict</code> index; বারবার sort → heap/<code>bisect</code>; একই computation বারবার → cache/hoist।</li>
+    <li><b>I/O কমান:</b> N+1 query → batch/join; loop-এ network call → batch/async; বারবার file open।</li>
+    <li><b>Built-in ও stdlib:</b> <code>sum/min/max/sorted/any/all</code>, <code>str.join</code>, <code>itertools</code>, <code>collections</code>, <code>functools.lru_cache</code>।</li>
+    <li><b>Lazy evaluation:</b> generator, <code>itertools.islice</code>, <code>any()</code>-এর short-circuit; পুরো list বানানোর আগে ভাবুন।</li>
+    <li><b>Attribute/global lookup কমান hot loop-এ:</b> <code>append = r.append</code>, <code>from math import sqrt</code> — কিন্তু readability খরচ; Python 3.11+ specializing interpreter-এ লাভ কমেছে, measure করুন।</li>
+    <li><b>Right type:</b> <code>tuple</code> বনাম <code>list</code> (সামান্য), <code>array</code>, <code>bytes</code>, <code>deque</code>।</li>
+    <li><b>Startup/import time:</b> lazy import (<code>python -X importtime</code>) — CLI/Lambda cold start।</li>
+  </ol>
+
+  <div class="warn">
+    <p><b>Readability-র বিনিময়ে micro-optimization</b> সাধারণত অর্থহীন যদি ঐ code hot path-এ না থাকে। <code>s += x</code> loop CPython-এ কখনো কখনো optimized (refcount ১ হলে in-place) তাই দেখতে "ঠিকঠাক" লাগে, কিন্তু PyPy/অন্য implementation-এ বা বাড়তি reference থাকলে quadratic — <code>join</code> নিরাপদ ও দ্রুত। এবং "list comprehension সবসময় দ্রুত" নয় — side-effect-এর জন্য comprehension ব্যবহার (list ফেলে দেওয়া) অপচয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dictionary/set lookup-এর বদলে কখন list ভালো? (খুব ছোট n)</li>
+    <li>Python 3.11-এর "faster CPython" কী বদলাল? (adaptive/specializing interpreter, কম frame খরচ, zero-cost exceptions) → <a href="py-execution.html">Python কীভাবে চলে?</a></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Caching: <code>lru_cache</code>, <code>functools.cache</code>, <code>cached_property</code> — সুবিধা ও ফাঁদ</h2>
+  <div class="say">
+    <p><code>@lru_cache(maxsize=N)</code> function-এর (hashable) argument → result map রাখে; LRU eviction। <code>@cache</code> (3.9+) = <code>lru_cache(maxsize=None)</code>, unbounded। <code>cached_property</code> instance-এ একবার compute করে <code>__dict__</code>-এ রাখে। শুধু <b>pure</b> (একই input → একই output, side-effect নেই) function-এ নিরাপদ।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from functools import lru_cache, cache, cached_property
+import time
+
+calls = {"n": 0}
+
+@lru_cache(maxsize=2)
+def square(n):
+    calls["n"] += 1
+    return n * n
+
+print([square(i) for i in (1, 2, 1, 3, 1, 2)], calls)     # maxsize=2: 3 এলে সবচেয়ে পুরনো বাদ
+print(square.cache_info())
+square.cache_clear()
+
+# ফাঁদ ১: method-এ lru_cache → self cache-এ আটকে যায়
+class Report:
+    def __init__(self, n): self.n = n
+    @lru_cache(maxsize=None)
+    def heavy(self):                     # key = (self,) → instance কখনো GC হয় না
+        return self.n * 2
+
+import weakref, gc
+r = Report(5); r.heavy(); ref = weakref.ref(r); del r; gc.collect()
+print("instance এখনও বেঁচে:", ref() is not None)
+
+# সমাধান: cached_property (instance-এর সাথে মরে)
+class Report2:
+    def __init__(self, n): self.n = n
+    @cached_property
+    def heavy(self):
+        return self.n * 2
+r2 = Report2(5); r2.heavy; ref2 = weakref.ref(r2); del r2; gc.collect()
+print("cached_property-তে:", ref2() is None)
+
+# ফাঁদ ২: mutable result share হয়
+@cache
+def get_list(): return [1, 2]
+get_list().append(99); print(get_list())
+
+# ফাঁদ ৩: unhashable argument
+try:
+    square([1, 2])
+except TypeError as e:
+    print("TypeError:", e)
+
+# ফাঁদ ৪: stale data — time-sensitive function-এ TTL লাগে
+@lru_cache(maxsize=None)
+def now_str(): return time.strftime("%H:%M:%S")
+a = now_str(); time.sleep(1.1); print(a == now_str(), "(পুরনো সময়ই ফেরত আসে)")</code></pre>
+
+  <div class="trap">
+    <p>(১) <code>@cache</code> unbounded — user-id-র মতো অসীম key-তে memory leak। (২) method-এ <code>lru_cache</code> instance ধরে রাখে (উপরে প্রমাণিত)। (৩) cached mutable result caller বদলে ফেললে সবার জন্য বদলে যায়। (৪) <b>Multi-process</b> (gunicorn workers)-এ প্রতিটি process-এর আলাদা cache — shared cache লাগলে Redis/Memcached। (৫) Thread-safe কিন্তু concurrent miss-এ function একাধিক বার চলতে পারে ("thundering herd")। (৬) Cache invalidation — "দুটি কঠিন সমস্যার একটি": TTL (<code>cachetools</code>), version key, explicit invalidation।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>lru_cache-এর ভেতরের structure? (hash map + circular doubly-linked list, C implementation, <code>typed=True</code>)</li>
+    <li>Application-level cache (Redis) বনাম in-process cache — trade-off?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior">
+  <h2>C-level ও parallel tools: NumPy, Cython, PyPy, multiprocessing, mypyc/Numba/Rust</h2>
+  <div class="say">
+    <p>যখন algorithm ঠিক আছে কিন্তু pure-Python loop-ই bottleneck: <b>vectorize</b> (NumPy/pandas — loop C-তে চলে), <b>compile</b> (Cython, Numba, mypyc, Rust via PyO3), <b>JIT runtime</b> (PyPy — pure-Python CPU-bound code-এ বড় লাভ কিন্তু C-extension সামঞ্জস্য সীমিত), বা <b>parallelism</b> (<code>multiprocessing</code>/<code>concurrent.futures.ProcessPoolExecutor</code> CPU-bound-এর জন্য; I/O-bound-এ threads/asyncio)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>টুল</th><th>কী করে</th><th>কখন</th><th>ঝুঁকি</th></tr>
+    <tr><td>NumPy / pandas</td><td>array-ভিত্তিক vectorized ops</td><td>numeric loop, data processing</td><td>বাড়তি dependency; অনেক temp array (memory); row-wise <code>apply</code> আবার ধীর</td></tr>
+    <tr><td>Cython</td><td>Python-সদৃশ কোড → C extension (type annotation সহ)</td><td>hot loop, C library wrapper</td><td>build complexity</td></tr>
+    <tr><td>Numba</td><td>JIT (LLVM) numeric function-এ <code>@njit</code></td><td>scientific loop</td><td>সীমিত Python subset, warm-up</td></tr>
+    <tr><td>PyPy</td><td>tracing JIT interpreter</td><td>long-running pure-Python CPU-bound</td><td>C-extension (NumPy ইত্যাদি) সীমিত/ধীর; warm-up; memory বেশি হতে পারে</td></tr>
+    <tr><td>mypyc</td><td>type-annotated Python → C (mypy ব্যবহার করে)</td><td>typed code-base-এর গতি (black, mypy নিজেই)</td><td>annotated code লাগে</td></tr>
+    <tr><td>Rust/C + PyO3/cffi</td><td>hot path native-এ</td><td>Pydantic-core, <code>orjson</code>, <code>ruff</code> ধরনের</td><td>দুই ভাষার খরচ</td></tr>
+    <tr><td><code>multiprocessing</code></td><td>আলাদা process → GIL এড়ায়</td><td>CPU-bound parallel</td><td>pickle overhead, memory বহুগুণ, IPC; shared state কঠিন</td></tr>
+    <tr><td>CPython 3.13 JIT / free-threaded</td><td>experimental (copy-and-patch JIT; no-GIL build)</td><td>ভবিষ্যৎ; এখনই production-এ নয়</td><td>experimental, ecosystem সমর্থন সীমিত</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import timeit
+# Pyodide-এ NumPy লোড নাও থাকতে পারে — তাই stdlib দিয়ে "vectorize"-এর ধারণা দেখাই
+data = list(range(200_000))
+
+def py_loop():
+    total = 0
+    for x in data:
+        total += x * x
+    return total
+
+def with_builtins():
+    return sum(x * x for x in data)          # C-level sum, তবু generator Python-এ
+
+def closed_form(n=200_000):
+    # n(n-1)(2n-1)/6 — algorithm বদলালে loop-ই লাগে না
+    return (n - 1) * n * (2 * n - 1) // 6
+
+assert py_loop() == with_builtins() == closed_form()
+for f in (py_loop, with_builtins, closed_form):
+    print(f"{f.__name__:14s} {min(timeit.repeat(f, number=3, repeat=3)) / 3 * 1000:9.3f} ms")</code></pre>
+
+  <div class="note">
+    <p>Interview উত্তর: "প্রথমে algorithm; তারপর library (NumPy); তারপর native; সবশেষে parallelism" — কারণ parallelism জটিলতা, overhead ও bug (race, deadlock) আনে। CPU-bound-এ <code>multiprocessing</code>/<code>ProcessPoolExecutor</code>-এর বিস্তারিত: <a href="py-concurrency.html">GIL, Threading, Multiprocessing, Asyncio</a>।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Multithreading দিয়ে CPU-bound Python দ্রুত হবে" — GIL-এর কারণে (এখনকার standard build-এ) না। "NumPy-তে সবকিছু দ্রুত" — ছোট array বা Python-loop-এ অনেক ছোট NumPy call-এ উল্টো ধীর। "PyPy-তে Django চালিয়ে দিই" — C-extension ও library সামঞ্জস্য যাচাই ছাড়া ঝুঁকি।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Amdahl's law multiprocessing-এর সীমা কীভাবে ব্যাখ্যা করে? (serial অংশ, overhead)</li>
+    <li>Cython-এ সবচেয়ে বড় লাভ কোথায়? (static type, C loop; Python object-এর বাইরে কাজ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Senior answer: Production-এ slow Django endpoint কীভাবে debug করবেন?</h2>
+  <div class="say">
+    <p>"আমি অনুমান করি না — আগে <b>কোথায় সময় যাচ্ছে</b> সেটা মাপি: APM/trace (Sentry, OpenTelemetry, Datadog) দিয়ে ঐ endpoint-এর p95/p99 ও span breakdown; DB, external API, serialization, নাকি Python CPU। বেশিরভাগ ক্ষেত্রে DB: N+1 query, missing index, বড় result set। তারপর ঠিক করি, আবার measure করি।"</p>
+  </div>
+
+  <h3>ধাপে ধাপে (তাড়াহুড়োর incident-এও কাজ করে)</h3>
+  <ol>
+    <li><b>Scope:</b> সব endpoint ধীর (infra: CPU/memory/DB connection pool/worker saturation) নাকি একটি? কখন শুরু (deploy, traffic, data growth)? p50 না শুধু p99?</li>
+    <li><b>Trace/APM:</b> request-এর span: view → ORM query → serializer → template/JSON → external call। সবচেয়ে চওড়া span-ই লক্ষ্য।</li>
+    <li><b>DB দেখুন (প্রায়ই ৮০%):</b>
+      <ul>
+        <li>Query সংখ্যা ও সময়: <code>django-debug-toolbar</code>/<code>silk</code> (dev/staging), <code>connection.queries</code>, <code>assertNumQueries</code> test, slow-query log, <code>pg_stat_statements</code>।</li>
+        <li><b>N+1</b> → <code>select_related</code> (FK/OneToOne JOIN), <code>prefetch_related</code> (M2M/reverse, ২ query), <code>only()/defer()/values()</code>।</li>
+        <li><code>EXPLAIN (ANALYZE, BUFFERS)</code> → seq scan? index যোগ (composite, partial), <code>OFFSET</code> বড় হলে keyset pagination।</li>
+        <li>Lock wait, transaction লম্বা, connection pool (pgbouncer), <code>CONN_MAX_AGE</code>।</li>
+      </ul></li>
+    <li><b>Python CPU:</b> staging-এ <code>cProfile</code>/PyInstrument middleware; production-এ <code>py-spy dump/record</code> gunicorn worker-এ। সন্দেহ: DRF serializer (nested, <code>SerializerMethodField</code>), বড় JSON, regex, pandas, বড় loop।</li>
+    <li><b>I/O:</b> external API সিরিয়াল call → <code>asyncio.gather</code>/thread pool; timeout ও retry/circuit breaker; cache (Redis) — TTL ও invalidation পরিকল্পনা সহ।</li>
+    <li><b>Infra:</b> gunicorn worker/thread সংখ্যা, <code>--max-requests</code> (leak band-aid), <code>keepalive</code>, ASGI-তে sync view থ্রেড পুলে, slow client, nginx buffer, cold start।</li>
+    <li><b>Fix একটা একটা করে, প্রতিবার before/after, load test (<code>locust</code>/<code>k6</code>) দিয়ে</b>; regression ঠেকাতে query-count test, alert, dashboard।</li>
+  </ol>
+
+<pre><code class="language-python"># টিপিক্যাল N+1 এবং সমাধান (Django ORM)
+# ধীর: ১ + N query
+for order in Order.objects.all():
+    print(order.customer.name)            # প্রতি order-এ আলাদা query
+
+# দ্রুত: ১টি JOIN query
+for order in Order.objects.select_related("customer"):
+    print(order.customer.name)
+
+# reverse/M2M → prefetch_related (মোট ২ query)
+Author.objects.prefetch_related("books")
+
+# শুধু দরকারি column
+Order.objects.values_list("id", "amount")
+
+# test-এ query সংখ্যা lock করা
+# with self.assertNumQueries(2): client.get("/orders/")</code></pre>
+
+  <div class="tip">
+    <p><b>Interview-এ শেষ বাক্য:</b> "সমাধানের পর আমি dashboard-এ endpoint latency percentile ও query count monitor করি এবং CI-তে <code>assertNumQueries</code> রাখি যাতে regression ফিরে না আসে।" — এটি আপনাকে mid থেকে senior-এ আলাদা করে।</p>
+  </div>
+
+  <div class="trap">
+    <p>এড়িয়ে চলুন: "আমি Redis cache বসাব" (প্রথম উত্তর হিসেবে) — cache সমস্যা ঢেকে রাখতে পারে (cold cache-এ আবার ধীর, invalidation bug)। আগে query/index ঠিক করুন, তারপর cache।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Sync Django view-এর concurrency সীমা? (worker × threads; slow query worker আটকায় → queue)</li>
+    <li>ধীর কিন্তু CPU কম, কেন? (I/O wait, lock, pool exhaustion)</li>
+    <li>p99 ধীর কিন্তু p50 ভালো? (cold cache, GC pause, noisy neighbour, বড় tenant data, retry)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Senior answer: Production-এ memory leak কীভাবে খুঁজবেন?</h2>
+  <div class="say">
+    <p>"আগে নিশ্চিত হই এটা সত্যিই leak — RSS কি সময়ের সাথে একমুখী বাড়ছে (সব request-এ), নাকি fragmentation/cache warm-up? তারপর <b>tracemalloc snapshot diff</b> (বা <code>memray</code>/<code>objgraph</code>) দিয়ে কোন line/type বাড়ছে দেখি; সাধারণ দোষী: unbounded cache/global collection, <code>lru_cache</code> on method, reference cycle + <code>__del__</code>, thread-local/ContextVar, বন্ধ না হওয়া resource (file/socket/DB cursor), metric label cardinality, বড় exception traceback ধরে রাখা।"</p>
+  </div>
+
+<pre class="mermaid">
+flowchart TD
+  A["RSS বাড়ছে"] --> B{"Python heap বাড়ছে?<br/>(tracemalloc / gc.get_objects)"}
+  B -- "হ্যাঁ" --> C["snapshot diff →<br/>কোন file:line / type"]
+  C --> D["objgraph / referrers →<br/>কে ধরে রেখেছে?"]
+  D --> E["Fix: bounded cache, close(),<br/>weakref, cycle ভাঙা"]
+  B -- "না" --> F{"C extension /<br/>native leak?"}
+  F -- "সম্ভাব্য" --> G["memray (native frames),<br/>valgrind, jemalloc profiling"]
+  F -- "না" --> H["Fragmentation / arena —<br/>MALLOC_ARENA_MAX, jemalloc,<br/>worker recycle"]
+  E --> I["Regression: memory metric<br/>+ alert"]
+  G --> I
+  H --> I
+</pre>
+
+<pre><code class="language-python" data-run>import tracemalloc, gc, collections
+
+# একটি বাস্তব-সদৃশ leak: global registry, প্রতি request-এ বাড়ে
+REGISTRY = []
+class Request:
+    def __init__(self, i): self.i, self.payload = i, f"{i:08d}" * 250
+def handle(i):
+    req = Request(i)
+    REGISTRY.append(req)             # ← কেউ কখনো সরায় না
+
+tracemalloc.start(10)                # ১০ frame depth
+base = tracemalloc.take_snapshot()
+for i in range(3000):
+    handle(i)
+now = tracemalloc.take_snapshot()
+
+print("--- top growth by line ---")
+for s in now.compare_to(base, "lineno")[:2]:
+    print(s)
+print("--- top growth by traceback ---")
+top = now.compare_to(base, "traceback")[0]
+print(f"{top.size_diff/1e6:.2f} MB, {top.count_diff} blocks")
+for line in top.traceback.format()[-3:]:
+    print(line)
+
+# type-ভিত্তিক গণনা (objgraph-এর মতো, stdlib দিয়ে)
+counts = collections.Counter(type(o).__name__ for o in gc.get_objects())
+print(counts.most_common(3))
+
+# কে ধরে রেখেছে?
+obj = REGISTRY[0]
+print("referrers:", [type(r).__name__ for r in gc.get_referrers(obj)][:3])
+tracemalloc.stop()</code></pre>
+
+  <h3>সাধারণ leak-এর উৎস ও প্রতিকার</h3>
+  <div class="tablewrap"><table>
+    <tr><th>উৎস</th><th>লক্ষণ</th><th>প্রতিকার</th></tr>
+    <tr><td>Unbounded cache / dict / list (global, class attr)</td><td>নির্দিষ্ট type-এর count বাড়ে</td><td>LRU/TTL, <code>maxsize</code>, <code>weakref.WeakValueDictionary</code></td></tr>
+    <tr><td><code>lru_cache</code>/<code>cache</code> on method</td><td>instance মরে না</td><td><code>cached_property</code>, function-level cache</td></tr>
+    <tr><td>Reference cycle + <code>__del__</code>/বড় object</td><td>গত GC-র পরেও বাড়ে</td><td>cycle ভাঙুন, <code>weakref</code>, <code>with</code>; <code>gc.collect()</code> দিয়ে যাচাই</td></tr>
+    <tr><td>Exception traceback ধরে রাখা (<code>self.err = e</code>)</td><td>frame/locals বেঁচে থাকে</td><td><code>e.__traceback__ = None</code> বা message শুধু রাখা</td></tr>
+    <tr><td>Thread/ContextVar/Celery task-এ জমা state</td><td>worker-এর সাথে বাড়ে</td><td>request-শেষে cleanup, <code>max_tasks_per_child</code></td></tr>
+    <tr><td>Resource unclosed (file, socket, cursor, session)</td><td>fd/connection বাড়ে</td><td>context manager</td></tr>
+    <tr><td>Prometheus label-এ high-cardinality (user_id)</td><td>metric series বাড়ে</td><td>label সীমিত রাখুন</td></tr>
+    <tr><td>Fragmentation (leak নয়)</td><td>Python heap স্থির কিন্তু RSS বেশি</td><td><code>MALLOC_ARENA_MAX=2</code>, jemalloc, worker recycle</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><b>তাৎক্ষণিক band-aid:</b> gunicorn <code>--max-requests N --max-requests-jitter J</code>, Celery <code>--max-tasks-per-child</code>, Kubernetes memory limit + restart — এগুলো সাময়িক উপশম; root cause খুঁজে ঠিক না করলে সমস্যা ফিরবে। Production-এ <code>tracemalloc</code> চালু রাখা ভারী — canary instance-এ বা ছোট সময়ের জন্য চালান, অথবা <code>memray attach</code> / py-spy dump/অথবা <code>gc</code>-ভিত্তিক endpoint দিয়ে type-count ডাম্প নিন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Memory leak বনাম memory bloat (বৈধ বড় data) পার্থক্য কীভাবে করবেন?</li>
+    <li>কেন <code>del big_obj</code> করলেও RSS কমে না? (pymalloc arena, glibc free list, fragmentation)</li>
+    <li>OOM-killed container-এ post-mortem? (<code>faulthandler</code>, memory limit ও usage metric, core dump, heap snapshot আগে থেকে)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) একটি function মোট runtime-এর ১০%। সেটিকে ১০০x দ্রুত করলে সামগ্রিক speedup প্রায় কত?</p>
+  <ul>
+    <li>১০০x</li>
+    <li>১০x</li>
+    <li data-correct>প্রায় ১.১x (Amdahl: 1/(0.9 + 0.1/100) ≈ 1.11)</li>
+    <li>২x</li>
+  </ul>
+  <div class="explain">বাকি ৯০% অপরিবর্তিত — সর্বোচ্চ সীমা 1/(1−0.1) = 1.11x। তাই সবচেয়ে বড় অংশ আগে খুঁজুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) cProfile output-এ <code>tottime</code> আর <code>cumtime</code>-এর সঠিক ব্যাখ্যা?</p>
+  <ul>
+    <li>দুটো একই, শুধু নাম আলাদা</li>
+    <li data-correct><code>tottime</code> = শুধু নিজের code-এর সময় (sub-call বাদ); <code>cumtime</code> = sub-call সহ মোট</li>
+    <li><code>tottime</code> = CPU সময়, <code>cumtime</code> = wall সময়</li>
+    <li><code>cumtime</code> সবসময় ছোট</li>
+  </ul>
+  <div class="explain">নিজে ধীর কোন function — <code>tottime</code> দিয়ে sort; কোন call chain ভারী — <code>cumulative</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) একটি sampling profiler ১০ms interval-এ চলছে এবং আপনার program-এ ঠিক ১০ms-এর loop আছে, যার প্রথম ৬ms function A। ফলাফলে সবসময় A দেখাচ্ছে। কারণ?</p>
+  <ul>
+    <li>A সত্যিই সব সময় নেয়</li>
+    <li data-correct>Aliasing — sampling interval loop-এর period-এর সাথে মিলে যাওয়ায় প্রতিবার একই বিন্দুতে sample পড়ছে; jitter/ভিন্ন interval দরকার</li>
+    <li>Profiler ভুল function-এ hook করেছে</li>
+    <li>GIL</li>
+  </ul>
+  <div class="explain">উপরের Simulator-এ interval = 10, offset = 0 দিয়ে দেখুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>class Svc: @lru_cache(maxsize=None) def get(self, k): ...</code> — সার্ভারে request-এ প্রতিবার নতুন <code>Svc()</code> তৈরি হয়। সমস্যা কী?</p>
+  <ul>
+    <li>কোনো সমস্যা নেই</li>
+    <li><code>lru_cache</code> method-এ চলে না</li>
+    <li data-correct>cache key-তে <code>self</code> থাকে, তাই প্রতিটি instance চিরকাল জীবিত — memory leak</li>
+    <li>Thread-unsafe</li>
+  </ul>
+  <div class="explain">Cache global; <code>self</code>-কে strong reference ধরে রাখে। Function-level cache বা <code>cached_property</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>sys.getsizeof(my_list_of_1000_big_dicts)</code> ছোট সংখ্যা দিল। এটি কি list-টির মোট memory?</p>
+  <ul>
+    <li>হ্যাঁ</li>
+    <li data-correct>না — এটি shallow; শুধু list object ও pointer array গোনা হয়, ভেতরের dict গোনা হয় না</li>
+    <li>হ্যাঁ, তবে কেবল Python 3.12-এ</li>
+    <li>না, এটি disk size</li>
+  </ul>
+  <div class="explain">Deep size-এর জন্য recursive হিসাব বা <code>tracemalloc</code>/<code>pympler</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) একটি endpoint ধীর। সবচেয়ে ভালো প্রথম পদক্ষেপ কোনটি?</p>
+  <ul>
+    <li>Redis cache বসানো</li>
+    <li>Go-তে rewrite</li>
+    <li data-correct>trace/profile করে দেখা সময় কোথায় যাচ্ছে (DB, external call, CPU)</li>
+    <li>worker সংখ্যা দ্বিগুণ করা</li>
+  </ul>
+  <div class="explain">Measure first। না জেনে scale/cache করলে মূল সমস্যা (যেমন N+1) থেকে যায় আর খরচ বাড়ে।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Deterministic বনাম sampling profiler?</div><div class="b">Deterministic: প্রতি event record, সঠিক count, বেশি overhead। Sampling: বিরতিতে stack snapshot, কম overhead, আনুমানিক।</div></div>
+  <div class="fcard"><div class="f"><code>tottime</code> বনাম <code>cumtime</code>?</div><div class="b">নিজের সময় (sub-call বাদে) বনাম sub-call সহ মোট।</div></div>
+  <div class="fcard"><div class="f">Amdahl's law সূত্র?</div><div class="b"><code>1 / ((1−p) + p/s)</code>; p = উন্নত অংশের ভগ্নাংশ, s = তার speedup।</div></div>
+  <div class="fcard"><div class="f">Production-এ চলমান process কীভাবে profile?</div><div class="b"><code>py-spy top/dump/record --pid</code> — restart বা code বদল ছাড়া; ptrace permission লাগে।</div></div>
+  <div class="fcard"><div class="f">Python 3.12-এ perf-এর জন্য কী এল?</div><div class="b">perf trampoline: <code>python -X perf</code>/<code>PYTHONPERFSUPPORT=1</code> — perf-এ Python function নাম।</div></div>
+  <div class="fcard"><div class="f"><code>tracemalloc</code> দিয়ে leak খোঁজা?</div><div class="b"><code>take_snapshot()</code> দুইবার + <code>compare_to(old, "lineno")</code> → কোথায় size বাড়ল।</div></div>
+  <div class="fcard"><div class="f"><code>sys.getsizeof</code>-এর সীমা?</div><div class="b">Shallow — ভেতরের reference-করা object গোনে না।</div></div>
+  <div class="fcard"><div class="f"><code>@cache</code>-এর বিপদ?</div><div class="b">Unbounded — memory বাড়ে; method-এ <code>self</code> ধরে রাখে; mutable result share।</div></div>
+  <div class="fcard"><div class="f">Optimization-এর ক্রম?</div><div class="b">বাদ দিন → algorithm/data structure → I/O/cache → library (NumPy) → native → parallelism; প্রতিবার measure।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>আগে measure, SLO/baseline; hot path (80/20); Amdahl সীমা; before/after প্রমাণ; business impact।</li>
+  <li>Tools: cProfile (function), line_profiler (line), py-spy (prod), Scalene (CPU+mem+native), PyInstrument (tree), tracemalloc/memray (memory), SnakeViz/flame graph (viz); Pyflame মৃত।</li>
+  <li>Deterministic = সঠিক count + overhead/observer effect; Sampling = কম overhead + আনুমানিক + aliasing ঝুঁকি।</li>
+  <li><code>pstats</code>: <code>tottime</code> দিয়ে hot function, <code>cumulative</code> দিয়ে call chain; <code>print_callers</code>।</li>
+  <li><code>timeit.repeat</code> + min; <code>perf_counter</code>; micro-benchmark ≠ production।</li>
+  <li><code>perf</code>: Python 3.12 <code>-X perf</code>, flame graph, <code>py-spy --native</code>, eBPF continuous profiling।</li>
+  <li>Memory: tracemalloc diff, getsizeof shallow, generators, <code>__slots__</code>, chunking, bounded cache।</li>
+  <li>Idioms: set/dict lookup, <code>''.join</code>, built-in, comprehension, local binding (শেষ ধাপ)।</li>
+  <li>Slow endpoint: trace → DB (N+1, index, EXPLAIN) → serializer/CPU → external I/O → infra → fix & monitor।</li>
+  <li>Leak: RSS vs Python heap → snapshot diff → referrers → fix (bounded cache, cycles, unclosed) → alert; max-requests শুধু band-aid।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- Amdahl ---------- */
+  var p=document.getElementById("amP"), s=document.getElementById("amS"), o=document.getElementById("amOut");
+  function am(){
+    var pv=+p.value/100, sv=+s.value;
+    document.getElementById("amPv").textContent=p.value+"%";
+    document.getElementById("amSv").textContent=sv+"x";
+    var sp=1/((1-pv)+pv/sv), mx=1/(1-pv);
+    o.textContent="সামগ্রিক speedup = "+sp.toFixed(2)+"x\nঐ অংশ অসীম দ্রুত হলেও সর্বোচ্চ = "+mx.toFixed(2)+"x\nনতুন মোট সময় (পুরনো = 100) = "+(100/sp).toFixed(1);
+  }
+  p.oninput=am; s.oninput=am; am();
+
+  /* ---------- Profiler simulator ---------- */
+  var PERIOD=10, ITER=100, TOTAL=PERIOD*ITER;
+  var FN=[{n:"A",from:0,to:6,calls:1},{n:"B",from:6,to:9,calls:1},{n:"C (helper, ৫০ call/iter)",from:9,to:10,calls:50}];
+  function rng(seed){return function(){seed|=0;seed=seed+0x6D2B79F5|0;var t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+  function whoAt(t){var m=t%PERIOD;for(var i=0;i<FN.length;i++){if(m>=FN[i].from&&m<FN[i].to)return i;}return FN.length-1;}
+  var T=document.getElementById("pfT"),O=document.getElementById("pfO"),J=document.getElementById("pfJ"),C=document.getElementById("pfC");
+  var tbl=document.getElementById("pfTable"), lg=document.getElementById("pfLog");
+  function sim(){
+    var iv=+T.value, off=+O.value, jit=J.checked, ov=+C.value;
+    document.getElementById("pfTv").textContent=iv+"ms";
+    document.getElementById("pfOv").textContent=off+"ms";
+    document.getElementById("pfCv").textContent=ov+"µs";
+    var r=rng(7), cnt=[0,0,0], n=0, t;
+    for(var k=0;(t=k*iv+off+(jit?r()*iv:0))<TOTAL;k++){cnt[whoAt(t)]++;n++;}
+    var rows='<tr><th>Function</th><th>true (ms)</th><th>Deterministic (ms)</th><th>Sampling অনুমান (ms)</th><th>sampling ত্রুটি</th></tr>';
+    FN.forEach(function(f,i){
+      var tr=(f.to-f.from)*ITER, det=tr+f.calls*ITER*ov/1000, est=cnt[i]*iv;
+      var err=tr?((est-tr)/tr*100):0;
+      rows+='<tr><td>'+f.n+'</td><td>'+tr.toFixed(0)+'</td><td>'+det.toFixed(1)+(det>tr?' <span class="pill r">+'+((det-tr)/tr*100).toFixed(1)+'%</span>':'')+'</td><td>'+est.toFixed(0)+'</td><td><span class="pill '+(Math.abs(err)<15?'g':Math.abs(err)<50?'y':'r')+'">'+(err>=0?'+':'')+err.toFixed(0)+'%</span></td></tr>';
+    });
+    tbl.innerHTML=rows;
+    var msg="মোট sample = "+n+" (≈ "+(n?(TOTAL/n).toFixed(1):0)+"ms প্রতিটি)।";
+    if(!jit && (PERIOD%iv===0||iv%PERIOD===0)) msg+="\n⚠ interval program-এর period (10ms)-এর সাথে মিলে গেছে — aliasing! jitter চালু করে দেখুন।";
+    if(iv>=30) msg+="\n⚠ interval বড় — sample খুব কম, ছোট function ধরা পড়ে না/ভুল অনুপাত।";
+    msg+="\nDeterministic: C-তে ৫,০০০ call বলে overhead-এর কারণে C সবচেয়ে বেশি ফুলে যায় (observer effect); call count নির্ভুল: A=100, B=100, C=5000।";
+    lg.textContent=msg;
+  }
+  [T,O,C].forEach(function(e){e.oninput=sim;}); J.onchange=sim; sim();
+})();
+</script>
+</body>
+</html>

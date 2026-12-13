@@ -1,0 +1,1054 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metaprogramming ও Introspection — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-meta">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Metaprogramming</span>
+  <h1>Metaprogramming ও Introspection</h1>
+  <p class="lead">Python-এ class, function, module — সবই runtime object। তাই code নিজেই নিজেকে দেখতে (introspection) এবং বদলাতে (metaprogramming) পারে। Django ORM, Pydantic, dataclass, pytest — সবার ভেতরে এই জিনিস কাজ করছে। Senior interview-এ প্রশ্ন আসে "attribute lookup আসলে কীভাবে হয়?", "descriptor কী?", "<code>__slots__</code> কখন বিপদ?", "<code>eval</code> কেন বিপজ্জনক?" — এই পেজে সবকিছু internals সহ।</p>
+  <div class="meta-row"><span>⏱ ~৪৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১১টি প্রশ্ন + Lookup-chain Visualizer + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> <code>obj.attr</code> লিখলে Python যে ক্রমে খোঁজে — এই একটি flowchart বুঝলে descriptor, property, <code>__slots__</code>, <code>__getattr__</code>, method binding সবই একসাথে পরিষ্কার হয়ে যায়।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  A["obj.attr<br/>(type(obj).__getattribute__ চলে)"] --> B{"type(obj).__mro__-এ<br/>attr আছে?"}
+  B -- "হ্যাঁ, এবং data descriptor<br/>(__get__ + __set__/__delete__)" --> C["descriptor.__get__(obj, type) → return"]
+  B -- "না / বা non-data / plain" --> D{"obj.__dict__-এ<br/>attr আছে?"}
+  D -- "হ্যাঁ" --> E["instance value → return"]
+  D -- "না" --> F{"class-এ non-data descriptor<br/>বা plain attr পাওয়া গেছে?"}
+  F -- "non-data descriptor<br/>(যেমন function)" --> G["__get__ → bound method / value"]
+  F -- "plain class attr" --> H["সেটাই return"]
+  F -- "কিছুই না" --> I{"type(obj)-এ<br/>__getattr__ আছে?"}
+  I -- "হ্যাঁ" --> J["__getattr__(name) → return"]
+  I -- "না" --> K["AttributeError"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Introspection কী? <code>dir / getattr / setattr / hasattr / delattr / type / isinstance / issubclass / vars / inspect</code></h2>
+  <div class="say">
+    <p><b>Introspection</b> মানে runtime-এ কোনো object-এর type, attribute, method, signature জানা। <b>Metaprogramming</b> মানে সেই তথ্য ব্যবহার করে (বা আরো এক ধাপ এগিয়ে) runtime-এ attribute/class/function তৈরি বা বদলানো। Built-in-গুলোই এর হাতিয়ার: <code>dir()</code> নাম দেখায়, <code>getattr/setattr/hasattr/delattr</code> নাম string দিয়ে attribute ধরে, <code>type()/isinstance()/issubclass()</code> type যাচাই করে, <code>vars()</code> <code>__dict__</code> দেয়, আর <code>inspect</code> module signature/source/frame-এর মতো গভীর তথ্য দেয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Function</th><th>কী করে</th><th>লক্ষ্য রাখার বিষয়</th></tr>
+    <tr><td><code>dir(obj)</code></td><td>Attribute-এর নামের sorted list (instance + class + base class)</td><td>"Best-effort" — class <code>__dir__</code> override করতে পারে। Attribute আছে বলে গ্যারান্টি দেয় না যে সবই dir-এ দেখাবে (যেমন metaclass attr, <code>__getattr__</code>-এর dynamic নাম)।</td></tr>
+    <tr><td><code>getattr(o, "x", default)</code></td><td><code>o.x</code>-এর dynamic রূপ; না থাকলে default, না দিলে <code>AttributeError</code></td><td>পুরো lookup chain চলে (property, descriptor, <code>__getattr__</code> সহ)।</td></tr>
+    <tr><td><code>setattr(o, "x", v)</code></td><td><code>o.x = v</code></td><td><code>__setattr__</code> ও data descriptor-এর <code>__set__</code> চলে।</td></tr>
+    <tr><td><code>hasattr(o, "x")</code></td><td><code>getattr</code> চেষ্টা করে, <code>AttributeError</code> হলে <code>False</code></td><td><b>Property চালিয়ে ফেলে</b> — side effect/slow হতে পারে। শুধু <code>AttributeError</code> গিলে ফেলে, অন্য exception propagate করে।</td></tr>
+    <tr><td><code>delattr(o, "x")</code></td><td><code>del o.x</code></td><td>না থাকলে <code>AttributeError</code>।</td></tr>
+    <tr><td><code>type(o)</code></td><td>Exact class</td><td>One-arg form = type জানা; three-arg form = নতুন class তৈরি (Q7)।</td></tr>
+    <tr><td><code>isinstance(o, C)</code></td><td>Subclass সহ check; <code>C</code> tuple হতে পারে</td><td>ABC-র <code>__instancecheck__</code> মানে (duck-typing-friendly)। <code>isinstance(True, int)</code> → <code>True</code>।</td></tr>
+    <tr><td><code>issubclass(A, B)</code></td><td>Class-class সম্পর্ক</td><td>দুটোই class হতে হবে, নইলে <code>TypeError</code>।</td></tr>
+    <tr><td><code>vars(o)</code></td><td><code>o.__dict__</code> (live mapping)</td><td><code>__slots__</code>-ওয়ালা object-এ <code>TypeError</code>। Class-এ <code>mappingproxy</code> ফেরত দেয় (read-only view)।</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import inspect
+
+class Base:
+    kind = "base"
+    def hello(self): return "hi"
+
+class User(Base):
+    version = 1
+    def __init__(self, name, age):
+        self.name = name
+        self.age = age
+    def greet(self, other="world"):
+        return f"{self.name} greets {other}"
+
+u = User("Rafi", 30)
+print([a for a in dir(u) if not a.startswith("__")])
+print(getattr(u, "name"), getattr(u, "missing", "default"))
+print(hasattr(u, "age"), hasattr(u, "salary"))
+
+setattr(u, "email", "r@x.com")
+print(vars(u))
+delattr(u, "email")
+print(hasattr(u, "email"))
+
+print(type(u) is User, type(User), type(type))        # type-এর type নিজেই type
+print(isinstance(u, Base), issubclass(User, Base), isinstance(True, int))
+print(User.__mro__)
+
+# inspect — গভীর introspection
+print(inspect.signature(User.greet))
+print([n for n, _ in inspect.getmembers(u, inspect.ismethod)])
+print(inspect.isfunction(User.greet), inspect.ismethod(u.greet))
+print(inspect.getmro(User) == User.__mro__)
+# inspect.getsource(User.greet) file-based code-এ চলে; এই browser sandbox-এ source file নেই।</code></pre>
+
+  <div class="why">
+    <p><code>u.greet</code> আর <code>User.greet</code> আলাদা: class থেকে নিলে plain <b>function</b>, instance থেকে নিলে <b>bound method</b> (কারণ function একটি descriptor — Q4 দেখুন)। তাই <code>inspect.isfunction(User.greet)</code> <code>True</code> কিন্তু <code>inspect.ismethod(u.greet)</code>-ও <code>True</code> — দুটি আলাদা object।</p>
+  </div>
+
+  <div class="trap">
+    <p>সোর্স নোটে বলা আছে "dir() দিয়ে attributes দেখা যায়" — ঠিক, কিন্তু <b>dir() কোনো গ্যারান্টিযুক্ত তালিকা নয়</b>। <code>__dir__</code> custom হতে পারে, আর <code>__getattr__</code>-এ তৈরি dynamic নাম দেখা যায় না। আর <code>hasattr</code> ব্যবহার করে "attribute আছে কি না" যাচাই করা EAFP-এর চেয়ে ধীর ও ঝুঁকিপূর্ণ হতে পারে — property-র ভেতরের <code>AttributeError</code> চাপা পড়ে গিয়ে ভুল <code>False</code> আসে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>type(x) == C</code> বনাম <code>isinstance(x, C)</code> — কোনটা কখন? (exact type vs polymorphism)</li>
+    <li><code>getattr(o, name)</code> আর <code>o.__dict__[name]</code>-এর পার্থক্য কী? (descriptor, class attr, <code>__getattr__</code> বাদ পড়ে)</li>
+    <li><code>callable()</code>, <code>inspect.signature</code>, <code>inspect.stack()</code> কোথায় কাজে লাগে? (decorator, DI framework, debugging)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>__dict__</code> কী, আর attribute lookup order কী? (Data vs non-data descriptor)</h2>
+  <div class="say">
+    <p>Instance-এর attribute থাকে <code>obj.__dict__</code> (একটি dict)-এ, class-এর attribute থাকে <code>Class.__dict__</code> (mappingproxy)-এ। <code>obj.attr</code> আসলে <code>type(obj).__getattribute__(obj, "attr")</code> চালায়, যার ক্রম: <b>(১)</b> class MRO-তে <b>data descriptor</b> থাকলে সেটাই জেতে; <b>(২)</b> নইলে <b>instance <code>__dict__</code></b>; <b>(৩)</b> নইলে class-এর <b>non-data descriptor বা plain attr</b>; <b>(৪)</b> কিছুই না পেলে <code>AttributeError</code> উঠে এবং Python তখন <code>__getattr__</code> (যদি থাকে) ডাকে।</p>
+  </div>
+
+  <h3>Data বনাম non-data descriptor</h3>
+  <ul>
+    <li><b>Data descriptor</b> = <code>__get__</code> এবং (<code>__set__</code> অথবা <code>__delete__</code>) আছে। যেমন <code>property</code> (setter না দিলেও <code>__set__</code> থাকে, শুধু <code>AttributeError</code> তোলে), <code>__slots__</code>-এর member descriptor।</li>
+    <li><b>Non-data descriptor</b> = শুধু <code>__get__</code>। যেমন সাধারণ function (method), <code>classmethod</code>, <code>staticmethod</code>, <code>functools.cached_property</code>।</li>
+    <li>এই কারণেই instance-এ method override করা যায় (<code>obj.method = ...</code> জেতে), কিন্তু property override করা যায় না; আর <code>cached_property</code> নিজের মান instance <code>__dict__</code>-এ রেখে দিলে পরেরবার সেটাই জেতে (descriptor-কে আর ডাকাই লাগে না)।</li>
+  </ul>
+
+<pre><code class="language-python" data-run>class Demo:
+    shared = "class attr"
+
+    @property
+    def prop(self):
+        return "from property (data descriptor)"
+
+    def method(self):
+        return "function (non-data descriptor)"
+
+d = Demo()
+print([k for k in Demo.__dict__ if not k.startswith("__")])   # শুধু আমাদের নাম
+print(d.__dict__)                       # শুরুতে খালি
+
+# instance dict-এ সরাসরি ঢুকিয়ে দেখি কে জেতে
+d.__dict__["prop"]   = "instance dict value"
+d.__dict__["method"] = "instance override"
+d.__dict__["shared"] = "instance shadow"
+
+print(d.prop)      # data descriptor জেতে — instance dict উপেক্ষিত
+print(d.method)    # non-data — instance dict জেতে
+print(d.shared)    # plain class attr — instance dict জেতে
+print(Demo.shared) # class নিজে অপরিবর্তিত
+
+# setattr দিয়ে property-তে লিখতে গেলে?
+try:
+    d.prop = 5
+except AttributeError as e:
+    print("AttributeError:", e)</code></pre>
+
+  <div class="widget" id="lookupw">
+    <p><b>Attribute Lookup Visualizer:</b> নিচের scenario-তে <code>Child(Base)</code> class এবং একটি instance আছে। একটি attribute নাম বেছে নিন (বা নিজে লিখুন) — Python ধাপে ধাপে কোথায় খুঁজবে ও কে জিতবে দেখুন।</p>
+    <div class="stage" style="font:13px/1.7 var(--mono)">
+      <div><b>MRO:</b> Child → Base → object</div>
+      <div><b>Child.__dict__:</b> greet = function, kind = "child"</div>
+      <div><b>Base.__dict__:</b> age = property (data desc.), speak = function, run = function, kind = "base", LIMIT = 100</div>
+      <div><b>obj.__dict__:</b> name = "Rafi", kind = "inst", speak = "override", age = "sneaky"</div>
+    </div>
+    <div class="row">
+      <label>attribute: <input id="lkName" list="lkList" value="age" style="font-family:var(--mono);padding:4px 8px"></label>
+      <datalist id="lkList"><option value="age"></option><option value="name"></option><option value="kind"></option><option value="speak"></option><option value="run"></option><option value="greet"></option><option value="LIMIT"></option><option value="ghost"></option></datalist>
+      <label><input type="checkbox" id="lkGetattr"> Class-এ <code>__getattr__</code> আছে</label>
+      <button class="primary" id="lkGo">Lookup ▶</button>
+    </div>
+    <div id="lkOut" class="log">একটি নাম দিয়ে Lookup চাপুন…</div>
+  </div>
+
+  <div class="why">
+    <p>এই ক্রমের পেছনের যুক্তি: <b>data descriptor</b> একটি attribute-এর "মালিকানা" নেয় (validation, computed value) — তাই instance <code>__dict__</code> তাকে ফাঁকি দিতে পারবে না। আর method-কে instance-এ override করার স্বাধীনতা দিতে function একটি <b>non-data</b> descriptor। Python 3.11+-এ instance attribute সাধারণত "inline values" হিসেবে রাখা হয় এবং <code>__dict__</code> চাইলে lazily তৈরি হয় — semantic একই, memory কম। এছাড়া class attribute lookup <b>type attribute cache</b> দিয়ে দ্রুত করা হয়।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Instance dict সবসময় আগে খোঁজা হয়" — <b>ভুল</b>। Property/data descriptor instance dict-এর আগে। আর "<code>__getattr__</code> সবসময় ডাকে" — ভুল; এটা শুধু <b>normal lookup ব্যর্থ</b> হলে fallback। সবসময় ডাকে <code>__getattribute__</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Class attribute (<code>Demo.shared</code>) lookup কীভাবে হয়? (<code>type(Demo).__getattribute__</code> — metaclass-এর data descriptor → <code>Demo.__mro__</code> → metaclass non-data)</li>
+    <li><code>obj.__dict__</code> থাকা সত্ত্বেও <code>vars(obj)</code>-এ কখন <code>TypeError</code>? (<code>__slots__</code>)</li>
+    <li>Method call <code>obj.f()</code> আসলে কী হয়? (<code>f.__get__(obj, type(obj))</code> → bound method → call)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>__getattr__</code> বনাম <code>__getattribute__</code> বনাম <code>__setattr__</code></h2>
+  <div class="say">
+    <p><code>__getattribute__</code> <b>প্রতিটি</b> attribute access-এ চলে (সফল হোক বা না হোক) — এটাই পুরো lookup chain বাস্তবায়ন করে। <code>__getattr__</code> একটি <b>fallback</b>: শুধু যখন <code>__getattribute__</code> <code>AttributeError</code> তোলে তখন ডাকা হয়। <code>__setattr__</code> প্রতিটি <code>obj.x = v</code>-তে চলে; <code>__delattr__</code> <code>del obj.x</code>-এ।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>__getattr__</code></th><th><code>__getattribute__</code></th></tr>
+    <tr><td>কখন ডাকে</td><td>Normal lookup ব্যর্থ হলে</td><td>প্রতিটি access-এ (<code>__class__</code>, method, সব)</td></tr>
+    <tr><td>Default আছে?</td><td>না (define না করলে error)</td><td>হ্যাঁ — <code>object.__getattribute__</code></td></tr>
+    <tr><td>Performance ঝুঁকি</td><td>কম</td><td>বেশি — প্রতি access-এ Python-level call</td></tr>
+    <tr><td>Use case</td><td>Lazy/dynamic attribute, proxy, delegation</td><td>Access logging, strict access control</td></tr>
+    <tr><td>Recursion ঝুঁকি</td><td><code>self.x</code> না থাকলে নিজেকেই ডাকে</td><td><code>self.anything</code> লিখলেই infinite recursion</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>class Lazy:
+    def __init__(self):
+        self.real = 1
+    def __getattr__(self, name):          # শুধু না পেলে
+        print(f"  __getattr__({name!r}) called")
+        if name.startswith("_"):          # dunder/private-এর জন্য AttributeError দিন (copy/pickle ভাঙবে না)
+            raise AttributeError(name)
+        return f"&lt;dynamic {name}&gt;"
+
+l = Lazy()
+print(l.real)        # __getattr__ ডাকেনি
+print(l.foo)         # ডেকেছে
+
+class Logged:
+    def __init__(self): self.x = 10
+    def __getattribute__(self, name):     # সবসময়
+        print(f"  access {name}")
+        return super().__getattribute__(name)   # object-এর version — self.name লিখলে recursion!
+
+o = Logged()
+print(o.x)
+
+class Frozen:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            object.__setattr__(self, k, v)       # নিজের __setattr__ এড়াতে
+    def __setattr__(self, k, v):
+        raise AttributeError(f"{type(self).__name__} is read-only")
+
+f = Frozen(a=1)
+print(f.a)
+try:
+    f.a = 2
+except AttributeError as e:
+    print("blocked:", e)</code></pre>
+
+  <h3>Proxy/delegation pattern ও তার ক্লাসিক bug</h3>
+<pre><code class="language-python">class Proxy:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)    # ⚠ বিপদ
+
+# copy.copy(Proxy(x)) বা pickle.loads(...) — __init__ না চালিয়ে instance বানায়।
+# তখন self._wrapped নেই → __getattr__("_wrapped") → self._wrapped → ... RecursionError
+# সমাধান:
+    def __getattr__(self, name):
+        if name == "_wrapped":
+            raise AttributeError(name)
+        return getattr(self._wrapped, name)</code></pre>
+
+  <div class="trap">
+    <p><code>__getattribute__</code> বা <code>__setattr__</code>-এর ভেতরে <code>self.x</code> / <code>self.x = v</code> লিখলে <b>infinite recursion</b>। সবসময় <code>super().__getattribute__(name)</code>, <code>object.__setattr__(self, name, v)</code> বা <code>self.__dict__[name] = v</code> (শেষটা descriptor বাইপাস করে — সতর্ক) ব্যবহার করুন। Magic method-এর implicit lookup (যেমন <code>len(x)</code> → <code>type(x).__len__</code>) instance-এর <code>__getattr__</code>/<code>__getattribute__</code> <b>এড়িয়ে</b> যায় — তাই proxy-তে dunder আলাদা করে লিখতে হয়।</p>
+  </div>
+
+  <div class="tip">
+    <p>Interview-তে বলুন: "Dynamic attribute দরকার হলে আমি আগে <code>__getattr__</code> দেখি কারণ এটা শুধু miss-এ চলে; <code>__getattribute__</code> লিখি কেবল যখন প্রতিটি access intercept করতেই হবে — আর তখন performance cost মেনে নিই।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__getattr__</code> raise না করে <code>None</code> return করলে কী ক্ষতি? (<code>hasattr</code> সবসময় <code>True</code>, <code>copy</code>/<code>pickle</code> ভাঙে, typo ধরা পড়ে না)</li>
+    <li><code>__setattr__</code> override করলে descriptor/property কি কাজ করে? (শুধু যদি <code>super().__setattr__</code> ডাকেন)</li>
+    <li>Implicit special-method lookup instance bypass করে কেন? (performance + type-level contract)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Descriptor কী? (<code>__get__ / __set__ / __set_name__</code>, property, method binding)</h2>
+  <div class="say">
+    <p><b>Descriptor</b> হলো এমন object যেটি <b>class attribute</b> হিসেবে থাকে এবং যার class-এ <code>__get__</code>, <code>__set__</code>, <code>__delete__</code> (এবং ঐচ্ছিক <code>__set_name__</code>) আছে। Instance দিয়ে ঐ attribute access করলে Python attribute-এর মান নিজে না দিয়ে descriptor-এর method ডাকে। <code>property</code>, <code>classmethod</code>, <code>staticmethod</code>, সাধারণ function (bound method বানানো), <code>__slots__</code> — সবই descriptor protocol-এর উপর দাঁড়িয়ে।</p>
+  </div>
+
+  <h3>Protocol-এর signature</h3>
+<pre><code class="language-python">descr.__get__(self, obj, objtype=None)   # obj=None মানে Class.attr দিয়ে access
+descr.__set__(self, obj, value)
+descr.__delete__(self, obj)
+descr.__set_name__(self, owner, name)    # class তৈরির সময় একবার: attribute-এর নাম জানায় (3.6+)</code></pre>
+
+  <h3>Function কীভাবে method হয়? — নিজের চোখে দেখুন</h3>
+<pre><code class="language-python" data-run>class User:
+    def __init__(self, name): self.name = name
+    def greet(self): return f"hi {self.name}"
+    @classmethod
+    def make(cls): return cls("anon")
+    @staticmethod
+    def util(): return "static"
+
+u = User("Rafi")
+f = User.__dict__["greet"]                 # class dict-এ raw function
+print(type(f), hasattr(f, "__get__"), hasattr(f, "__set__"))   # non-data descriptor
+
+bound = f.__get__(u, User)                 # আসলে u.greet এটাই করে
+print(type(bound).__name__, bound())
+print(u.greet == bound, u.greet.__self__ is u, u.greet.__func__ is f)
+
+print(type(User.__dict__["make"]).__name__, type(User.__dict__["util"]).__name__)
+print(User.make().name, User.util())
+
+# property নিজেই descriptor
+class A:
+    @property
+    def x(self): return 42
+print(type(A.__dict__["x"]), hasattr(A.__dict__["x"], "__set__"))   # setter ছাড়াও __set__ আছে → data descriptor
+print(type(A.x).__name__)                    # Class থেকে access → property object নিজেই (obj=None)</code></pre>
+
+  <h3>Validation descriptor — reusable (property ১০ বার না লিখে)</h3>
+<pre><code class="language-python" data-run>class Validated:
+    """Reusable data descriptor: type + range check."""
+    def __init__(self, typ, *, minimum=None, maximum=None):
+        self.typ, self.minimum, self.maximum = typ, minimum, maximum
+
+    def __set_name__(self, owner, name):       # attribute-এর নাম আপনা-আপনি পাই
+        self.name = name
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:                         # Class.price → descriptor নিজে
+            return self
+        try:
+            return obj.__dict__[self.name]      # data descriptor বলে instance dict বাইপাস হয় না, আমরা নিজে ব্যবহার করছি
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, obj, value):
+        if not isinstance(value, self.typ):
+            raise TypeError(f"{self.name} must be {self.typ.__name__}, got {type(value).__name__}")
+        if self.minimum is not None and value &lt; self.minimum:
+            raise ValueError(f"{self.name} must be &gt;= {self.minimum}")
+        if self.maximum is not None and value &gt; self.maximum:
+            raise ValueError(f"{self.name} must be &lt;= {self.maximum}")
+        obj.__dict__[self.name] = value
+
+class Product:
+    price = Validated(float, minimum=0.0)
+    qty   = Validated(int, minimum=0, maximum=1000)
+    def __init__(self, price, qty):
+        self.price = price          # __set__ চলে
+        self.qty = qty
+
+p = Product(9.5, 3)
+print(p.price, p.qty, p.__dict__)
+for bad in [lambda: Product(-1.0, 1), lambda: Product("x", 1), lambda: Product(1.0, 5000)]:
+    try:
+        bad()
+    except (TypeError, ValueError) as e:
+        print(type(e).__name__, "-", e)
+print(type(Product.price).__name__)   # Class থেকে → descriptor object নিজে</code></pre>
+
+  <div class="why">
+    <p>এই <code>Validated</code>-কে একটি instance <code>__dict__</code>-এ মান রাখতে হয় (descriptor নিজে class-level, সব instance-এর মধ্যে <b>shared</b>) — descriptor-এর <code>self.value = v</code> লিখলে সব instance একই মান পাবে, এটি classic bug। বিকল্প: <code>WeakKeyDictionary</code> (যখন instance-এ <code>__dict__</code> নেই, যেমন <code>__slots__</code>)। <code>__set_name__</code> আসার আগে (Python &lt; 3.6) নাম হাতে দিতে হতো বা metaclass লাগত।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Property আর descriptor আলাদা জিনিস" — <b>না</b>। <code>property</code> descriptor-এরই একটি built-in implementation। আরেকটি ভুল ধারণা: "descriptor instance attribute-এও কাজ করে" — <b>না</b>, descriptor শুধু তখনই triggered হয় যখন সেটি <b>class</b>-এর attribute (বা metaclass-এর)। <code>self.d = Validated(...)</code> লিখলে ওটা সাধারণ object হিসেবেই থাকবে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>functools.cached_property</code> কীভাবে কাজ করে? (non-data descriptor; প্রথমবার compute করে <code>obj.__dict__[name]</code>-এ লিখে — পরের বার instance dict জেতে)</li>
+    <li>Descriptor-এ per-instance data কোথায় রাখবেন? (<code>obj.__dict__</code>, নাম <code>__set_name__</code> থেকে; বা <code>WeakKeyDictionary</code>)</li>
+    <li><code>super().method</code> বা <code>classmethod</code> ও কি descriptor? (হ্যাঁ — <code>super</code> object <code>__getattribute__</code>-এ descriptor <code>__get__</code> ডাকে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>__slots__</code> কী? Memory সাশ্রয়, সীমাবদ্ধতা ও inheritance gotcha</h2>
+  <div class="say">
+    <p><code>__slots__ = ("x", "y")</code> দিলে class-এর instance-এর জন্য per-instance <code>__dict__</code> (এবং default <code>__weakref__</code>) তৈরি হয় না; বদলে প্রতিটি নাম fixed জায়গায় (member descriptor হিসেবে) রাখা হয়। ফলাফল: <b>কম memory</b> (বিশেষ করে লাখ লাখ ছোট object), কিছুটা দ্রুত attribute access, আর <b>নতুন attribute ঢোকানো নিষিদ্ধ</b>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys
+
+class P:                                  # সাধারণ — __dict__ আছে
+    def __init__(self, x, y): self.x = x; self.y = y
+
+class S:                                  # slots
+    __slots__ = ("x", "y")
+    def __init__(self, x, y): self.x = x; self.y = y
+
+p, s = P(1, 2), S(1, 2)
+print("has __dict__:", hasattr(p, "__dict__"), hasattr(s, "__dict__"))
+print("approx bytes:", sys.getsizeof(p) + sys.getsizeof(p.__dict__), "vs", sys.getsizeof(s))
+
+try:
+    s.z = 3
+except AttributeError as e:
+    print("AttributeError:", e)
+
+print(type(S.__dict__["x"]).__name__)      # member_descriptor — data descriptor!
+
+# --- gotcha ১: subclass slots না দিলে __dict__ ফিরে আসে
+class S2(S): pass
+print("S2 has __dict__:", hasattr(S2(1, 2), "__dict__"))
+
+class S3(S):
+    __slots__ = ("z",)                     # শুধু নতুন নাম লিখুন, parent-এর নাম আবার নয়
+print("S3 has __dict__:", hasattr(S3(1, 2), "__dict__"))
+
+# --- gotcha ২: weakref চাইলে __weakref__ slot দিন
+import weakref
+try:
+    weakref.ref(s)
+except TypeError as e:
+    print("TypeError:", e)
+class SW:
+    __slots__ = ("x", "__weakref__")
+print(weakref.ref(SW()) is not None)
+
+# --- gotcha ৩: class-level default আর slot একই নামে চলে না
+try:
+    class Bad:
+        __slots__ = ("x",)
+        x = 5
+except ValueError as e:
+    print("ValueError:", e)
+
+# --- gotcha ৪: একাধিক non-empty slotted base
+class A: __slots__ = ("a",)
+class B: __slots__ = ("b",)
+try:
+    class C(A, B): pass
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>দিক</th><th>সাধারণ class</th><th><code>__slots__</code> class</th></tr>
+    <tr><td>Per-instance <code>__dict__</code></td><td>আছে</td><td>নেই (যদি না base-এ থাকে বা <code>"__dict__"</code> slot দেন)</td></tr>
+    <tr><td>Memory (লাখ object)</td><td>বেশি</td><td>উল্লেখযোগ্য কম — সংখ্যা Python version/attribute সংখ্যার উপর নির্ভর, নিজে measure করুন</td></tr>
+    <tr><td>Dynamic attribute</td><td>যেকোনো সময়</td><td>শুধু declared নাম</td></tr>
+    <tr><td><code>vars(obj)</code>, <code>obj.__dict__</code></td><td>কাজ করে</td><td><code>TypeError</code>/<code>AttributeError</code></td></tr>
+    <tr><td><code>weakref</code></td><td>কাজ করে</td><td><code>__weakref__</code> slot লাগে</td></tr>
+    <tr><td><code>functools.cached_property</code></td><td>কাজ করে</td><td>চলে না (instance <code>__dict__</code> দরকার)</td></tr>
+    <tr><td>Default value</td><td>class attr দিয়ে</td><td><code>__init__</code>-এ; class-level default conflict করে</td></tr>
+    <tr><td>Multiple inheritance</td><td>স্বাভাবিক</td><td>একাধিক non-empty slotted base → layout conflict</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>__slots__</code> class বানালে Python প্রতিটি নামের জন্য একটি <b>member descriptor</b> (data descriptor, Q2 দেখুন) class-এ বসায়, আর instance object-এর fixed offset-এ (pointer-এর array) মান রাখে। Python 3.11+-এ সাধারণ class-ও inline-values ও key-sharing দিয়ে আগের চেয়ে অনেক কম memory নেয়, তাই পুরনো "দ্বিগুণ memory"-ধরনের claim এখন আর সবসময় সত্য নয় — gain কমেছে কিন্তু শূন্য হয়নি। <code>@dataclass(slots=True)</code> (3.10+) এক লাইনে slots দেয়।</p>
+  </div>
+
+  <div class="warn">
+    <p><code>__slots__</code> একটি <b>premature optimization</b> হতে পারে। ব্যবহার করুন যখন (১) লাখ-কোটি ছোট object আছে, (২) <code>tracemalloc</code>/profiling প্রমাণ করেছে যে এটা সমস্যা, (৩) dynamic attribute দরকার নেই। Pickle-ও কাজ করে (protocol 2+), কিন্তু library-র সাথে (যেমন ORM, mock <code>patch.object</code> on instance) অসঙ্গতি হতে পারে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Slots-ওয়ালা class-এ কীভাবে dynamic attribute যোগ করবেন? (<code>"__dict__"</code> slot যোগ করলে — সুবিধা অর্ধেক হারায়)</li>
+    <li><code>namedtuple</code>, <code>dataclass(slots=True)</code>, <code>__slots__</code> — তিনটার তুলনা? (immutability, API, memory)</li>
+    <li>Slots-এর সাথে descriptor-এর সম্পর্ক? (প্রতিটি slot নিজেই member descriptor)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>exec() / eval() / compile() / ast.literal_eval</code> এবং security</h2>
+  <div class="say">
+    <p><code>eval(expr)</code> একটি <b>expression</b> evaluate করে মান ফেরত দেয়; <code>exec(code)</code> <b>statement/অনেক line</b> চালায় (ফেরত <code>None</code>); <code>compile()</code> source-কে code object বানায় যা বারবার চালানো যায়। এগুলো runtime-এ compile করে চালায় — তাই <b>untrusted input-এ কখনো নয়</b>। Literal পার্স করতে চাইলে <code>ast.literal_eval</code> — যেটা শুধু literal (str, number, tuple, list, dict, set, bool, None) বোঝে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>print(eval("2 + 3 * 4"))
+
+ns = {}                                       # আলাদা namespace
+exec("x = 10\ndef f(a): return a * x", ns)
+print(ns["f"](5), "x" in globals())           # globals দূষিত হয়নি
+
+code = compile("a + b", "&lt;string&gt;", "eval")  # mode: "eval" | "exec" | "single"
+print(eval(code, {"a": 1, "b": 2}), eval(code, {"a": 10, "b": 20}))   # একবার compile, বহুবার চালানো
+
+import ast
+print(ast.literal_eval("{'a': [1, 2, (3, 4)], 'b': None, 'ok': True}"))
+for bad in ["__import__('os').system('echo pwned')", "1 + 2*3", "[x for x in range(3)]"]:
+    try:
+        print(ast.literal_eval(bad))
+    except (ValueError, SyntaxError, TypeError) as e:
+        print("literal_eval rejected:", bad[:25], "→", type(e).__name__)
+
+# "sandbox" ধারণাটা ভুল — {"__builtins__": {}} নিরাপদ নয়
+print(eval("().__class__.__base__.__subclasses__()[:1]", {"__builtins__": {}}))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>উপায়</th><th>ক্ষমতা</th><th>নিরাপত্তা</th></tr>
+    <tr><td><code>ast.literal_eval</code></td><td>শুধু literal</td><td>তুলনামূলক নিরাপদ (কিন্তু অতি বড়/গভীর nested input-এ <code>MemoryError</code>/<code>RecursionError</code> হতে পারে — size limit রাখুন)। Arithmetic <code>1+2</code>ও সীমিত: শুধু complex literal <code>1+2j</code>।</td></tr>
+    <tr><td><code>json.loads</code></td><td>JSON format</td><td>নিরাপদ, API-র জন্য আদর্শ</td></tr>
+    <tr><td><code>eval/exec</code> + restricted globals</td><td>পূর্ণ Python</td><td><b>অনিরাপদ</b> — object introspection দিয়ে বেরোনো যায়</td></tr>
+    <tr><td>নিজের parser / <code>ast</code> walk (whitelist node)</td><td>যা অনুমোদন করবেন</td><td>ঠিকভাবে করলে নিরাপদ (ক্যালকুলেটর)</td></tr>
+    <tr><td>আলাদা process/container/WASM sandbox</td><td>পূর্ণ</td><td>একমাত্র বাস্তব সমাধান untrusted code-এর জন্য</td></tr>
+  </table></div>
+
+  <details>
+    <summary>Safe calculator — <code>ast</code> দিয়ে whitelist (model answer)</summary>
+<pre><code class="language-python" data-run>import ast, operator
+
+OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+       ast.Div: operator.truediv, ast.Pow: operator.pow, ast.USub: operator.neg}
+
+def safe_eval(expr: str):
+    def ev(node):
+        if isinstance(node, ast.Expression): return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)): return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in OPS:
+            return OPS[type(node.op)](ev(node.left), ev(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in OPS:
+            return OPS[type(node.op)](ev(node.operand))
+        raise ValueError(f"not allowed: {type(node).__name__}")
+    return ev(ast.parse(expr, mode="eval"))
+
+print(safe_eval("2 + 3 * (4 - 1) ** 2"))
+for bad in ["__import__('os')", "open('f')", "2 ** 3 ** 4 if 1 else 0"]:
+    try: print(safe_eval(bad))
+    except ValueError as e: print("rejected:", e)
+# production-এ Pow-এর exponent size limit-ও রাখুন (2**10**10 DoS)</code></pre>
+  </details>
+
+  <div class="trap">
+    <p><code>eval(user_input)</code>, <code>exec(request.body)</code>, <code>pickle.loads(untrusted)</code>, <code>yaml.load</code> (unsafe loader) — সবই remote code execution (RCE)। <b>Restricted <code>__builtins__</code> sandbox নয়</b>: উপরের <code>().__class__.__base__.__subclasses__()</code> দেখুন। আর <code>input()</code> থেকে <code>eval</code> (Python 2-র পুরনো <code>input</code> আচরণ) পুরনো দিনের bug-এর উৎস।</p>
+  </div>
+
+  <div class="note">
+    <p>Legit ব্যবহার: dataclass/namedtuple generate (<code>exec</code> দিয়ে <code>__init__</code> বানায়), template engine, REPL/notebook, config DSL যেটা আপনারই লেখা। শর্ত: input trusted এবং আলাদা namespace।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>eval</code> আর <code>exec</code>-এর পার্থক্য? <code>compile</code> mode তিনটি কী? (<code>eval</code> / <code>exec</code> / <code>single</code>)</li>
+    <li>User-defined formula (যেমন spreadsheet) কীভাবে নিরাপদে evaluate করবেন? (ast whitelist বা expression library, resource limit)</li>
+    <li><code>exec</code> কি <code>.pyc</code> বানায়? (না — runtime compile, cache নেই)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Runtime-এ class/function তৈরি: <code>type()</code> তিন-argument, factory, decorator, monkey-patching</h2>
+  <div class="say">
+    <p><code>type(name, bases, namespace)</code> দিয়ে runtime-এ class বানানো যায় — <code>class</code> statement আসলে এরই syntactic sugar (metaclass call)। Function তৈরি হয় closure/factory বা <code>types.FunctionType</code> দিয়ে; <code>namedtuple</code>, <code>make_dataclass</code>, <code>Enum("Color", "RED GREEN")</code> সবই এই কৌশলে factory। <b>Decorator</b> হলো মূলত function-কে wrap করে নতুন function বানানো — metaprogramming-এর সবচেয়ে সাধারণ রূপ। <b>Monkey-patching</b> = runtime-এ বিদ্যমান class/module-এর attribute বদলানো।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import types
+from collections import namedtuple
+from dataclasses import make_dataclass
+from enum import Enum
+
+# ১) type() দিয়ে class
+def hello(self):
+    return f"I am {self.name}"
+Dyn = type("Dyn", (object,), {"name": "dyn", "hello": hello, "LIMIT": 3})
+print(Dyn.__name__, Dyn().hello(), Dyn.__mro__)
+
+# ২) একই জিনিস — class statement
+class Dyn2:
+    name = "dyn"
+    hello = hello
+print(type(Dyn) is type(Dyn2) is type)
+
+# ৩) Loop দিয়ে property/method generate
+def make_getter(field):
+    return property(lambda self: self._data[field])
+
+Rec = type("Rec", (), {f: make_getter(f) for f in ("id", "name")} | {
+    "__init__": lambda self, **kw: setattr(self, "_data", kw)})
+r = Rec(id=1, name="Rafi")
+print(r.id, r.name)
+
+# ৪) Standard library factory
+Point = namedtuple("Point", "x y")
+Item = make_dataclass("Item", [("name", str), ("price", float, 0.0)])
+Color = Enum("Color", "RED GREEN BLUE")
+print(Point(1, 2), Item("pen"), Color.GREEN, Color(3))
+
+# ৫) Function factory (closure) + নাম বদল
+def make_adder(n):
+    def add(x): return x + n
+    add.__name__ = f"add_{n}"
+    return add
+a5 = make_adder(5)
+print(a5.__name__, a5(10), a5.__closure__[0].cell_contents)
+
+# ৬) Runtime-এ class-এ method যোগ (monkey-patch)
+def shout(self): return self.name.upper()
+Dyn.shout = shout
+print(Dyn().shout())
+
+# ৭) types.FunctionType — code object থেকে function
+src = compile("def add(a, b):\n    return a + b", "&lt;gen&gt;", "exec")
+add_code = src.co_consts[0]
+add = types.FunctionType(add_code, {}, "add")
+print(add(2, 3))</code></pre>
+
+  <h3>Decorator-as-metaprogramming — runtime type-check (inspect + typing)</h3>
+<pre><code class="language-python" data-run>import functools, inspect
+from typing import get_type_hints
+
+def enforce_types(fn):
+    sig = inspect.signature(fn)
+    hints = get_type_hints(fn)
+    @functools.wraps(fn)                      # নাম, doc, __wrapped__ ঠিক রাখে
+    def wrapper(*args, **kwargs):
+        bound = sig.bind(*args, **kwargs)
+        for name, value in bound.arguments.items():
+            expected = hints.get(name)
+            if isinstance(expected, type) and not isinstance(value, expected):
+                raise TypeError(f"{name}: expected {expected.__name__}, got {type(value).__name__}")
+        return fn(*args, **kwargs)
+    return wrapper
+
+@enforce_types
+def repeat(text: str, times: int = 2) -&gt; str:
+    return text * times
+
+print(repeat("ab", 3))
+try:
+    repeat("ab", "3")
+except TypeError as e:
+    print("TypeError:", e)
+print(repeat.__name__, inspect.signature(repeat))</code></pre>
+
+  <div class="note">
+    <p>Monkey-patching production code-এ ঝুঁকিপূর্ণ (global state, load order, কে কখন patch করল বোঝা কঠিন)। Test-এ <code>unittest.mock.patch</code> / pytest <code>monkeypatch</code> ব্যবহার করুন — স্বয়ংক্রিয়ভাবে restore হয় (বিস্তারিত: <a href="py-testing.html">Testing ও Debugging</a>)। Decorator-এর বিস্তারিত: <a href="py-decorators-cm.html">Decorators ও Context Managers</a>; metaclass: <a href="py-oop-advanced.html">Advanced OOP</a>।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Class বানানোর একমাত্র উপায় class statement" — ভুল। আর "<code>type</code> একটি function" — আসলে <code>type</code> নিজেই একটি <b>class</b> (সব class-এর default metaclass); <code>type(type) is type</code>। এছাড়া সোর্স নোটের "<code>type</code> method দিয়ে class তৈরি" — সঠিক ভাষা: <code>type</code> <i>class</i>-কে ৩ argument-এ call করা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>class Foo(metaclass=Meta)</code> আর <code>type(...)</code>-এর সম্পর্ক? (class statement → <code>Meta(name, bases, ns)</code> call)</li>
+    <li><code>__prepare__</code>, <code>__build_class__</code> কী? (class body-র namespace তৈরি / class statement-এর হুক)</li>
+    <li>Monkey-patching কখন ন্যায্য? (third-party bugfix, test, gevent-ধরনের patch — documented ও scoped)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="senior">
+  <h2><code>__init_subclass__</code> ও <code>__class_getitem__</code> — metaclass ছাড়াই class customization</h2>
+  <div class="say">
+    <p><code>__init_subclass__</code> (3.6+) parent class-এর একটি hook — <b>কেউ subclass বানালেই</b> এটি চলে। Plugin registry, subclass validation, class-level configuration-এর জন্য metaclass-এর চেয়ে সহজ ও composable। <code>__class_getitem__</code> (3.7+) <code>Box[int]</code> syntax সমর্থন করে — generic-এর মতো runtime object (<code>types.GenericAlias</code>) ফেরত দেয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import types
+
+class Exporter:
+    registry: dict[str, type] = {}
+
+    def __init_subclass__(cls, /, fmt=None, **kwargs):
+        super().__init_subclass__(**kwargs)          # cooperative — সবসময় ডাকুন
+        key = fmt or cls.__name__.lower()
+        if key in Exporter.registry:
+            raise TypeError(f"duplicate exporter {key!r}")
+        if "export" not in cls.__dict__:
+            raise TypeError(f"{cls.__name__} must define export()")
+        Exporter.registry[key] = cls
+
+    @classmethod
+    def create(cls, fmt, *a, **kw):
+        return cls.registry[fmt](*a, **kw)
+
+class Csv(Exporter, fmt="csv"):
+    def export(self, rows): return "\n".join(",".join(map(str, r)) for r in rows)
+
+class Json(Exporter):                    # key = "json" (class নাম থেকে)
+    def export(self, rows): return str(rows)
+
+print(sorted(Exporter.registry))
+print(Exporter.create("csv").export([(1, 2), (3, 4)]))
+
+try:
+    class Broken(Exporter): pass            # export নেই
+except TypeError as e:
+    print("TypeError:", e)
+
+# __class_getitem__
+class Box:
+    def __class_getitem__(cls, item):
+        return types.GenericAlias(cls, item)
+
+print(Box[int], Box[int].__origin__ is Box, Box[int].__args__)
+print(list[int], list[int] == list[int])   # built-in generic একই কৌশল</code></pre>
+
+  <div class="why">
+    <p>Class তৈরির সময় <code>type.__new__</code> শেষে নতুন class-এর <b>পরবর্তী base</b>-এর (<code>super(cls, cls)</code>) <code>__init_subclass__</code> ডাকে — তাই Plugin pattern-এ আলাদা metaclass লাগে না। এটি <code>__set_name__</code>-এর সাথেও চলে: class body তৈরি → <code>type.__new__</code> → descriptor-গুলোর <code>__set_name__</code> → <code>__init_subclass__</code>। Metaclass তখনই লাগে যখন class-এর <i>namespace</i> (<code>__prepare__</code>) বা <i>class-level operator</i> (<code>len(MyClass)</code>) নিয়ন্ত্রণ করতে হবে।</p>
+  </div>
+
+  <div class="tip">
+    <p>Senior উত্তর: "Metaclass শেষ উপায়। আগে <code>__init_subclass__</code>, class decorator, <code>__set_name__</code> দেখি — কারণ metaclass conflict (দুই library-র দুই metaclass) multiple inheritance-এ ভাঙে।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__init_subclass__</code> কি class নিজের জন্য চলে? (না — শুধু subclass-এর জন্য)</li>
+    <li>Registry-তে import-time side effect: plugin module import না হলে register হবে না — সমাধান? (entry points / explicit import / autodiscover)</li>
+    <li>Runtime generic আর static <code>typing.Generic</code>-এর সম্পর্ক?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior">
+  <h2><code>typing</code> runtime introspection ও dataclass-এর internals</h2>
+  <div class="say">
+    <p>Type hint runtime-এ <code>__annotations__</code>-এ থাকে; <code>typing.get_type_hints()</code> forward-reference (string) resolve করে; <code>get_origin/get_args</code> generic (<code>list[str]</code>, <code>dict[str,int] | None</code>) ভাঙে। <code>@dataclass</code> decorator ঐ annotations পড়ে <code>__init__</code>, <code>__repr__</code>, <code>__eq__</code> (ও ঐচ্ছিক <code>__hash__</code>, ordering) <b>source string বানিয়ে <code>exec</code> করে</b> class-এ বসায়। Pydantic/FastAPI একই hints থেকে validation ও API schema বানায়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from dataclasses import dataclass, field, fields, MISSING
+from typing import get_type_hints, get_origin, get_args, Optional, Union
+import inspect
+
+@dataclass(order=True)
+class Item:
+    name: str
+    price: float = 0.0
+    tags: list[str] = field(default_factory=list)
+
+print(Item.__annotations__)
+print(get_type_hints(Item))
+for f in fields(Item):
+    print(f.name, f.type, "default:", "-" if f.default is MISSING else f.default,
+          "factory:", f.default_factory is not MISSING)
+print(list(Item.__dataclass_fields__))
+print(inspect.signature(Item))            # generated __init__
+print(Item("pen", 2.5), Item("a") &lt; Item("b"))
+
+# generic ভাঙা (লক্ষ্য করুন: int | None-এর origin Python version-ভেদে types.UnionType বা typing.Union হতে পারে)
+for t in (list[str], dict[str, int], Optional[int], int | None, Union[int, str], int):
+    print(t, "→ origin:", get_origin(t), "args:", get_args(t))
+
+# mutable default-এর trap — dataclass আগেই ধরে
+try:
+    @dataclass
+    class Bad:
+        xs: list = []
+except ValueError as e:
+    print("ValueError:", e)
+
+# frozen + slots
+@dataclass(frozen=True, slots=True)
+class Pt:
+    x: int
+    y: int
+p = Pt(1, 2)
+print(hasattr(p, "__dict__"))
+try:
+    p.x = 5
+except Exception as e:
+    print(type(e).__name__)</code></pre>
+
+  <div class="why">
+    <p><code>dataclass</code> আগে class body-র <code>__annotations__</code> (ক্রম সহ) পড়ে <code>Field</code> object বানায়, তারপর generated code (যেমন <code>def __init__(self, name, price=_dflt_price, tags=_HAS_DEFAULT_FACTORY): ...</code>) <code>exec</code> করে। এই কারণে dataclass আপনার হাতে-লেখা <code>__init__</code>-এর মতোই দ্রুত। <code>from __future__ import annotations</code> বা forward reference থাকলে annotation string — তখন <code>get_type_hints</code> লাগে। <b>Python 3.14</b>-এ annotation lazily evaluate হয় (PEP 649/749, <code>annotationlib</code>) — তাই <code>__annotations__</code> সরাসরি পড়ার চেয়ে <code>get_type_hints</code>/<code>annotationlib.get_annotations</code> নিরাপদ।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Type hint runtime-এ enforce হয়" — <b>না</b>। Python hint উপেক্ষা করে; <code>x: int = "a"</code> চলে। Enforce করে mypy/pyright (static), Pydantic/beartype/আমাদের <code>enforce_types</code>-এর মতো library (runtime, আলাদা কোড)। আর dataclass-ও <code>__init__</code>-এ type check করে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dataclass বনাম <code>NamedTuple</code> বনাম Pydantic <code>BaseModel</code>? (<a href="py-ds-stdlib.html">stdlib DS পেজ</a> দেখুন; validation vs lightweight)</li>
+    <li><code>field(default_factory=list)</code> কেন দরকার? (shared mutable default — Q2-র class attribute-এর একই ঝুঁকি)</li>
+    <li><code>__post_init__</code>, <code>InitVar</code>, <code>kw_only</code> (3.10+) কী?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>হাতে-কলমে: মিনি Validation/ORM-like Model framework বানানো</h2>
+  <div class="say">
+    <p>Django model / SQLAlchemy / Pydantic-এর মূল ধারণা: <b>Field descriptor</b> (<code>__get__/__set__/__set_name__</code>) + <b>base class hook</b> (<code>__init_subclass__</code> বা metaclass) যা fields collect করে। নিচের ৪০ লাইনে সেই ধারণার ক্ষুদ্র সংস্করণ।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class ValidationError(Exception):
+    pass
+
+class Field:
+    sql_type = "TEXT"
+    def __init__(self, *, required=True, default=None, validators=()):
+        self.required, self.default, self.validators = required, default, tuple(validators)
+    def __set_name__(self, owner, name):
+        self.name = name
+    def validate(self, value):
+        for v in self.validators:
+            v(value)
+        return value
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return self
+        return obj.__dict__.get(self.name, self.default)
+    def __set__(self, obj, value):
+        try:
+            obj.__dict__[self.name] = self.validate(value)
+        except (TypeError, ValueError) as e:
+            raise ValidationError(f"{self.name}: {e}") from None
+
+class IntField(Field):
+    sql_type = "INTEGER"
+    def validate(self, value):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError("must be int")
+        return super().validate(value)
+
+class StrField(Field):
+    def __init__(self, *, max_length=255, **kw):
+        super().__init__(**kw)
+        self.max_length = max_length
+    def validate(self, value):
+        if not isinstance(value, str):
+            raise TypeError("must be str")
+        if len(value) &gt; self.max_length:
+            raise ValueError(f"longer than {self.max_length}")
+        return super().validate(value)
+
+def positive(v):
+    if v &lt;= 0:
+        raise ValueError("must be positive")
+
+class Model:
+    _fields: dict[str, Field] = {}
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        # MRO উল্টো ক্রমে — parent field আগে, child override করতে পারে
+        cls._fields = {n: f for base in reversed(cls.__mro__)
+                       for n, f in vars(base).items() if isinstance(f, Field)}
+
+    def __init__(self, **kwargs):
+        unknown = kwargs.keys() - self._fields.keys()
+        if unknown:
+            raise ValidationError(f"unknown fields: {sorted(unknown)}")
+        for name, f in self._fields.items():
+            if name in kwargs:
+                setattr(self, name, kwargs[name])     # __set__ → validation
+            elif f.required and f.default is None:
+                raise ValidationError(f"{name}: required")
+
+    @classmethod
+    def create_table_sql(cls):
+        cols = ", ".join(f"{n} {f.sql_type}{'' if f.required else ' NULL'}" for n, f in cls._fields.items())
+        return f"CREATE TABLE {cls.__name__.lower()} ({cols});"
+
+    def insert_sql(self):
+        names = list(self._fields)
+        vals = [getattr(self, n) for n in names]
+        return (f"INSERT INTO {type(self).__name__.lower()} ({', '.join(names)}) "
+                f"VALUES ({', '.join('%s' for _ in names)});", vals)   # parameterized — string concat নয়!
+
+    def __repr__(self):
+        body = ", ".join(f"{n}={getattr(self, n)!r}" for n in self._fields)
+        return f"{type(self).__name__}({body})"
+
+class User(Model):
+    id = IntField(validators=[positive])
+    name = StrField(max_length=10)
+    nickname = StrField(required=False)
+
+u = User(id=1, name="Rafi")
+print(u)
+print(User.create_table_sql())
+print(u.insert_sql())
+for kwargs in [dict(id=-5, name="x"), dict(id=1, name="x" * 20), dict(id="1", name="x"), dict(name="x"), dict(id=1, name="x", age=3)]:
+    try:
+        User(**kwargs)
+    except ValidationError as e:
+        print("ValidationError:", e)
+u.name = "Changed"        # assignment-ও validate হয়
+print(u.name)</code></pre>
+
+  <div class="why">
+    <p>ধাপগুলো: (১) class body চলে — <code>IntField(...)</code> object তৈরি; (২) <code>type.__new__</code> প্রতিটি field-এ <code>__set_name__</code> ডাকে → field নিজের নাম জানে; (৩) <code>__init_subclass__</code> সব field একটি dict-এ জমায়; (৪) instance-এ <code>u.name = x</code> → data descriptor-এর <code>__set__</code> → validation; (৫) <code>u.name</code> → <code>__get__</code>। Django-তে <code>ModelBase</code> metaclass একই কাজ করে (<code>contribute_to_class</code>), Pydantic v2 core validation Rust-এ (<code>pydantic-core</code>) কিন্তু model fields collect করা একই ধারণা।</p>
+  </div>
+
+  <div class="warn">
+    <p>Production framework কেন নিজে বানাবেন না: edge case অসংখ্য — inheritance, default factory, nullable, serialization, migration, async। Interview-তে লক্ষ্য মেকানিজম <b>ব্যাখ্যা</b> করা, বানিয়ে ফেলা নয়। আর <code>insert_sql</code>-এ সবসময় parameterized query — string interpolation SQL injection।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>এই design-এ metaclass লাগল না — metaclass কোথায় লাগবে? (<code>__prepare__</code>-এ field order, class-level <code>Model.objects</code> manager, abstract-class enforcement)</li>
+    <li>Descriptor আর <code>__init__</code>-এ validation — কোনটা ভালো? (descriptor assignment-এও সুরক্ষা দেয়, কিন্তু opaque)</li>
+    <li>Pydantic-এর <code>model_validate</code> আর এর পার্থক্য? (coercion, error aggregation, JSON schema, Rust core)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Metaprogramming কখন ব্যবহার করবেন, কখন নয়? (Senior perspective)</h2>
+  <div class="say">
+    <p>Metaprogramming boilerplate কমায় এবং framework-কে declarative বানায় — কিন্তু <b>explicit is better than implicit</b>: debug কঠিন, IDE/type checker বোঝে না, startup/import time বাড়ে, নতুন সদস্যের জন্য "magic"। নিয়ম: <b>সবচেয়ে হালকা টুল দিয়ে শুরু করুন</b> — function → decorator → class decorator/<code>__init_subclass__</code>/descriptor → metaclass → <code>exec</code>/AST।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>টুল</th><th>উদাহরণ ব্যবহার</th><th>ঝুঁকি</th></tr>
+    <tr><td>Decorator</td><td>retry, cache, auth, logging</td><td>signature হারানো (<code>wraps</code> ভুলে)</td></tr>
+    <tr><td>Descriptor / property</td><td>validation, lazy compute, ORM field</td><td>shared state bug</td></tr>
+    <tr><td><code>__init_subclass__</code></td><td>plugin registry, constraint check</td><td>import side effect</td></tr>
+    <tr><td><code>__getattr__</code></td><td>proxy, lazy module (<code>module.__getattr__</code>, PEP 562)</td><td>typo লুকায়, IDE blind</td></tr>
+    <tr><td>Metaclass</td><td>ORM, ABCMeta, Enum</td><td>metaclass conflict</td></tr>
+    <tr><td><code>exec</code>/AST transform</td><td>dataclass, pytest assertion rewriting, DSL</td><td>security, debug</td></tr>
+    <tr><td>Monkey-patching</td><td>test, hotfix, gevent</td><td>global, order-dependent</td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p><b>Senior উত্তর কাঠামো:</b> "আমি declarative API চাইলে (যেমন field declare করা) descriptor + <code>__init_subclass__</code> ব্যবহার করব; typing-friendly রাখতে <code>dataclass_transform</code> (PEP 681) ব্যবহার করব যাতে mypy/IDE বোঝে; test-এ আচরণ <i>public API</i> দিয়ে লিখব, magic-এর ভেতর নয়।"</p>
+  </div>
+
+  <div class="trap">
+    <p>"Metaprogramming মানেই metaclass" — ভুল। বেশিরভাগ বাস্তব প্রয়োজন decorator/descriptor/<code>__init_subclass__</code>-এ মেটে। আর সোর্স নোটের "<code>exec()</code>, <code>eval()</code> দিয়ে dynamic code চালান" — শুধু trusted input-এর ক্ষেত্রে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>একটি framework-এর magic কীভাবে debug করবেন? (<code>__mro__</code>, <code>vars()</code>, <code>inspect.getsource</code>, <code>dis</code>, breakpoint)</li>
+    <li>Lazy import (PEP 562 <code>module.__getattr__</code>) কেন CLI startup বাঁচায়?</li>
+    <li>Static typing-friendly metaprogramming কীভাবে? (<code>dataclass_transform</code>, <code>.pyi</code> stub, <code>TypedDict</code>)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>class A: x = property(lambda s: 1)</code>; <code>a = A(); a.__dict__["x"] = 99</code>। <code>a.x</code> কী দেয়?</p>
+  <ul>
+    <li>99, কারণ instance dict আগে</li>
+    <li data-correct>1, কারণ property একটি data descriptor</li>
+    <li><code>AttributeError</code></li>
+    <li>নির্ধারিত নয়</li>
+  </ul>
+  <div class="explain">Data descriptor (property-তে <code>__set__</code> সবসময় থাকে) lookup-এর শীর্ষে — instance <code>__dict__</code> উপেক্ষিত। Plain function হলে 99 আসত।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>__getattribute__</code>-এর ভেতরে <code>return self.__dict__[name]</code> লিখলে কী হয়?</p>
+  <ul>
+    <li>ঠিকঠাক কাজ করে</li>
+    <li>শুধু missing attribute-এ সমস্যা</li>
+    <li data-correct>Infinite recursion — <code>self.__dict__</code> নিজেই <code>__getattribute__</code> ডাকে</li>
+    <li><code>TypeError</code></li>
+  </ul>
+  <div class="explain">প্রতিটি attribute access (<code>__dict__</code> সহ) <code>__getattribute__</code> দিয়ে যায়। <code>object.__getattribute__(self, name)</code>/<code>super()</code> ব্যবহার করতে হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) একটি API endpoint ব্যবহারকারীর পাঠানো string <code>"{'a': 1, 'b': [2,3]}"</code> parse করতে চায়। সবচেয়ে নিরাপদ ও উপযুক্ত উপায়?</p>
+  <ul>
+    <li><code>eval(s, {"__builtins__": {}})</code></li>
+    <li><code>exec(s)</code></li>
+    <li data-correct>JSON হলে <code>json.loads</code>; Python literal হলে <code>ast.literal_eval</code> (size limit সহ)</li>
+    <li><code>pickle.loads(s.encode())</code></li>
+  </ul>
+  <div class="explain">Restricted builtins sandbox নয়; pickle/exec RCE। <code>json.loads</code> API-র জন্য আদর্শ, <code>literal_eval</code> literal-এর জন্য।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>class S: __slots__ = ("a",)</code>; <code>class T(S): pass</code>। <code>T().b = 1</code> কী করে?</p>
+  <ul>
+    <li><code>AttributeError</code>, কারণ slots inherited</li>
+    <li data-correct>কাজ করে, কারণ <code>T</code> slots declare না করায় সে <code>__dict__</code> পায়</li>
+    <li><code>TypeError</code></li>
+    <li>শুধু Python 3.12+-এ কাজ করে</li>
+  </ul>
+  <div class="explain">Subclass-এও <code>__slots__</code> না দিলে instance-এ <code>__dict__</code> ফিরে আসে — memory সুবিধা হারায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Descriptor-এ <code>self.value = v</code> (descriptor object-এর attribute) রাখলে কী ভুল?</p>
+  <ul>
+    <li>কিছুই না</li>
+    <li data-correct>Descriptor class-level, সব instance share করে — এক instance-এর মান অন্যটিকে বদলে দেয়</li>
+    <li><code>__set_name__</code> ডাকবে না</li>
+    <li>Property হয়ে যাবে</li>
+  </ul>
+  <div class="explain">Per-instance data রাখুন <code>obj.__dict__[self.name]</code>-এ (বা <code>WeakKeyDictionary</code>-এ)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>hasattr(obj, "report")</code> যেখানে <code>report</code> একটি property যা DB query চালায় ও ভেতরে <code>AttributeError</code> তোলে। ফল?</p>
+  <ul>
+    <li>query চলে না</li>
+    <li>exception propagate করে</li>
+    <li data-correct>query চলে, <code>AttributeError</code> গিলে <code>False</code> ফেরত দেয় — ভুল ধারণা ও side effect</li>
+    <li><code>True</code></li>
+  </ul>
+  <div class="explain"><code>hasattr</code> আসলে <code>getattr</code> করে; property চলে। ভেতরের <code>AttributeError</code> আর "attribute নেই" আলাদা করা যায় না।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Attribute lookup order?</div><div class="b">Class MRO-র data descriptor → instance <code>__dict__</code> → non-data descriptor/class attr → <code>AttributeError</code> → <code>__getattr__</code>।</div></div>
+  <div class="fcard"><div class="f">Data বনাম non-data descriptor?</div><div class="b">Data: <code>__get__</code> + (<code>__set__</code>/<code>__delete__</code>)। Non-data: শুধু <code>__get__</code> (function, classmethod, cached_property)।</div></div>
+  <div class="fcard"><div class="f"><code>__getattr__</code> vs <code>__getattribute__</code>?</div><div class="b">প্রথমটি শুধু miss হলে fallback; দ্বিতীয়টি প্রতিটি access-এ। দ্বিতীয়টিতে <code>super()</code> ব্যবহার না করলে recursion।</div></div>
+  <div class="fcard"><div class="f"><code>__slots__</code> কী ও কখন?</div><div class="b"><code>__dict__</code> বাদ দিয়ে fixed attribute — লাখো ছোট object-এ memory সাশ্রয়। <code>__weakref__</code>, dynamic attr, cached_property হারায়।</div></div>
+  <div class="fcard"><div class="f"><code>eval</code> কেন বিপজ্জনক? বিকল্প?</div><div class="b">Arbitrary code execution। Restricted builtins সুরক্ষা নয়। বিকল্প: <code>json.loads</code>, <code>ast.literal_eval</code>, ast-whitelist, আলাদা sandbox process।</div></div>
+  <div class="fcard"><div class="f"><code>__set_name__</code> কখন চলে?</div><div class="b">Class তৈরির সময় একবার, প্রতিটি descriptor attribute-এর জন্য <code>(owner, name)</code> দিয়ে।</div></div>
+  <div class="fcard"><div class="f"><code>__init_subclass__</code> কী?</div><div class="b">Subclass বানালে parent-এর hook চলে — registry/validation, metaclass ছাড়া।</div></div>
+  <div class="fcard"><div class="f">Dataclass কীভাবে <code>__init__</code> বানায়?</div><div class="b"><code>__annotations__</code> থেকে fields পড়ে generated source <code>exec</code> করে class-এ বসায়।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Introspection: <code>dir, vars, getattr/setattr/hasattr/delattr, type, isinstance, issubclass, inspect</code>; <code>hasattr</code> property চালায়।</li>
+  <li>Lookup: data descriptor → instance <code>__dict__</code> → non-data descriptor/class attr → <code>__getattr__</code>।</li>
+  <li><code>__getattribute__</code> সব access, <code>__getattr__</code> শুধু miss; ভেতরে <code>self.x</code> নয়, <code>super()</code>/<code>object.__setattr__</code>।</li>
+  <li>Function, property, classmethod, staticmethod, slot — সবই descriptor; method binding = <code>f.__get__(obj, cls)</code>।</li>
+  <li>Descriptor-এ per-instance data <code>obj.__dict__[name]</code>-এ; নাম <code>__set_name__</code> থেকে।</li>
+  <li><code>__slots__</code>: কম memory, কিন্তু no dynamic attr, subclass-এ আবার slots, <code>__weakref__</code> আলাদা, multiple-inheritance conflict।</li>
+  <li><code>eval/exec</code> কখনো untrusted নয়; <code>json.loads</code>/<code>ast.literal_eval</code>/ast-whitelist; restricted builtins ≠ sandbox।</li>
+  <li><code>type(name, bases, ns)</code> = runtime class; <code>namedtuple/make_dataclass/Enum</code> factory।</li>
+  <li>হালকা টুল আগে: decorator → descriptor → <code>__init_subclass__</code> → metaclass; typing hint runtime-এ enforce হয় না।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var MRO = ["Child","Base","object"];
+  var CD = {
+    Child:{ greet:{t:"nondata",d:"function"}, kind:{t:"plain",d:'"child"'} },
+    Base:{ age:{t:"data",d:"property (data descriptor)"}, speak:{t:"nondata",d:"function"}, run:{t:"nondata",d:"function"}, kind:{t:"plain",d:'"base"'}, LIMIT:{t:"plain",d:"100"} },
+    object:{}
+  };
+  var INST = { name:'"Rafi"', kind:'"inst"', speak:'"override"', age:'"sneaky"' };
+  var out = document.getElementById("lkOut");
+  function pill(c,t){ return '<span class="pill '+c+'">'+t+'</span> '; }
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+  function run(){
+    var n = document.getElementById("lkName").value.trim();
+    var hasGA = document.getElementById("lkGetattr").checked;
+    var L = [], found = null, owner = null, i;
+    L.push('<b>obj.'+esc(n)+'</b> → type(obj).__getattribute__(obj, "'+esc(n)+'")');
+    for (i=0;i<MRO.length;i++){
+      if (Object.prototype.hasOwnProperty.call(CD[MRO[i]], n)) { found = CD[MRO[i]][n]; owner = MRO[i]; break; }
+    }
+    if (found) L.push(pill("g","১")+'MRO-তে পেলাম: <b>'+owner+'</b>.__dict__["'+esc(n)+'"] = '+esc(found.d)+' ['+found.t+']');
+    else L.push(pill("y","১")+'MRO (Child → Base → object)-এ নেই');
+    if (found && found.t === "data") {
+      L.push(pill("g","২")+'Data descriptor → instance dict দেখাই হয় না। <b>descriptor.__get__(obj, Child)</b> → <b>জয়!</b>');
+      if (Object.prototype.hasOwnProperty.call(INST,n)) L.push(pill("r","!")+'instance dict-এর '+esc(INST[n])+' উপেক্ষিত (shadowed)');
+      out.innerHTML = L.join("<br>"); return;
+    }
+    if (Object.prototype.hasOwnProperty.call(INST,n)) {
+      L.push(pill("g","২")+'obj.__dict__["'+esc(n)+'"] = '+esc(INST[n])+' → <b>instance জয়ী</b>');
+      if (found) L.push(pill("y","ℹ")+'class-এর '+esc(found.d)+' ('+found.t+') shadowed');
+      out.innerHTML = L.join("<br>"); return;
+    } else L.push(pill("y","২")+'obj.__dict__-এ নেই');
+    if (found && found.t === "nondata") {
+      L.push(pill("g","৩")+'Non-data descriptor → <b>__get__(obj, type)</b> → bound method → <b>জয়!</b>');
+      out.innerHTML = L.join("<br>"); return;
+    }
+    if (found) {
+      L.push(pill("g","৩")+'Plain class attribute '+esc(found.d)+' → সরাসরি return → <b>জয়!</b>');
+      out.innerHTML = L.join("<br>"); return;
+    }
+    L.push(pill("r","৩")+'কোথাও নেই → <code>AttributeError</code> উঠল');
+    if (hasGA) L.push(pill("b","৪")+'<b>__getattr__("'+esc(n)+'")</b> ডাকা হলো → তার return value ফল');
+    else L.push(pill("r","৪")+'<code>__getattr__</code> নেই → <b>AttributeError: object has no attribute \''+esc(n)+'\'</b>');
+    out.innerHTML = L.join("<br>");
+  }
+  document.getElementById("lkGo").onclick = run;
+  document.getElementById("lkName").addEventListener("keydown", function(e){ if(e.key==="Enter") run(); });
+  document.getElementById("lkGetattr").onchange = run;
+  run();
+})();
+</script>
+</body>
+</html>

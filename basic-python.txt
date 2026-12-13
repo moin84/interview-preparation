@@ -1,0 +1,268 @@
+1. How Python is interpreted?
+
+Python is an interpreted language, which means **the source code of a Python program is converted into bytecode that is then executed by the Python virtual machine**.
+
+1. What is lambda?
+
+anonymous function. user defined function without name
+
+1. Difference between str() and repr().
+
+str(): Returns a human-readable string representation of the object
+
+repr(): Returns an unambiguous string representation of the object
+
+1. What is meant by serialization and deserialization?
+
+Serialization is a mechanism of converting the state of an object into a byte stream. Deserialization is the reverse process where the byte stream is used to recreate the actual Java object in memory.
+
+### 5. why list comprehension is faster than for loop?
+
+**List comprehensions** are often faster than traditional for loops in Python due to how they're implemented under the hood. Here are the main reasons:
+
+1. Reduced Overhead
+
+- In a standard for loop, Python must perform multiple lookups on each iteration (such as finding the list and its `append` method) before appending an item.
+- List comprehensions internally use optimized bytecode instructions, most notably `LIST_APPEND`, which minimize these lookups and reduce function call overhead
+
+2. Optimized Bytecode
+
+- List comprehensions are compiled into a more compact and efficient set of instructions. They don't need to repeatedly fetch the `.append()` function from the list object as a for loop does
+- By avoiding repeated attribute lookups and function calls inside the loop, the operation is streamlined
+
+3. Handling of List Sizing
+
+- In a for loop, using `.append()` may cause Python to resize the list multiple times as it grows, which can be costly.
+- The list comprehension knows in advance that it is
+building a new list, which Python can optimize for memory allocation in
+some cases
+
+4. Underlying C Implementation
+
+- Many aspects of list comprehension execution are handled by optimized C code beneath the Python layer, making it faster than the interpreted bytecode that a for loop uses
+
+.
+
+### 6. List, Tuple, Set, Dict
+
+list: list are mutable
+
+tuple is immutable
+
+set is mutable and have not duplicate
+
+dict are mutable and keys do not allow duplicates
+
+### **7. What is PEP 8?**
+
+Python provides a coding style known as PEP 8. PEP ***refers to Python Enhancement Proposals*** and is one of the most readable and eye-pleasing coding styles.
+
+### 8. What is the difference between a class method and an instance method in Python?
+
+A class method is a method bound to the class and not the instance of the class. It is defined using the `@classmethod` decorator and can access only class level variables. 
+
+On the other hand, an instance method is bound to the instance of the class and can access both instance and class-level variables.
+
+### 9. How Is Multi-threading Achieved in Python?
+
+Multi-threading usually implies that multiple threads are executed concurrently. The Python Global Interpreter Lock doesn't allow more than one thread to hold the Python interpreter at that particular point of time. So multi-threading in python is achieved through context switching. It is quite different from multiprocessing which actually opens up multiple processes across multiple threads.
+
+### 🔁 So, **how do threads "run" in Python if the GIL blocks true parallel execution?**
+
+The key idea is: **Python threads in CPython can run concurrently, but not in true parallel for CPU-bound tasks** because of the **Global Interpreter Lock (GIL)**.
+
+Let’s break it down clearly:
+
+### 🔒 What Is the GIL Again?
+
+The **Global Interpreter Lock (GIL)** is a lock that ensures **only one thread executes Python bytecode at a time**, even on multi-core systems.
+
+It exists primarily to protect internal data structures of the CPython interpreter from race conditions — CPython is not fully thread-safe without it.
+
+### 🧠 So How Do Python Threads Work Then?
+
+1. **Time-Slicing via the GIL**
+
+- Python gives control of the GIL to one thread at a time.
+- The interpreter **periodically switches** between threads, typically every few milliseconds.
+- This is **cooperative multitasking**: threads take turns.
+
+> Think of it like a single worker (CPU) working on multiple tasks (threads), one at a time, but switching between them quickly so it appears like things are happening in parallel.
+> 
+
+2. **Context Switching**
+
+- While only one thread holds the GIL, Python **saves and restores context** so threads can resume where they left off.
+- The switch is managed automatically by the interpreter.
+
+3. **Threads Release the GIL During I/O**
+
+- For I/O-bound operations (file reading, network calls, sleep), Python **releases the GIL**.
+- This lets other threads run in the meantime.
+
+> This is why threading works well for I/O-bound tasks like web scraping, downloading files, or waiting for user input.
+> 
+
+---
+
+### 10. How is Memory managed in Python?
+
+Python has a private heap space that stores all the objects. The Python memory manager regulates various aspects of this heap, such as sharing, caching, segmentation, and allocation. The user has no control over the heap; only the Python interpreter has access.
+
+### 11. Are Arguments in Python Passed by Value or by Reference?
+
+Arguments are passed in python by a reference. This means that any changes made within a function are reflected in the original object.
+
+- **Immutable types**: Behave like pass-by-value; the original variable remains unchanged.
+- **Mutable types**: Behave like pass-by-reference; changes to the object inside the function affect the original object.
+
+### 12. What Does the ‘is’ Operator Do?
+
+The ‘is’ operator compares the id of the two objects.
+
+```python
+list1=[1,2,3]
+list2=[1,2,3]
+list3=list1
+list1 == list2 🡪 True
+list1 is list2 🡪 False
+list1 is list3 🡪 True
+```
+
+1. What Is the Purpose of the Pass Statement?
+The pass statement is used when there's a syntactic but not an operational requirement.
+2. Differentiate between `.pyc` and `.py`.
+The `.py` files are the source code files for Python. The bytecode of the python files are stored in `.pyc` files, which are created when code is imported from another source. The interpreter saves time by converting the source `.py` files to `.pyc` files.
+3. What is the use of self in Python?
+Self is used to represent the class instance. In Python, you can access the class's attributes and methods with this keyword. It connects the attributes to the arguments. Self appears in a variety of contexts and is frequently mistaken for a term. Self is not a keyword in Python, unlike in C++.
+4. What are the literals in Python?
+For primitive data types, a literal in Python source code indicates a fixed value.
+5. What are the types of literals in Python?
+For primitive data types, a literal in Python source code indicates a fixed value. Following are the 5 types of literal in Python:
+    
+    String Literal: A string literal is formed by assigning some text to a variable that is contained in single or double-quotes. Assign the multiline text encased in triple quotes to produce multiline literals.
+    Numeric Literal: They may contain numeric values that are floating-point values, integers, or complex numbers.
+    Character Literal: It is made by putting a single character in double-quotes.
+    Boolean Literal: True or False
+    Literal Collections: There are four types of literals such as list collections, tuple literals, set literals, dictionary literals, and set literals.
+    
+6. What is *init*?
+*init* is a constructor or method in Python. This method is used to allocate memory when a new object is created.
+7. Why Lambda is used in Python?
+Lambda is typically utilized in instances where an anonymous function is required for a short period of time. Lambda functions can be applied in two different ways:
+    
+    Assigning Lambda functions to a variable
+    
+    Wrapping Lambda function into another function
+    
+8. What are generators in Python?
+Functions which return an iterable set of items are known as generators.
+9. How will you capitalize the first letter of string?
+The capitalize() function in Python capitalizes a string's initial letter. It returns the original text if the string already contains a capital letter at the beginning.
+10. What is the purpose of ‘not’, ‘is’, and ‘in’ operators?
+Special functions are known as operators. They take one or more input values and output a result.
+    
+    not- returns the boolean value's inverse
+    
+    is- returns true when both operands are true
+    
+    in- determines whether a certain element is present in a series
+    
+11. **What are the functions help() and dir() used for in Python?**
+Both `help()` and `dir()` are available from the Python interpreter and are used to provide a condensed list of built-in functions.
+    
+    **dir() function:** The defined symbols are displayed using the dir() function.
+    
+    **help() function:** The help() function displays the documentation string and also allows you to access help for modules, keywords, attributes, and other items.
+    
+12. **Why isn't all the memory de-allocated when Python exits?**
+When Python quits, some Python modules, especially those with circular references to other objects or objects referenced from global namespaces, are not necessarily freed or de-allocated.
+Python would try to de-allocate/destroy all other objects on exit because it has its own efficient cleanup mechanism.
+It is difficult to de-allocate memory that has been reserved by the C library.
+13. **Explain monkey patching in Python.**
+Monkey patches are solely used in Python to run-time dynamic updates to a class or module.
+    
+    Example 1: Monkey Patching a Class Method
+    
+    Suppose you have a class `Dog` with a method `bark`, and you want to modify its behavior:
+    
+    ```python
+    pythonCopy code
+    class Dog:
+        def bark(self):
+            return "Woof!"
+    
+    # Create an instance
+    dog = Dog()
+    print(dog.bark())  # Output: Woof!
+    
+    # Monkey patch the bark method
+    def new_bark(self):
+        return "Meow!"
+    
+    Dog.bark = new_bark
+    
+    # Now the bark method behaves differently
+    print(dog.bark())  # Output: Meow!
+    
+    ```
+    
+    In this example, the original `bark` method is replaced with `new_bark`. After the monkey patch, calling `dog.bark()` returns `"Meow!"` instead of `"Woof!"`.
+    
+    Example 2: Monkey Patching a Module Function
+    
+    You can also patch functions in a module. Suppose you have a module `math_module` with a function `add`:
+    
+    ```python
+    pythonCopy code
+    # math_module.py
+    def add(a, b):
+        return a + b
+    
+    # Original behavior
+    import math_module
+    print(math_module.add(2, 3))  # Output: 5
+    
+    # Monkey patch the add function
+    def new_add(a, b):
+        return a - b
+    
+    math_module.add = new_add
+    
+    # Now the add function behaves differently
+    print(math_module.add(2, 3))  # Output: -1
+    
+    ```
+    
+    Here, the `add` function is modified to subtract instead of add, altering its behavior in all places where it's used.
+    
+
+**28.. What is PIP?**
+
+PIP denotes Python Installer Package. It is used to install various Python modules. It's a command-line utility that creates a unified interface for installing various Python modules. It searches the internet for the package and installs it into the working directory without requiring any user intervention.
+
+1. **what is name mangling?**
+    
+    The name mangling process helps to access the class variables from outside the class.
+    
+2. **Why list comprehension is efficient than traditional for loop?**
+    
+    Why list comprehension is efficient than traditional for loop?
+    
+    Explain the concept of hash tables and how they relate to dictionaries.
+    
+    What is a tuple in Python? How is it different from a list?
+    
+3. what is coroutine and how it is different from generator.
+4. what is composition and how it is different from inheritance. 
+5. how python handle memory management?
+
+**Explain the concept of packing and unpacking in tuples with examples.**
+
+Difference between `sort()` and `sorted()`
+
+How do you merge two dictionaries in Python?
+
+Explain the difference between deep copy and shallow copy for lists.
+
+How Python Code is Executed?

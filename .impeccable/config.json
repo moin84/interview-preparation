@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "repeated-container-text",
+        "value": "*",
+        "files": [
+          "py-profiling.html"
+        ],
+        "createdAt": "2026-11-21T15:37:13.428Z",
+        "reason": "false positive: 'perf' is the Linux profiler tool name; that qa card is about it"
+      },
+      {
+        "rule": "marketing-buzzword",
+        "value": "*",
+        "files": [
+          "db-ops.html"
+        ],
+        "createdAt": "2026-11-21T15:37:21.714Z",
+        "reason": "false positive: 'mission-critical database' is the literal interview question from the source notes, not marketing copy"
+      }
+    ]
+  }
+}

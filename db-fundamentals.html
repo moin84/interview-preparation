@@ -1,0 +1,1024 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Database Fundamentals — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-fundamentals">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · টপিক ১</span>
+  <h1>Database Fundamentals</h1>
+  <p class="lead">Database, DBMS, RDBMS, SQL-এর শ্রেণিবিভাগ, key, constraint, view, trigger, stored procedure, <code>DELETE</code> বনাম <code>TRUNCATE</code> বনাম <code>DROP</code> — প্রতিটি interview-এর প্রথম রাউন্ডের প্রশ্ন। কিন্তু mid-to-senior লেভেলে এগুলো "সংজ্ঞা" নয়, "কেন এভাবে ডিজাইন, কোথায় ফাঁদ" — সেই দৃষ্টিতেই এই পেজ লেখা।</p>
+  <div class="meta-row"><span>⏱ ~৫০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১৪টি প্রশ্ন + Quiz + ২টি Widget + runnable SQL</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> একটি DBMS ভেতরে কীভাবে সাজানো। আপনার <code>SELECT</code> query কয়েকটি স্তর পেরিয়ে disk পর্যন্ত যায়। এই কাঠামো মাথায় থাকলে index, transaction, optimizer নিয়ে পরের পেজগুলো সহজ হবে।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TB
+  C["Client / Application<br/>(psycopg, Django ORM)"] --> P["Connection manager<br/>(auth, session, pool)"]
+  P --> Q["Query processor"]
+  subgraph QP["Query Processor"]
+    direction LR
+    PA["Parser<br/>(syntax check)"] --> AN["Analyzer / Rewriter<br/>(views, permissions)"] --> OP["Optimizer<br/>(cost-based plan)"] --> EX["Executor"]
+  end
+  Q --> PA
+  EX --> SE["Storage engine<br/>(buffer pool, index, lock manager)"]
+  SE --> TM["Transaction manager<br/>(ACID, WAL / log)"]
+  SE --> D[("Disk<br/>data files + WAL")]
+</pre>
+
+<!-- ===================== Q1 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Database, DBMS ও RDBMS কী? (পার্থক্যসহ)</h2>
+  <div class="say">
+    <p><b>Database</b> হলো সংগঠিত data-র সংগ্রহ (যা সহজে access, manage, update করা যায়)। <b>DBMS</b> (Database Management System) হলো সেই software যা database তৈরি, query, নিরাপত্তা, concurrency ও recovery manage করে (MySQL, PostgreSQL, MongoDB, Redis)। <b>RDBMS</b> হলো DBMS-এর এমন ধরন যেখানে data <b>table (relation)</b>-এ — row ও column আকারে — থাকে এবং table-গুলো <b>key</b> দিয়ে সম্পর্কিত; SQL ও ACID transaction সাধারণত পাওয়া যায় (PostgreSQL, MySQL, SQL Server, Oracle, SQLite)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>File system</th><th>DBMS</th><th>RDBMS</th></tr>
+    <tr><td>Data structure</td><td>Raw file (CSV, JSON, text)</td><td>Model-ভেদে (document, KV, graph, table)</td><td>Table + schema + relation</td></tr>
+    <tr><td>Query</td><td>নিজে code লিখে parse করতে হয়</td><td>Query language/API</td><td>SQL (declarative)</td></tr>
+    <tr><td>Concurrency</td><td>নিজে lock করতে হয়; race condition</td><td>Built-in</td><td>Built-in, ACID isolation</td></tr>
+    <tr><td>Integrity</td><td>Application-এর দায়িত্ব</td><td>কিছু</td><td>Constraint (PK, FK, CHECK) engine-ই enforce করে</td></tr>
+    <tr><td>Crash recovery</td><td>নেই (half-written file)</td><td>আছে</td><td>WAL + recovery, transaction atomicity</td></tr>
+    <tr><td>Security</td><td>OS file permission</td><td>User/role</td><td>GRANT/REVOKE, row-level security</td></tr>
+  </table></div>
+
+  <h3>DBMS ব্যবহারের সুবিধা (File system-এর তুলনায়)</h3>
+  <ul>
+    <li><b>Data redundancy কমে:</b> একই তথ্য (গ্রাহকের ঠিকানা) বহু ফাইলে কপি না হয়ে একবার থাকে — normalization।</li>
+    <li><b>Data integrity:</b> constraint দিয়ে ভুল data ঢোকা আটকায়।</li>
+    <li><b>Concurrent access:</b> একাধিক user একসাথে নিরাপদে পড়ে/লেখে (isolation, locking/MVCC)।</li>
+    <li><b>Atomicity & recovery:</b> "টাকা কাটা ও জমা — দুটোই হবে অথবা কোনোটাই নয়"; crash-এর পর WAL replay।</li>
+    <li><b>Query power ও performance:</b> index, optimizer; "১ কোটি row-এ শর্ত দিয়ে খোঁজা" এক line SQL।</li>
+    <li><b>Security ও backup:</b> role-based access, encryption, point-in-time recovery।</li>
+    <li><b>Data independence:</b> physical storage বদলালেও application query বদলাতে হয় না (logical vs physical independence)।</li>
+  </ul>
+
+  <h3>ভেতরের স্তর (উপরের diagram ব্যাখ্যা)</h3>
+  <ol>
+    <li><b>Parser:</b> SQL text → syntax tree; syntax ভুল হলে এখানেই error।</li>
+    <li><b>Analyzer/Rewriter:</b> table/column আছে কিনা, permission, view expand।</li>
+    <li><b>Optimizer:</b> একই ফলাফলের বহু plan (index scan vs seq scan, join order) থেকে cost-based সস্তাটি বাছে — statistics নির্ভর।</li>
+    <li><b>Executor:</b> plan চালায়, storage engine থেকে page আনে।</li>
+    <li><b>Storage engine:</b> buffer pool (memory cache), index structure (B-Tree), lock manager; <b>transaction manager + WAL</b> durability নিশ্চিত করে।</li>
+  </ol>
+
+  <div class="trap">
+    <p>"DBMS আর database একই" — না। MySQL একটি DBMS; <code>shop_db</code> তার ভেতরের একটি database। আর "RDBMS মানে SQL database" মোটামুটি ঠিক, কিন্তু SQL ও relational model এক জিনিস নয় — relational model হলো তত্ত্ব (E. F. Codd, ১৯৭০), SQL তার একটি (অসম্পূর্ণ) বাস্তবায়ন: যেমন SQL-এ duplicate row ও NULL অনুমোদিত, যা খাঁটি relational model-এ নেই।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Embedded DB (SQLite) বনাম client-server DB (PostgreSQL)? (SQLite = library, single file, একসাথে একটাই writer)</li>
+    <li>Logical vs physical data independence কী?</li>
+    <li>OLTP বনাম OLAP? (OLTP: ছোট দ্রুত transaction; OLAP: বিশাল analytical scan — columnar warehouse)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q2 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>SQL কী? DDL, DML, DQL, DCL, TCL — ভাগগুলো কী কী?</h2>
+  <div class="say">
+    <p><b>SQL (Structured Query Language)</b> হলো relational database-এর standard, <b>declarative</b> ভাষা — "কী চাই" বলি, "কীভাবে আনবে" optimizer ঠিক করে। কাজ অনুযায়ী ৫ ভাগ: <b>DDL</b> (structure: CREATE/ALTER/DROP/TRUNCATE), <b>DML</b> (data: INSERT/UPDATE/DELETE), <b>DQL</b> (query: SELECT), <b>DCL</b> (permission: GRANT/REVOKE), <b>TCL</b> (transaction: COMMIT/ROLLBACK/SAVEPOINT)।</p>
+  </div>
+
+<pre class="mermaid">
+mindmap
+  root((SQL))
+    DDL
+      CREATE
+      ALTER
+      DROP
+      TRUNCATE
+      RENAME
+    DML
+      INSERT
+      UPDATE
+      DELETE
+      MERGE
+    DQL
+      SELECT
+    DCL
+      GRANT
+      REVOKE
+    TCL
+      BEGIN
+      COMMIT
+      ROLLBACK
+      SAVEPOINT
+</pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>ভাগ</th><th>উদ্দেশ্য</th><th>Command</th><th>Auto-commit?</th></tr>
+    <tr><td><b>DDL</b> — Data Definition</td><td>Schema/structure বানানো-বদলানো</td><td><code>CREATE, ALTER, DROP, TRUNCATE</code></td><td>MySQL/Oracle-এ implicit commit; PostgreSQL ও SQLite-এ DDL transactional (rollback করা যায়)</td></tr>
+    <tr><td><b>DML</b> — Data Manipulation</td><td>Row পরিবর্তন</td><td><code>INSERT, UPDATE, DELETE, MERGE/UPSERT</code></td><td>না (transaction-এর ভেতরে)</td></tr>
+    <tr><td><b>DQL</b> — Data Query</td><td>Data পড়া</td><td><code>SELECT</code></td><td>—</td></tr>
+    <tr><td><b>DCL</b> — Data Control</td><td>Access নিয়ন্ত্রণ</td><td><code>GRANT, REVOKE</code></td><td>implicit commit (বেশিরভাগ DB)</td></tr>
+    <tr><td><b>TCL</b> — Transaction Control</td><td>Transaction নিয়ন্ত্রণ</td><td><code>BEGIN, COMMIT, ROLLBACK, SAVEPOINT</code></td><td>—</td></tr>
+  </table></div>
+
+  <div class="widget" id="clsw">
+    <p><b>SQL Category Classifier:</b> প্রতিটি statement কোন ভাগের — বেছে নিন। ১০টি প্রশ্ন, স্কোর শেষে দেখুন।</p>
+    <div class="stage"><div id="clsQ" style="font:15px/1.6 var(--mono);margin-bottom:10px"></div>
+      <div class="row" id="clsBtns"></div></div>
+    <div class="row"><span class="pill b" id="clsScore">স্কোর 0/0</span><button id="clsNext">পরের প্রশ্ন ▶</button><button id="clsRestart">আবার শুরু</button></div>
+    <div class="log" id="clsLog">একটি উত্তর বেছে নিন…</div>
+  </div>
+
+<pre><code class="language-sql" data-run>-- একই script-এ পাঁচ ধরনের কিছু commands (SQLite)
+CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL);   -- DDL
+INSERT INTO notes(body) VALUES ('hello'), ('world');              -- DML
+UPDATE notes SET body = upper(body) WHERE id = 1;                 -- DML
+SELECT * FROM notes;                                              -- DQL
+BEGIN; DELETE FROM notes; ROLLBACK;                               -- TCL (delete undone)
+SELECT count(*) AS still_there FROM notes;                        -- DQL → 2</code></pre>
+
+  <div class="note">
+    <p><b>Dialect:</b> <code>GRANT/REVOKE</code> SQLite-এ নেই (file-permission নির্ভর)। <code>TRUNCATE</code> SQLite-এ নেই — <code>DELETE FROM t</code> (WHERE ছাড়া) দিয়ে কাজ চলে। কিছু সূত্র <code>SELECT</code>-কে DML-এর অংশ ধরে; <code>TRUNCATE</code>-কে কোথাও DDL, কোথাও DML-like বলা হয় — Oracle/MySQL/PostgreSQL-এ এটি DDL হিসেবে আচরণ করে (নিচে পৃথক প্রশ্ন)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"SELECT = DML" বলা অনেক বইয়ে আছে, আবার "DQL" আলাদা বলাও আছে — দুটোই গ্রহণযোগ্য, কিন্তু interviewer-কে বলুন আপনি কোন convention মানছেন। আর SQL "programming language" কি না — Turing-complete নয় (standard SQL)? Recursive CTE যুক্ত হওয়ার পর SQL:1999+ তাত্ত্বিকভাবে Turing-complete — তবু এটি declarative query language।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>PostgreSQL-এ DDL transaction-এ rollback করা যায় কিন্তু MySQL-এ নয় — এর প্রভাব migration-এ কী? (ব্যর্থ migration অর্ধেক apply হয়ে যায়)</li>
+    <li>Declarative বনাম procedural (PL/pgSQL) পার্থক্য?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q3 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Database-এর ধরন (types) এবং SQL বনাম NoSQL</h2>
+  <div class="say">
+    <p>Data model অনুযায়ী প্রধান ধরন: <b>Relational</b> (table), <b>Document</b> (JSON — MongoDB), <b>Key-Value</b> (Redis, DynamoDB), <b>Wide-column</b> (Cassandra, HBase), <b>Graph</b> (Neo4j), <b>Time-series</b> (TimescaleDB, InfluxDB), <b>In-memory</b> (Redis, Memcached), <b>Search</b> (Elasticsearch), <b>Vector</b> (pgvector, Pinecone — embedding similarity)। <b>SQL</b> database-এ fixed schema, join, ACID; <b>NoSQL</b> বলতে সাধারণত flexible schema, horizontal scale, কম join — তবে "NoSQL = ACID নেই" বা "SQL = scale হয় না" দুটোই সরলীকরণ।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>মডেল</th><th>শক্তি</th><th>উদাহরণ use-case</th></tr>
+    <tr><td>Relational</td><td>Table, relation, SQL</td><td>জটিল query, join, ACID, integrity</td><td>Banking, e-commerce order, ERP</td></tr>
+    <tr><td>Document</td><td>JSON-সদৃশ document</td><td>নমনীয় schema, nested data এক জায়গায়</td><td>CMS, product catalog, user profile</td></tr>
+    <tr><td>Key-Value</td><td>key → opaque value</td><td>অত্যন্ত দ্রুত get/set, সহজ scale</td><td>Cache, session, feature flag</td></tr>
+    <tr><td>Wide-column</td><td>row key → column family</td><td>বিশাল write throughput, linear scale</td><td>IoT, messaging history, logs</td></tr>
+    <tr><td>Graph</td><td>Node + edge</td><td>Relationship traversal (multi-hop)</td><td>Social network, fraud ring, recommendation</td></tr>
+    <tr><td>Time-series</td><td>(timestamp, metric, tags)</td><td>Compression, time-range query, retention</td><td>Monitoring, sensor</td></tr>
+    <tr><td>Vector</td><td>Embedding vector, ANN index</td><td>Similarity search</td><td>RAG, semantic search</td></tr>
+  </table></div>
+
+  <h3>SQL vs NoSQL</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>SQL (Relational)</th><th>NoSQL</th></tr>
+    <tr><td>Schema</td><td>আগে define (schema-on-write)</td><td>নমনীয় (schema-on-read) — তবে application-এ implicit schema থাকেই</td></tr>
+    <tr><td>Scale</td><td>Vertical + read replica; sharding সম্ভব কিন্তু জটিল (Citus, Vitess)</td><td>Horizontal scale নকশায় built-in (অনেকে)</td></tr>
+    <tr><td>Transaction</td><td>Full ACID, multi-row, multi-table</td><td>Varies: অনেকে single-document ACID; এখন MongoDB/DynamoDB multi-doc transaction আছে</td></tr>
+    <tr><td>Join</td><td>প্রথম-শ্রেণির</td><td>সীমিত/নেই — denormalize করে embed</td></tr>
+    <tr><td>Consistency</td><td>Strong (সাধারণত)</td><td>Tunable / eventual</td></tr>
+    <tr><td>Query</td><td>SQL (standard)</td><td>প্রতিটির নিজস্ব API/language</td></tr>
+  </table></div>
+
+  <h3>কখন কোনটা?</h3>
+  <ul>
+    <li><b>Default: PostgreSQL</b> — জটিল সম্পর্ক, reporting, financial data, integrity দরকার হলে। JSONB দিয়ে semi-structured-ও সামলায়।</li>
+    <li><b>Document DB:</b> data স্বভাবতই aggregate-আকারে পড়া/লেখা হয় (একটি order সব line item সহ), schema দ্রুত বদলায়।</li>
+    <li><b>KV/Redis:</b> cache, session, rate limit counter, leaderboard (sorted set)।</li>
+    <li><b>Wide-column/Dynamo:</b> বিশাল write volume, predictable key-based access, multi-region।</li>
+    <li><b>Graph:</b> "বন্ধুর বন্ধুর বন্ধু" ধরনের গভীর traversal যেখানে SQL self-join ধীর।</li>
+    <li><b>Polyglot persistence:</b> বাস্তবে একই system-এ একাধিক (Postgres + Redis + Elasticsearch)।</li>
+  </ul>
+
+  <div class="why">
+    <p><b>CAP/BASE:</b> network partition-এ distributed system-কে Consistency বা Availability বাছতে হয়। অনেক NoSQL (Cassandra, Dynamo) availability + eventual consistency বাছে (BASE: Basically Available, Soft state, Eventually consistent); traditional RDBMS single node-এ CP-ধর্মী। বিস্তারিত: <a href="db-transactions.html">Transactions ও Concurrency</a>।</p>
+  </div>
+
+  <div class="trap">
+    <p>"NoSQL মানে No SQL" — আসলে "Not Only SQL"; কিছু NoSQL SQL-সদৃশ ভাষা সমর্থন করে (Cassandra CQL)। "MongoDB schema-less তাই design লাগে না" — ভুল; schema design (embed vs reference) আরও গুরুত্বপূর্ণ, নইলে data inconsistency ও অকার্যকর query। আর "শুধু scale-এর জন্য NoSQL" — বেশিরভাগ startup-এর scale একটি ভালো-tuned Postgres-ই সামলায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>E-commerce-এ কোন data কোন DB-তে রাখবেন? (order/payment → Postgres; cart/session → Redis; search → Elasticsearch; catalog → Postgres/Mongo)</li>
+    <li>Eventual consistency কী? User কী দেখে?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q4 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Primary key, Foreign key, Candidate key, Composite key, Surrogate vs Natural key</h2>
+  <div class="say">
+    <p><b>Primary Key (PK)</b> প্রতিটি row-কে অনন্যভাবে চিহ্নিত করে — unique + NOT NULL, table-এ একটিই। <b>Foreign Key (FK)</b> অন্য table-এর PK/unique column-কে refer করে — <b>referential integrity</b> বজায় রাখে। <b>Candidate key</b> হলো PK হওয়ার যোগ্য যেকোনো minimal unique column-সেট। <b>Composite key</b> একাধিক column মিলিয়ে। <b>Surrogate key</b> কৃত্রিম (auto-increment/UUID), <b>natural key</b> বাস্তব data থেকে (email, NID, ISBN)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Key</th><th>সংজ্ঞা</th><th>উদাহরণ</th></tr>
+    <tr><td>Super key</td><td>row অনন্যভাবে চেনায় এমন যেকোনো column-সেট (অতিরিক্ত column থাকতে পারে)</td><td>{id}, {id, name}, {email}</td></tr>
+    <tr><td>Candidate key</td><td>Minimal super key (কোনো column বাদ দিলে আর unique থাকে না)</td><td>{id}, {email}</td></tr>
+    <tr><td>Primary key</td><td>Candidate key-দের একটি, নির্বাচিত; NOT NULL + UNIQUE</td><td>id</td></tr>
+    <tr><td>Alternate key</td><td>Candidate যেগুলো PK হয়নি (UNIQUE constraint)</td><td>email</td></tr>
+    <tr><td>Composite key</td><td>একাধিক column মিলে PK/unique</td><td>enrollment(student_id, course_id)</td></tr>
+    <tr><td>Foreign key</td><td>অন্য table-এর key-র reference</td><td>orders.customer_id → customers.id</td></tr>
+    <tr><td>Surrogate key</td><td>Business অর্থহীন, system-generated</td><td>id BIGSERIAL, UUID</td></tr>
+    <tr><td>Natural key</td><td>Business অর্থযুক্ত</td><td>email, ISBN, দেশের কোড</td></tr>
+  </table></div>
+
+  <h3>Surrogate বনাম Natural — সিদ্ধান্ত</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Surrogate (id)</th><th>Natural (email)</th></tr>
+    <tr><td>Stability</td><td>কখনো বদলায় না</td><td>বদলায় (email পরিবর্তন) → সব FK-তে cascade update</td></tr>
+    <tr><td>Size</td><td>ছোট (4/8 byte int) → ছোট index/FK</td><td>বড় string</td></tr>
+    <tr><td>Uniqueness নিশ্চয়তা</td><td>নিজে দেয়, কিন্তু business uniqueness দেয় না</td><td>business নিয়ম প্রতিফলিত</td></tr>
+    <tr><td>Leak</td><td>sequential id অনুমান করা যায় (IDOR/enumeration) → UUID/ULID/public slug আলাদা</td><td>privacy (email expose)</td></tr>
+  </table></div>
+  <p><b>অনুশীলন (industry default):</b> surrogate PK + natural key-তে <code>UNIQUE</code> constraint (দুটোই)। UUID v4 random হওয়ায় B-Tree index-এ fragmentation ও write amplification — UUID v7/ULID (time-ordered) ভালো।</p>
+
+<pre><code class="language-sql" data-run>-- PK, composite PK, UNIQUE (alternate key), FK
+CREATE TABLE student(
+  id    INTEGER PRIMARY KEY,           -- surrogate PK
+  email TEXT NOT NULL UNIQUE,          -- natural alternate key
+  name  TEXT NOT NULL
+);
+CREATE TABLE course(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE enrollment(
+  student_id INTEGER NOT NULL REFERENCES student(id),
+  course_id  INTEGER NOT NULL REFERENCES course(id),
+  grade      TEXT,
+  PRIMARY KEY (student_id, course_id)  -- composite PK: একজন একটি course-এ একবারই
+);
+INSERT INTO student VALUES (1,'a@x.com','Anika'),(2,'b@x.com','Bashir');
+INSERT INTO course  VALUES (10,'SQL'),(20,'Python');
+INSERT INTO enrollment VALUES (1,10,'A'),(1,20,'B'),(2,10,'A');
+SELECT s.name, c.title, e.grade
+FROM enrollment e JOIN student s ON s.id=e.student_id JOIN course c ON c.id=e.course_id
+ORDER BY s.name, c.title;</code></pre>
+
+  <div class="warn">
+    <p>Composite PK-র table-কে অন্য table refer করলে FK-ও composite হয় — জটিল। ORM (Django) composite PK দীর্ঘদিন সরাসরি সমর্থন করত না (Django 5.2-এ <code>CompositePrimaryKey</code> এসেছে) — তাই অনেকে junction table-এও surrogate <code>id</code> + <code>UNIQUE(a,b)</code> রাখে।</p>
+  </div>
+
+  <div class="trap">
+    <p>"PK-তে NULL চলে (MySQL-এ)" — না। PK কখনো NULL নয়। তবে <b>UNIQUE column-এ NULL একাধিকবার</b> চলে (PostgreSQL/MySQL/SQLite — NULL = NULL অজানা, তাই duplicate নয়), কিন্তু SQL Server-এ একটিই NULL। PostgreSQL 15+ <code>UNIQUE NULLS NOT DISTINCT</code> দেয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>FK কি NULL হতে পারে? (হ্যাঁ — "সম্পর্ক নেই" বোঝাতে; <code>NOT NULL</code> দিলে বাধ্যতামূলক সম্পর্ক)</li>
+    <li>FK-তে index দেওয়া উচিত? (হ্যাঁ — parent delete/join ধীর হয় নইলে; PostgreSQL স্বয়ংক্রিয় দেয় না, MySQL InnoDB দেয়)</li>
+    <li>Self-referencing FK কী? (employees.manager_id → employees.id)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q5 ===================== -->
+<section class="qa" data-level="mid">
+  <h2>Table ও Schema কী? (Schema-র দুটি অর্থ)</h2>
+  <div class="say">
+    <p><b>Table</b> হলো relation — নির্দিষ্ট column (attribute, নাম+type) ও অনেক row (tuple/record)-এ data-র গঠন। <b>Schema</b> শব্দটির দুই অর্থ: (১) <b>Logical design</b> — table, column, type, constraint, relationship-এর পুরো নকশা (blueprint); (২) <b>Namespace</b> — database-এর ভেতরে table/view/function-কে গ্রুপ করার container (PostgreSQL-এ <code>public.users</code>, <code>billing.invoices</code>; SQL Server-এ <code>dbo</code>)। MySQL-এ <code>SCHEMA</code> আর <code>DATABASE</code> সমার্থক।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>DBMS</th><th>Database ↔ Schema সম্পর্ক</th></tr>
+    <tr><td>PostgreSQL</td><td>Cluster → Database → Schema → Table। এক connection একটি database-এ; cross-database query সরাসরি নয়। Schema দিয়ে multi-tenancy (schema-per-tenant) বা module আলাদা। <code>search_path</code> ঠিক করে কোন schema আগে খোঁজা হবে।</td></tr>
+    <tr><td>MySQL</td><td>Schema = Database (একই জিনিস); cross-database query সহজ (<code>db1.tbl JOIN db2.tbl</code>)।</td></tr>
+    <tr><td>SQL Server</td><td>Database → Schema (<code>dbo</code>) → Object; user/permission schema-ভিত্তিক।</td></tr>
+    <tr><td>SQLite</td><td>একটি file = একটি database; <code>ATTACH</code> দিয়ে আরও।</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run>-- Table = column + type + constraint; schema-র "logical design" অর্থ
+CREATE TABLE product(
+  id       INTEGER PRIMARY KEY,
+  sku      TEXT    NOT NULL UNIQUE,
+  name     TEXT    NOT NULL,
+  price    REAL    NOT NULL CHECK (price >= 0),
+  in_stock INTEGER NOT NULL DEFAULT 0
+);
+-- SQLite-এ schema (DDL) নিজেই একটি table-এ থাকে:
+SELECT type, name FROM sqlite_master;
+PRAGMA table_info(product);        -- column, type, notnull, default, pk</code></pre>
+
+  <div class="note">
+    <p>PostgreSQL-এ নিজের schema-র তথ্য <code>information_schema.columns</code> বা <code>\d table</code>; MySQL-এ <code>DESCRIBE table</code> / <code>SHOW CREATE TABLE</code>; SQL Server-এ <code>sp_help</code>। Django-তে <code>python manage.py sqlmigrate app 0001</code> আপনার model থেকে তৈরি DDL দেখায়।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Schema আর Database একই" — MySQL-এ হ্যাঁ, PostgreSQL/SQL Server-এ না। Interview-এ কোন DBMS-এর কথা বলছেন স্পষ্ট করুন। আর <b>schema-per-tenant</b> multi-tenancy-তে migration প্রতিটি schema-য় চালাতে হয় — শত শত tenant-এ migration সময় লাগে (django-tenants-এর পরিচিত সমস্যা)।</p>
+  </div>
+</section>
+
+<!-- ===================== Q6 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Constraints — NOT NULL, UNIQUE, CHECK, DEFAULT, PK, FK (ON DELETE actions সহ)</h2>
+  <div class="say">
+    <p><b>Constraint</b> হলো database engine-এর enforce করা নিয়ম যা অবৈধ data ঢোকা আটকায় — application bug বা সরাসরি SQL-এও। <code>NOT NULL</code> (মান বাধ্যতামূলক), <code>UNIQUE</code> (duplicate নয়), <code>CHECK</code> (শর্ত, যেমন <code>price &gt;= 0</code>), <code>DEFAULT</code> (মান না দিলে ডিফল্ট), <code>PRIMARY KEY</code> (unique + not null), <code>FOREIGN KEY</code> (referential integrity)। FK-তে parent row delete/update হলে কী হবে তা নির্ধারণ করে <b>ON DELETE/UPDATE action</b>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>FK action</th><th>Parent delete হলে child-এর কী হয়</th><th>কখন</th></tr>
+    <tr><td><code>CASCADE</code></td><td>Child row-ও মুছে যায়</td><td>অবিচ্ছেদ্য অংশ (order → order_items)</td></tr>
+    <tr><td><code>SET NULL</code></td><td>FK column NULL হয় (column nullable হতে হবে)</td><td>ঐচ্ছিক সম্পর্ক (post.author → deleted user)</td></tr>
+    <tr><td><code>SET DEFAULT</code></td><td>Default মান বসে</td><td>বিরল</td></tr>
+    <tr><td><code>RESTRICT</code></td><td>Parent delete সাথে সাথে ব্যর্থ</td><td>আর্থিক/audit data সুরক্ষা</td></tr>
+    <tr><td><code>NO ACTION</code> (default)</td><td>ব্যর্থ — তবে check statement-শেষে (deferred হতে পারে); RESTRICT-এ immediate</td><td>default আচরণ</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run>PRAGMA foreign_keys = ON;       -- SQLite-এ FK enforcement ডিফল্ট বন্ধ! এটা দিতেই হয়
+
+CREATE TABLE dept(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE emp(
+  id      INTEGER PRIMARY KEY,
+  name    TEXT    NOT NULL,
+  salary  INTEGER NOT NULL CHECK (salary > 0),
+  status  TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active','left')),
+  dept_id INTEGER REFERENCES dept(id) ON DELETE SET NULL
+);
+CREATE TABLE badge(                -- dept মুছলে badge-ও যাবে
+  id INTEGER PRIMARY KEY, dept_id INTEGER NOT NULL REFERENCES dept(id) ON DELETE CASCADE
+);
+
+INSERT INTO dept VALUES (1,'Eng'),(2,'Sales');
+INSERT INTO emp(name,salary,dept_id) VALUES ('Rahim',90000,1),('Mitu',52000,2);   -- status = default
+INSERT INTO badge VALUES (1,1),(2,2),(3,2);
+
+DELETE FROM dept WHERE id = 2;     -- Sales মুছলাম
+
+SELECT * FROM emp;                 -- Mitu-র dept_id = NULL (SET NULL)
+SELECT * FROM badge;               -- Sales-এর ২টি badge CASCADE-এ গেছে</code></pre>
+
+  <p>এবার constraint ভাঙলে কী হয় দেখুন — নিচের block-এ একটি করে statement uncomment করে Run করুন (প্রতিটি আলাদা error দেবে):</p>
+<pre><code class="language-sql" data-run>PRAGMA foreign_keys = ON;
+CREATE TABLE t(
+  id    INTEGER PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  age   INTEGER CHECK (age BETWEEN 0 AND 150)
+);
+INSERT INTO t VALUES (1,'a@x.com',30);
+-- নিচের লাইনগুলোর একটি করে চালিয়ে দেখুন (-- তুলে দিন):
+-- INSERT INTO t VALUES (2,'a@x.com',25);   -- UNIQUE constraint failed
+-- INSERT INTO t VALUES (3,NULL,25);        -- NOT NULL constraint failed
+-- INSERT INTO t VALUES (4,'b@x.com',-5);   -- CHECK constraint failed
+SELECT * FROM t;</code></pre>
+
+  <h3>Constraint কেন DB-তেই, শুধু application-এ নয়</h3>
+  <ul>
+    <li>একাধিক service/script/admin SQL — সবাই application validation পাস করে না।</li>
+    <li>Race condition: "email আছে কিনা দেখে insert" — দুই request একসাথে এলে duplicate। শুধু <code>UNIQUE</code> constraint এটি আটকায় (check-then-insert race)।</li>
+    <li>Django: <code>unique=True</code>, <code>Meta.constraints = [CheckConstraint(...), UniqueConstraint(...)]</code> — DB-স্তরের constraint migration-এ তৈরি হয়। <code>full_clean()</code>/serializer validation শুধু application স্তর।</li>
+  </ul>
+
+  <div class="trap">
+    <p><b>ON DELETE CASCADE-এর বিপদ:</b> একটি user delete → তার order → order_items → payments সব চলে যাওয়া (audit/আইনি data হারানো)। আর বিশাল cascade একটি long lock/transaction ঘটায়। আর্থিক data-তে <code>RESTRICT</code> + <b>soft delete</b> (<code>deleted_at</code>) বেশি নিরাপদ। Django-র <code>on_delete=CASCADE</code> আসলে <b>ORM-স্তরে</b> cascade করে (DB-র নয়, default-এ) — raw SQL delete-এ কাজ করবে না, তাই DB-স্তরে cascade চাইলে FK constraint নিজে <code>ON DELETE</code> সহ বানাতে হয় (বা সংশ্লিষ্ট version-এর feature দেখুন)।</p>
+  </div>
+
+  <div class="note">
+    <p>MySQL 8.0.16 আগে <code>CHECK</code> parse হতো কিন্তু ignore হতো; এখন enforce করে। SQLite-এ FK ডিফল্ট বন্ধ (<code>PRAGMA foreign_keys=ON</code> প্রতি connection-এ)। PostgreSQL/Oracle/SQL Server-এ <code>CHECK</code> ও FK সবসময় চালু।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Deferrable constraint কী? (PostgreSQL: <code>DEFERRABLE INITIALLY DEFERRED</code> — transaction-শেষে check; circular FK/swap-এ কাজে লাগে)</li>
+    <li>Constraint ছাড়া কি performance বাড়ে? (সামান্য, কিন্তু integrity বিসর্জন — সাধারণত খারাপ ব্যবসা)</li>
+    <li>Partial unique index কী? (<code>UNIQUE(email) WHERE deleted_at IS NULL</code> — soft delete-এর সাথে)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q7 ===================== -->
+<section class="qa" data-level="mid">
+  <h2>Data integrity ও data redundancy কী?</h2>
+  <div class="say">
+    <p><b>Data integrity</b> = data-র সঠিকতা, সংগতি ও নির্ভরযোগ্যতা সারা জীবনচক্রে। তিন প্রধান স্তর: <b>Entity integrity</b> (প্রতিটি row অনন্য ও PK NOT NULL), <b>Domain integrity</b> (column-এর মান বৈধ domain-এ — type, CHECK, NOT NULL, DEFAULT), <b>Referential integrity</b> (FK সবসময় বৈধ parent-কে নির্দেশ করে — "ঝুলন্ত" reference নেই)। সাথে <b>user-defined integrity</b> (business rule — trigger/CHECK)। <b>Data redundancy</b> = একই data একাধিক জায়গায় অপ্রয়োজনে সংরক্ষণ — storage অপচয় ও <b>anomaly</b> (insert/update/delete anomaly) সৃষ্টি করে।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Integrity</th><th>নিয়ম</th><th>কীভাবে enforce</th></tr>
+    <tr><td>Entity</td><td>PK unique ও non-null</td><td><code>PRIMARY KEY</code></td></tr>
+    <tr><td>Domain</td><td>মান নির্দিষ্ট range/type/format-এ</td><td>Data type, <code>CHECK</code>, <code>NOT NULL</code>, <code>DEFAULT</code>, enum</td></tr>
+    <tr><td>Referential</td><td>FK → বিদ্যমান PK বা NULL</td><td><code>FOREIGN KEY ... ON DELETE ...</code></td></tr>
+    <tr><td>User-defined / business</td><td>"discount ≤ ৫০%", "balance ≥ 0"</td><td>CHECK, trigger, application + transaction</td></tr>
+  </table></div>
+
+  <h3>Redundancy ও anomaly — একটি উদাহরণ</h3>
+  <p>একটি table <code>orders(order_id, customer_name, customer_city, item)</code>-এ গ্রাহক "Anika, Dhaka" ১০০ order-এ ১০০ বার লেখা:</p>
+  <ul>
+    <li><b>Update anomaly:</b> Anika-র শহর বদলালে ১০০ row বদলাতে হবে; একটি বাদ পড়লে data অসংগত।</li>
+    <li><b>Insert anomaly:</b> order ছাড়া নতুন গ্রাহক সংরক্ষণ করা যায় না।</li>
+    <li><b>Delete anomaly:</b> শেষ order মুছলে গ্রাহকের তথ্যও হারায়।</li>
+  </ul>
+  <p>সমাধান: <b>normalization</b> — গ্রাহক আলাদা table, order-এ <code>customer_id</code> FK (দেখুন <a href="db-design.html">Database Design</a>)।</p>
+
+  <div class="why">
+    <p>Redundancy সবসময় খারাপ নয় — <b>নিয়ন্ত্রিত redundancy</b> (denormalization, cache, summary column <code>orders.total</code>, materialized view) পড়ার performance বাড়ায়। শর্ত: এর সংগতি বজায় রাখার স্পষ্ট পদ্ধতি (trigger, application-level transaction, refresh job) থাকতে হবে। Backup/replication-ও "ইচ্ছাকৃত redundancy" — availability-র জন্য।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Integrity মানে শুধু FK" — না। আর "application-এ validate করেছি, DB constraint দরকার নেই" senior interview-এ red flag: concurrent request ও অন্য client-এর কথা ভাবা হয়নি।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Data integrity বনাম data security? (integrity = সঠিকতা; security = অননুমোদিত access রোধ)</li>
+    <li>Orphan row কী ও কীভাবে খুঁজবেন? (<code>LEFT JOIN … WHERE parent.id IS NULL</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q8 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>View কী? (Updatable view, Materialized view)</h2>
+  <div class="say">
+    <p><b>View</b> হলো একটি <b>saved SELECT query</b> যা virtual table-এর মতো আচরণ করে — নিজে data সংরক্ষণ করে না, প্রতিবার query চললে underlying table থেকে data আনে। ব্যবহার: জটিল query সহজ করা, <b>security</b> (সংবেদনশীল column/row লুকানো), abstraction (schema বদলালেও পুরনো interface রাখা)। <b>Materialized view</b> query-র ফলাফল <b>physically সংরক্ষণ</b> করে; তাই দ্রুত read, কিন্তু stale হতে পারে — <code>REFRESH</code> করতে হয়।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- সাধারণ view: HR-কে salary না দেখিয়ে কর্মচারীর তথ্য
+CREATE VIEW v_staff AS
+  SELECT e.id, e.name, d.name AS dept
+  FROM employees e LEFT JOIN departments d ON d.id = e.dept_id;
+
+SELECT * FROM v_staff ORDER BY id;
+
+-- view-র উপর আবার query (view = table-এর মতো)
+SELECT dept, COUNT(*) AS headcount FROM v_staff GROUP BY dept ORDER BY headcount DESC;
+
+-- underlying data বদলালে view-তে সাথে সাথে প্রতিফলন (data নেই, query আছে)
+UPDATE employees SET name = 'Rahim Uddin' WHERE id = 1;
+SELECT id, name FROM v_staff WHERE id = 1;</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>View</th><th>Materialized view</th></tr>
+    <tr><td>Data সংরক্ষণ</td><td>না (শুধু query definition)</td><td>হ্যাঁ (snapshot)</td></tr>
+    <tr><td>Freshness</td><td>সবসময় তাজা</td><td>Refresh না করলে stale</td></tr>
+    <tr><td>Read speed</td><td>Underlying query-র সমান</td><td>দ্রুত (precomputed, index দেওয়া যায়)</td></tr>
+    <tr><td>Storage</td><td>প্রায় শূন্য</td><td>বাড়তি storage</td></tr>
+    <tr><td>Refresh</td><td>দরকার নেই</td><td><code>REFRESH MATERIALIZED VIEW [CONCURRENTLY]</code> (PostgreSQL), Oracle fast refresh; MySQL ও SQLite-এ নেই (table + job দিয়ে অনুকরণ)</td></tr>
+    <tr><td>Use-case</td><td>Abstraction, security, সরল query</td><td>ব্যয়বহুল aggregation/report, dashboard</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL materialized view
+CREATE MATERIALIZED VIEW daily_sales AS
+  SELECT date_trunc('day', created) AS day, SUM(amount) AS total
+  FROM orders GROUP BY 1;
+CREATE UNIQUE INDEX ON daily_sales(day);                 -- CONCURRENTLY refresh-এর শর্ত
+REFRESH MATERIALIZED VIEW CONCURRENTLY daily_sales;      -- reader block না করে refresh</code></pre>
+
+  <h3>Updatable view</h3>
+  <ul>
+    <li>সরল view (একটি table, aggregate/DISTINCT/GROUP BY/UNION ছাড়া) সাধারণত <b>updatable</b> — view-তে INSERT/UPDATE/DELETE underlying table-এ যায়। <code>WITH CHECK OPTION</code> দিলে view-র WHERE শর্ত ভাঙে এমন update আটকায়।</li>
+    <li>Join/aggregate view সাধারণত read-only; PostgreSQL-এ <code>INSTEAD OF</code> trigger দিয়ে আচরণ define করা যায়।</li>
+  </ul>
+
+  <div class="warn">
+    <p>View performance জাদু নয়: <code>SELECT * FROM v</code> আসলে অন্তর্নিহিত query-কে inline করে চালায় (optimizer সাধারণত view "merge" করে)। জটিল view-র উপর view-র উপর view নাম্বার বাড়ালে plan জটিল ও ধীর। Security view-ও সাবধানে — PostgreSQL-এ <code>security_barrier</code> ছাড়া leaky function দিয়ে লুকানো row ফাঁস হতে পারে।</p>
+  </div>
+
+  <div class="trap">
+    <p>"View data store করে" — ভুল (শুধু materialized view করে)। আর "view দিয়ে query দ্রুত হয়" — না; দ্রুত হয় materialized view/index দিয়ে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django-তে view ব্যবহার? (unmanaged model <code>managed=False</code>, <code>RunSQL</code> migration)</li>
+    <li>Materialized view-র refresh কখন? (cron/Celery beat, event-driven, trigger-এ ব্যয়বহুল)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q9 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Stored Procedure কী? Function-এর সাথে পার্থক্য কী?</h2>
+  <div class="say">
+    <p><b>Stored procedure</b> হলো database-এ সংরক্ষিত, নামযুক্ত, precompiled SQL/procedural code-এর block, যা <code>CALL</code> দিয়ে চালানো হয় — parameter নেয়, একাধিক statement, control flow (IF/LOOP), <b>transaction control (COMMIT/ROLLBACK)</b> চালাতে পারে। <b>Function</b> সাধারণত একটি value (বা table) ফেরত দেয় এবং <code>SELECT</code>/<code>WHERE</code>-এর ভেতরে expression হিসেবে ব্যবহার করা যায়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Stored Procedure</th><th>Function (UDF)</th></tr>
+    <tr><td>ডাকা হয়</td><td><code>CALL proc(...)</code> / <code>EXEC</code></td><td>Query-র ভেতরে: <code>SELECT fn(x)</code></td></tr>
+    <tr><td>Return</td><td>ঐচ্ছিক; OUT parameter / result set</td><td>বাধ্যতামূলক scalar বা table</td></tr>
+    <tr><td>Transaction control</td><td>COMMIT/ROLLBACK করা যায় (PostgreSQL 11+ procedure)</td><td>সাধারণত নয়</td></tr>
+    <tr><td>Side effect (DML)</td><td>স্বাভাবিক</td><td>SQL Server-এ সীমিত; PostgreSQL-এ volatile function করতে পারে</td></tr>
+    <tr><td>Query-তে ব্যবহার</td><td>না</td><td>হ্যাঁ</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL (PL/pgSQL)
+CREATE OR REPLACE PROCEDURE transfer(src INT, dst INT, amt NUMERIC)
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE accounts SET balance = balance - amt WHERE id = src AND balance >= amt;
+  IF NOT FOUND THEN RAISE EXCEPTION 'insufficient funds'; END IF;
+  UPDATE accounts SET balance = balance + amt WHERE id = dst;
+  COMMIT;
+END $$;
+CALL transfer(1, 2, 500);
+
+-- Function: query-র ভেতরে ব্যবহারযোগ্য
+CREATE FUNCTION vat(price NUMERIC) RETURNS NUMERIC AS $$ SELECT price * 0.15 $$ LANGUAGE sql IMMUTABLE;
+SELECT name, price, vat(price) FROM products;</code></pre>
+<pre><code class="language-sql">-- MySQL
+DELIMITER //
+CREATE PROCEDURE raise_salary(IN dept INT, IN pct DECIMAL(5,2))
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;   -- exception handling
+  START TRANSACTION;
+  UPDATE employees SET salary = salary * (1 + pct/100) WHERE dept_id = dept;
+  COMMIT;
+END //
+DELIMITER ;
+CALL raise_salary(1, 10);
+
+-- SQL Server (T-SQL): BEGIN TRY ... END TRY BEGIN CATCH ... THROW; END CATCH</code></pre>
+
+  <div class="note">
+    <p>SQLite-এ stored procedure/function (SQL-এ লেখা) নেই — application code বা host-language function register করতে হয়। তাই এই অংশ static। Dialect-ভেদে syntax বহুলাংশে আলাদা (PL/pgSQL, T-SQL, PL/SQL, MySQL routine)।</p>
+  </div>
+
+  <h3>সুবিধা ও অসুবিধা (senior দৃষ্টিতে)</h3>
+  <ul>
+    <li><b>সুবিধা:</b> network round-trip কম (বহু statement এক call-এ), execution plan reuse, নিরাপত্তা (application-কে table না দিয়ে শুধু <code>EXECUTE</code> অধিকার), নিয়ম এক জায়গায়, SQL injection কম (parameterized)।</li>
+    <li><b>অসুবিধা:</b> business logic DB-তে ঢুকলে <b>version control, test, CI/CD, code review, debugging কঠিন</b>; vendor lock-in; DB-র CPU (scale করা সবচেয়ে কঠিন স্তর) ব্যবহার; migration জটিল; দলের দক্ষতা প্রশ্ন।</li>
+    <li>আধুনিক ORM-কেন্দ্রিক Python প্রকল্পে সাধারণত business logic application-এ; procedure ব্যবহার হয় ব্যাচ ডেটা কাজ, reporting, legacy বা কঠোর নিরাপত্তা সীমার জন্য।</li>
+    <li><b>Debug:</b> <code>RAISE NOTICE</code>/<code>PRINT</code>, log table, PL/pgSQL debugger, ছোট ছোট অংশ আলাদা করে test, transaction-এ চালিয়ে ROLLBACK।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Stored procedure সবসময় দ্রুত" — আধুনিক DB-তে parameterized query-ও plan cache করে; পার্থক্য বহুক্ষেত্রে ছোট। দ্রুত হয় round-trip কমলে। আর function-কে <code>WHERE</code> column-এর উপর (<code>WHERE vat(price) &gt; 5</code>) চালালে index কাজ করে না (non-sargable) — functional index দরকার।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Python থেকে procedure ডাকা? (<code>cursor.callproc</code>, Django <code>connection.cursor().execute("CALL ...")</code>)</li>
+    <li>Function-এ <code>IMMUTABLE/STABLE/VOLATILE</code> কী? (optimizer-কে hint, index/caching-এ প্রভাব)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q10 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Trigger কী? কখন ব্যবহার, কখন misuse?</h2>
+  <div class="say">
+    <p><b>Trigger</b> হলো এমন database object যা কোনো table-এ <code>INSERT/UPDATE/DELETE</code> ঘটলে স্বয়ংক্রিয়ভাবে নির্দিষ্ট code চালায়। Timing: <code>BEFORE</code> (validate/modify আগে), <code>AFTER</code> (পরে), <code>INSTEAD OF</code> (view-এর জন্য)। Scope: row-level (<code>FOR EACH ROW</code>) বা statement-level। ভালো ব্যবহার: <b>audit log</b>, <code>updated_at</code> সংরক্ষণ, denormalized counter সংগতি, কঠিন integrity নিয়ম। Misuse: লুকানো business logic, chain/recursive trigger, ধীর bulk operation।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>CREATE TABLE account(id INTEGER PRIMARY KEY, owner TEXT, balance INTEGER NOT NULL CHECK (balance >= 0));
+CREATE TABLE audit_log(id INTEGER PRIMARY KEY, acc_id INTEGER, old_bal INTEGER, new_bal INTEGER, at TEXT DEFAULT CURRENT_TIMESTAMP);
+
+-- AFTER UPDATE trigger: balance বদলালেই audit row (SQLite syntax)
+CREATE TRIGGER trg_balance_audit
+AFTER UPDATE OF balance ON account
+FOR EACH ROW
+WHEN OLD.balance <> NEW.balance
+BEGIN
+  INSERT INTO audit_log(acc_id, old_bal, new_bal) VALUES (OLD.id, OLD.balance, NEW.balance);
+END;
+
+INSERT INTO account VALUES (1,'Anika',1000),(2,'Bashir',500);
+UPDATE account SET balance = balance - 200 WHERE id = 1;
+UPDATE account SET balance = balance + 200 WHERE id = 2;
+UPDATE account SET owner = 'Bashir R.' WHERE id = 2;      -- balance বদলায়নি → trigger চলে না
+
+SELECT acc_id, old_bal, new_bal FROM audit_log;</code></pre>
+
+<pre><code class="language-sql">-- PostgreSQL: trigger = trigger function + CREATE TRIGGER
+CREATE FUNCTION set_updated_at() RETURNS trigger AS $$
+BEGIN NEW.updated_at := now(); RETURN NEW; END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_upd BEFORE UPDATE ON posts
+FOR EACH ROW EXECUTE FUNCTION set_updated_at();</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>ব্যবহার</th><th>Misuse / ঝুঁকি</th></tr>
+    <tr><td>Audit/history table</td><td>"ম্যাজিক" — developer জানে না কেন extra write হচ্ছে</td></tr>
+    <tr><td><code>updated_at</code>, slug normalize</td><td>Trigger chain: A→B→C, infinite recursion</td></tr>
+    <tr><td>Cross-table invariant (counter)</td><td>Bulk load/migration-এ প্রতি row-এ trigger → ধীর; অনেক সময় disable করে load করতে হয়</td></tr>
+    <tr><td>Soft-delete/INSTEAD OF view</td><td>Debug/test কঠিন, ORM bypass-এও চলে (ভালো-খারাপ দুটোই)</td></tr>
+    <tr><td>Row-level security enforcement</td><td>Lock contention/deadlock ঝুঁকি</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Trigger একই transaction-এর ভেতরে চলে — trigger fail করলে মূল statement rollback হয়। এটাই শক্তি (atomic audit) ও ঝুঁকি (trigger-এর bug মূল write আটকে দেয়, latency বাড়ে)। Django signals (<code>post_save</code>) আর DB trigger আলাদা — signals শুধু ORM <code>save()</code>-এ, <code>bulk_create/update()</code> বা raw SQL-এ চলে না; trigger সব path-এ চলে।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Trigger দিয়ে সব business logic করব" — ভুল। এটি debug/test/observability ধ্বংস করে। নিয়ম: trigger শুধু <b>নিরীহ, নির্ধারিত, দ্রুত</b> কাজে (audit, timestamp, integrity); বড় logic application বা queue-তে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>BEFORE বনাম AFTER trigger-এ <code>NEW</code> বদলানো? (BEFORE-এ NEW বদলালে সেই মানই লেখা হয়)</li>
+    <li>Statement-level বনাম row-level — bulk update-এ পার্থক্য?</li>
+    <li>Audit-এর বিকল্প? (CDC/logical decoding, <code>pgaudit</code>, event sourcing, <code>django-simple-history</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q11 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>DELETE vs TRUNCATE vs DROP — পার্থক্য কী?</h2>
+  <div class="say">
+    <p><b>DELETE</b> (DML) row-by-row মোছে — <code>WHERE</code> দেওয়া যায়, প্রতিটি row log হয়, trigger চলে, rollback করা যায়, table structure ও identity counter থাকে। <b>TRUNCATE</b> (DDL-সদৃশ) পুরো table-এর সব row <b>একসাথে</b> (page deallocate করে) মোছে — WHERE নেই, অনেক দ্রুত, কম log, সাধারণত identity reset, trigger (row-level) চলে না। <b>DROP</b> (DDL) table-ই (structure, data, index, constraint সহ) ধ্বংস করে।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>DELETE</th><th>TRUNCATE</th><th>DROP</th></tr>
+    <tr><td>ধরন</td><td>DML</td><td>DDL</td><td>DDL</td></tr>
+    <tr><td><code>WHERE</code></td><td>হ্যাঁ</td><td>না</td><td>না</td></tr>
+    <tr><td>কী মোছে</td><td>নির্বাচিত row</td><td>সব row (structure থাকে)</td><td>সম্পূর্ণ table</td></tr>
+    <tr><td>Speed</td><td>ধীর (row-by-row, প্রতিটি log)</td><td>দ্রুত (page deallocate, minimal log)</td><td>দ্রুত</td></tr>
+    <tr><td>Rollback</td><td>হ্যাঁ</td><td>PostgreSQL/SQL Server: হ্যাঁ (transaction-এর ভেতরে); MySQL/Oracle: না (implicit commit)</td><td>PostgreSQL: হ্যাঁ; MySQL/Oracle: না</td></tr>
+    <tr><td>Identity/auto-increment</td><td>reset হয় না</td><td>reset হয় (PostgreSQL: <code>RESTART IDENTITY</code> লাগে)</td><td>—</td></tr>
+    <tr><td>Row-level trigger</td><td>চলে</td><td>চলে না (statement trigger কিছু DB-তে)</td><td>চলে না</td></tr>
+    <tr><td>Locking</td><td>row lock (বেশি হলে escalation)</td><td>table-level exclusive lock (<code>ACCESS EXCLUSIVE</code>)</td><td>exclusive</td></tr>
+    <tr><td>FK দ্বারা refer হলে</td><td>FK নিয়ম অনুসারে</td><td>অনুমোদিত নয় (MySQL ব্যর্থ; PostgreSQL <code>CASCADE</code> লাগে)</td><td>FK থাকলে ব্যর্থ/<code>CASCADE</code></td></tr>
+    <tr><td>Space ফেরত</td><td>সাথে সাথে নয় (VACUUM/shrink লাগে)</td><td>তৎক্ষণাৎ</td><td>তৎক্ষণাৎ</td></tr>
+  </table></div>
+
+  <div class="widget" id="dtdw">
+    <p><b>DELETE / TRUNCATE / DROP Playground:</b> একটি ৫-row table-এ operation চালান। "Transaction-এ চালান" টিক দিলে ROLLBACK বাটনে ফল দেখুন (PostgreSQL/SQL Server আচরণ; MySQL-এ DDL rollback হয় না — checkbox নিচে বদলান)।</p>
+    <div class="row">
+      <button id="dtDel">DELETE WHERE id &gt; 3</button>
+      <button id="dtDelAll">DELETE (সব row)</button>
+      <button id="dtTrunc">TRUNCATE</button>
+      <button id="dtDrop">DROP</button>
+      <button id="dtIns">INSERT row</button>
+      <button id="dtReset">Reset</button>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="dtTx"> Transaction-এর ভেতরে চালান</label>
+      <label>DBMS
+        <select id="dtDb"><option value="pg">PostgreSQL / SQL Server (DDL transactional)</option><option value="my">MySQL / Oracle (DDL auto-commit)</option></select>
+      </label>
+      <button id="dtRb">ROLLBACK</button><button id="dtCm">COMMIT</button>
+    </div>
+    <div class="stage" id="dtStage"></div>
+    <div class="log" id="dtLog">একটি operation বেছে নিন…</div>
+  </div>
+
+<pre><code class="language-sql" data-run>-- SQLite: TRUNCATE নেই; DELETE FROM t (WHERE ছাড়া) "truncate optimization" পায়
+-- AUTOINCREMENT counter sqlite_sequence-এ থাকে — DELETE-এ reset হয় না
+CREATE TABLE log(id INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT);
+INSERT INTO log(msg) VALUES ('a'),('b'),('c'),('d');
+
+DELETE FROM log WHERE id > 2;           -- ২টি row গেল
+INSERT INTO log(msg) VALUES ('e');      -- id কত পাবে?
+SELECT * FROM log;                      -- id = 5 (counter এগিয়েই চলে)
+
+DELETE FROM log;                        -- সব row মুছলাম
+INSERT INTO log(msg) VALUES ('f');
+SELECT * FROM log;                      -- id = 6 (identity reset হয়নি)
+
+DELETE FROM log;                        -- আবার খালি করলাম
+DELETE FROM sqlite_sequence WHERE name = 'log';   -- manual reset (TRUNCATE RESTART IDENTITY-এর অনুকরণ)
+INSERT INTO log(msg) VALUES ('g');
+SELECT * FROM log;                      -- id = 1
+
+BEGIN; DROP TABLE log; ROLLBACK;        -- SQLite-এ DDL transactional → ফিরে এল
+SELECT count(*) AS rows_after_rollback FROM log;</code></pre>
+
+  <div class="warn">
+    <p><code>sqlite_sequence</code> reset করার আগে অবশ্যই table খালি করুন: <code>AUTOINCREMENT</code> নতুন id নেয় <code>max(counter, বিদ্যমান সর্বোচ্চ rowid) + 1</code> হিসেবে — তাই row থাকা অবস্থায় reset করলে কাজ হয় না, আর কাজ করলেও পুরনো row-র id-র সাথে সংঘর্ষের ঝুঁকি। আসল <code>TRUNCATE</code> সব row মোছা ও identity reset একসাথে, একটি atomic operation-এ করে।</p>
+  </div>
+
+  <div class="note">
+    <p><b>Dialect:</b> PostgreSQL <code>TRUNCATE TABLE t RESTART IDENTITY CASCADE;</code> (RESTART IDENTITY না দিলে sequence reset হয় না)। MySQL <code>TRUNCATE</code> সবসময় auto_increment reset + implicit commit। SQL Server <code>TRUNCATE</code> rollback করা যায়, FK-referenced table-এ চলে না। Oracle <code>TRUNCATE</code> rollback হয় না। বিশাল table-এর "অর্ধেক মুছুন" → <code>DELETE</code> ব্যাচে (<code>LIMIT 10000</code> লুপ) নাহলে long transaction/bloat; বা "রাখার" row নতুন table-এ কপি → rename → drop।</p>
+  </div>
+
+  <div class="trap">
+    <p>"TRUNCATE rollback হয় না" — DBMS-নির্ভর! PostgreSQL ও SQL Server-এ transaction-এর ভেতরে rollback হয়। সাবধান: Production-এ <code>DELETE FROM users</code> (WHERE ভুলে) → সব গেল; এজন্য <code>BEGIN;</code> আগে, row-count যাচাই, তারপর <code>COMMIT</code>; MySQL <code>--safe-updates</code>। আর "TRUNCATE = DDL তাই index ভাঙে" — না, index/structure থাকে, শুধু খালি হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Soft delete বনাম hard delete? (<code>deleted_at</code> + partial unique index; GDPR erasure-এ hard delete দরকার)</li>
+    <li>বড় table থেকে কোটি row মোছার নিরাপদ উপায়? (batch delete, partition drop — <code>DROP PARTITION</code> সবচেয়ে সস্তা, বা copy-swap)</li>
+    <li>DELETE-এর পরে disk space কেন কমে না? (MVCC dead tuple → VACUUM; InnoDB <code>OPTIMIZE TABLE</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q12 ===================== -->
+<section class="qa" data-level="mid">
+  <h2>Query, Subquery, Join ও Cursor — সংক্ষিপ্ত পরিচয়</h2>
+  <div class="say">
+    <p><b>Query</b> = database-কে করা অনুরোধ (সাধারণত <code>SELECT</code>)। <b>Subquery</b> = অন্য query-র ভেতরের query (<code>WHERE</code>/<code>FROM</code>/<code>SELECT</code>-এ)। <b>Join</b> = একাধিক table-এর row শর্ত অনুযায়ী জোড়া লাগানো (INNER, LEFT, RIGHT, FULL, CROSS, SELF)। <b>Cursor</b> = query-র ফলাফলের উপর row-by-row iterate করার server-side pointer — set-based SQL-এর বিপরীতে procedural।</p>
+  </div>
+
+<pre><code class="language-sql" data-run>-- Query: সরল
+SELECT name, salary FROM employees WHERE salary > 70000 ORDER BY salary DESC;
+
+-- Subquery: গড়ের চেয়ে বেশি বেতন
+SELECT name, salary FROM employees WHERE salary > (SELECT AVG(salary) FROM employees);
+
+-- Join: কর্মচারী + বিভাগ (বিভাগহীন Tania-ও দেখতে LEFT JOIN)
+SELECT e.name, COALESCE(d.name, '— নেই —') AS dept
+FROM employees e LEFT JOIN departments d ON d.id = e.dept_id
+ORDER BY e.id;</code></pre>
+  <p>এগুলোর গভীর ব্যাখ্যা, সব ধরনের JOIN, window function, CTE ও "second highest salary" — <a href="db-sql.html">SQL Queries (Basic → Advanced)</a> পেজে।</p>
+
+  <h3>Cursor</h3>
+  <ul>
+    <li><b>Cursor</b> একটি result set-কে row-by-row পড়তে দেয় (<code>DECLARE → OPEN → FETCH → CLOSE</code>)। Procedure-এর ভেতরে প্রতি row-এ আলাদা logic চালানোর দরকার হলে।</li>
+    <li><b>সমস্যা:</b> row-by-row ("RBAR — Row By Agonizing Row") সাধারণত set-based SQL-এর চেয়ে বহুগুণ ধীর। যেখানে একটি <code>UPDATE ... FROM</code>/window function দিয়ে হয়, সেখানে cursor এড়ান।</li>
+    <li><b>Server-side cursor (Python):</b> বিশাল result memory-তে না এনে stream করতে — psycopg named cursor, Django <code>queryset.iterator(chunk_size=2000)</code> (PgBouncer transaction mode-এ server-side cursor সমস্যা: <code>DISABLE_SERVER_SIDE_CURSORS</code>)।</li>
+  </ul>
+<pre><code class="language-sql">-- PL/pgSQL cursor (কদাচিৎ প্রয়োজন)
+DO $$
+DECLARE r RECORD; cur CURSOR FOR SELECT id, salary FROM employees;
+BEGIN
+  OPEN cur;
+  LOOP
+    FETCH cur INTO r; EXIT WHEN NOT FOUND;
+    -- প্রতি row-এ জটিল কাজ
+  END LOOP;
+  CLOSE cur;
+END $$;</code></pre>
+
+  <div class="trap">
+    <p>"Cursor সমস্যার সমাধান" — প্রায় সবসময় উল্টো; interviewer শুনতে চান আপনি "set-based thinking" করেন। Python <code>cursor.fetchall()</code>-এর <code>cursor</code> DB-API object — SQL cursor-এর client-side ধারণা, একই নয় (default driver সব row client-এ নামিয়ে আনে)।</p>
+  </div>
+</section>
+
+<!-- ===================== Q13 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>ACID, Index, Normalization, Transaction — এক নজরে (বিস্তারিত পরের পেজে)</h2>
+  <div class="say">
+    <p>এই চারটি fundamentals-এর "এক বাক্য" উত্তর মুখস্থ রাখুন; গভীরে যেতে লিংক অনুসরণ করুন।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>এক লাইনে</th><th>বিস্তারিত</th></tr>
+    <tr><td><b>Transaction</b></td><td>একাধিক operation-এর একক logical unit — সব সফল (COMMIT) নয়তো কোনোটাই নয় (ROLLBACK)</td><td><a href="db-transactions.html">Transactions ও Concurrency</a></td></tr>
+    <tr><td><b>Atomicity</b></td><td>All-or-nothing</td><td rowspan="4"><a href="db-transactions.html">ACID, Isolation level, Deadlock</a></td></tr>
+    <tr><td><b>Consistency</b></td><td>Transaction DB-কে এক বৈধ অবস্থা থেকে আরেক বৈধ অবস্থায় নেয় (constraint মানে)</td></tr>
+    <tr><td><b>Isolation</b></td><td>Concurrent transaction একে অপরের অসম্পূর্ণ কাজ দেখে না (level অনুযায়ী)</td></tr>
+    <tr><td><b>Durability</b></td><td>Commit হলে crash-এও থাকবে (WAL fsync)</td></tr>
+    <tr><td><b>Index</b></td><td>Column-এর উপর sorted/hashed data structure (সাধারণত B-Tree) যা full scan এড়িয়ে দ্রুত lookup দেয়; write ধীর ও storage বাড়ায়</td><td><a href="db-index-perf.html">Index ও Query Performance</a></td></tr>
+    <tr><td><b>Normalization</b></td><td>Redundancy ও anomaly কমাতে table ভাঙা (1NF → 2NF → 3NF → BCNF)</td><td><a href="db-design.html">Database Design</a></td></tr>
+    <tr><td><b>Denormalization</b></td><td>পড়ার গতির জন্য ইচ্ছাকৃত redundancy</td><td><a href="db-design.html">Database Design</a></td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run>-- Atomicity-র একটি ছোট নমুনা: দুটি update, মাঝে ব্যর্থ → ROLLBACK
+CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER CHECK (bal >= 0));
+INSERT INTO acct VALUES (1,100),(2,50);
+
+BEGIN;
+UPDATE acct SET bal = bal - 30 WHERE id = 1;
+UPDATE acct SET bal = bal + 30 WHERE id = 2;
+SELECT * FROM acct;            -- transaction-এর ভেতরে: 70, 80
+ROLLBACK;                      -- মত বদল!
+SELECT * FROM acct;            -- আবার 100, 50 — কিছুই ঘটেনি</code></pre>
+
+  <div class="trap">
+    <p>ACID-র "C" (Consistency) আর CAP theorem-এর "C" এক নয়! ACID-C = integrity constraint মানা; CAP-C = সব node একই data দেখে (linearizability)। এই গুলিয়ে ফেলা senior interview-এর ক্লাসিক ফাঁদ।</p>
+  </div>
+</section>
+
+<!-- ===================== Q14 ===================== -->
+<section class="qa" data-level="senior">
+  <h2>Miscellaneous: Partitioning, Sharding, Replication, Backup, Database Security</h2>
+  <div class="say">
+    <p>বড় scale-এর পাঁচটি ধারণা — সংজ্ঞা ও পার্থক্য পরিষ্কার রাখুন: <b>Partitioning</b> = এক DB instance-এর ভেতরে একটি বড় table logical ভাগে (range/list/hash); <b>Sharding</b> = data একাধিক আলাদা DB server-এ ভাগ (horizontal scaling); <b>Replication</b> = একই data-র কপি অন্য server-এ (availability + read scale); <b>Backup</b> = দুর্ঘটনা থেকে পুনরুদ্ধারের কপি; <b>Security</b> = access, encryption, audit।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধারণা</th><th>কী</th><th>কেন</th><th>ট্রেড-অফ</th></tr>
+    <tr><td><b>Partitioning</b></td><td>একটি table → একাধিক partition (একই server): range (তারিখ), list (দেশ), hash</td><td>Partition pruning দ্রুত query; পুরনো data <code>DROP PARTITION</code> দিয়ে সস্তায় মোছা; maintenance সহজ</td><td>Partition key ভুল হলে সুবিধা নেই; cross-partition query/unique constraint সীমা</td></tr>
+    <tr><td><b>Sharding</b></td><td>Data আলাদা server-এ shard key দিয়ে</td><td>Write ও storage horizontal scale</td><td>Cross-shard join/transaction কঠিন, rebalancing, hot shard, অপারেশনাল জটিলতা — শেষ উপায়</td></tr>
+    <tr><td><b>Replication</b></td><td>Primary → replica (sync/async; physical/logical)</td><td>HA, failover, read scaling, backup source</td><td>Async lag → stale read; sync → write latency; split-brain ঝুঁকি</td></tr>
+    <tr><td><b>Backup</b></td><td>Logical (<code>pg_dump</code>), physical (base backup), incremental, PITR (WAL archive)</td><td>Disaster/human error recovery</td><td>Restore test না করা backup = backup নয়; RPO/RTO নির্ধারণ</td></tr>
+    <tr><td><b>Security</b></td><td>Least privilege role, TLS, encryption at rest, parameterized query, audit, network isolation, secret rotation</td><td>Data breach প্রতিরোধ</td><td>—</td></tr>
+  </table></div>
+
+  <h3>Replication-এর ধরন</h3>
+  <ul>
+    <li><b>Primary-replica (leader-follower):</b> সবচেয়ে সাধারণ; write primary-তে, read replica-তেও।</li>
+    <li><b>Synchronous বনাম asynchronous:</b> sync = replica-র নিশ্চিতকরণ পর্যন্ত commit অপেক্ষা (data loss নেই, latency বেশি); async = দ্রুত কিন্তু failover-এ সামান্য data হারাতে পারে।</li>
+    <li><b>Multi-primary:</b> একাধিক write node — conflict resolution জটিল।</li>
+    <li><b>Physical (streaming WAL) বনাম logical (table-level, ভিন্ন version/DB):</b> logical replication CDC ও migration-এ ব্যবহার।</li>
+  </ul>
+
+  <h3>Database security checklist</h3>
+  <ul>
+    <li><b>Least privilege:</b> app user-কে শুধু দরকারি table/operation; migration user আলাদা; <code>superuser</code> কখনো app-এ নয়।</li>
+    <li><b>Network:</b> private subnet, firewall/security group, শুধু app server থেকে access; DB public IP নয়।</li>
+    <li><b>Encryption:</b> in transit (TLS), at rest (disk/TDE), সংবেদনশীল column application-level encryption।</li>
+    <li><b>SQL injection:</b> parameterized query/ORM; dynamic identifier allowlist।</li>
+    <li><b>Passwords:</b> hash (Argon2/bcrypt) — plain/MD5 নয়। Secret manager, rotation।</li>
+    <li><b>Audit & backup:</b> query/DDL audit log, encrypted backup, restore drill, row-level security (PostgreSQL RLS) multi-tenant-এ।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Replication = backup" — না। ভুলে <code>DROP TABLE</code> বা <code>DELETE</code> চালালে সেটাও replica-য় সাথে সাথে প্রতিলিপি হয়। Backup + PITR আলাদা প্রয়োজন। আর "partitioning আর sharding একই" — partition এক server-এ, shard বহু server-এ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>RPO ও RTO কী? (Recovery Point/Time Objective — কতটা data হারানো সহনীয়, কত দ্রুত ফেরা)</li>
+    <li>Shard key কীভাবে বাছবেন? (high cardinality, অনুমানযোগ্য access pattern, hot-spot এড়ানো; consistent hashing)</li>
+    <li>Replica lag-এ read-your-writes কীভাবে নিশ্চিত করবেন?</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) Production-এ ভুল করে <code>DELETE FROM orders;</code> (WHERE ছাড়া) চালিয়ে ফেললেন, auto-commit চালু। PostgreSQL-এ সবচেয়ে ভালো পরবর্তী পদক্ষেপ?</p>
+  <ul>
+    <li><code>ROLLBACK;</code> চালানো</li>
+    <li data-correct>Point-in-time recovery / backup থেকে restore (auto-commit-এ commit হয়ে গেছে), ভবিষ্যতে <code>BEGIN</code> + যাচাই</li>
+    <li>VACUUM চালালে row ফিরবে</li>
+    <li>TRUNCATE চালালে আগের অবস্থা ফিরবে</li>
+  </ul>
+  <div class="explain">Auto-commit-এ প্রতিটি statement আলাদা transaction — commit-এর পর ROLLBACK কাজ করে না। PITR/backup, বা replica (যদি delay-যুক্ত থাকে) থেকে উদ্ধার। প্রতিরোধ: manual transaction, <code>SELECT count</code> আগে, role-based restriction।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) SQLite-এ <code>ON DELETE CASCADE</code> দিয়ে FK বানালেন, parent delete করলেন, কিন্তু child row রয়ে গেল। কারণ?</p>
+  <ul>
+    <li>SQLite CASCADE সমর্থন করে না</li>
+    <li data-correct>SQLite-এ FK enforcement ডিফল্ট বন্ধ; প্রতি connection-এ <code>PRAGMA foreign_keys = ON</code> দিতে হয়</li>
+    <li>CASCADE শুধু UPDATE-এ কাজ করে</li>
+    <li>Child table-এ index নেই</li>
+  </ul>
+  <div class="explain">Backward compatibility-র জন্য SQLite FK-কে ডিফল্টে বন্ধ রাখে। Django SQLite backend নিজে connection-এ ON করে দেয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>users.email</code>-এ <code>UNIQUE</code> আছে। দুটি row-তে <code>email = NULL</code> insert করলে (PostgreSQL)?</p>
+  <ul>
+    <li>দ্বিতীয়টি UNIQUE violation দেয়</li>
+    <li data-correct>দুটোই সফল — NULL "অজানা", তাই একে অপরের সমান ধরা হয় না (SQL Server ব্যতিক্রম: একটিই NULL; PG 15+ <code>NULLS NOT DISTINCT</code>)</li>
+    <li>NOT NULL না থাকায় error</li>
+    <li>দুটোই NULL হওয়ায় reject</li>
+  </ul>
+  <div class="explain">Three-valued logic: <code>NULL = NULL</code> UNKNOWN। UNIQUE শুধু নিশ্চিত duplicate আটকায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) Dashboard-এ ভারী aggregation query প্রতি পেজ-লোডে ৫ সেকেন্ড নিচ্ছে; ডেটা ১৫ মিনিট পুরনো হলেও চলবে। সেরা সমাধান?</p>
+  <ul>
+    <li>সাধারণ view বানানো — view query দ্রুত করে</li>
+    <li data-correct>Materialized view (বা summary table) + নির্ধারিত REFRESH (CONCURRENTLY), index সহ</li>
+    <li>TRUNCATE করে নতুন table</li>
+    <li>Cursor দিয়ে row-by-row হিসাব</li>
+  </ul>
+  <div class="explain">সাধারণ view শুধু query inline করে — গতি একই। Materialized view precomputed result সংরক্ষণ করে; stale-ness গ্রহণযোগ্য হলে আদর্শ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) নিচের কোনটি DDL?</p>
+  <ul>
+    <li><code>UPDATE</code></li>
+    <li><code>GRANT</code></li>
+    <li data-correct><code>TRUNCATE</code></li>
+    <li><code>ROLLBACK</code></li>
+  </ul>
+  <div class="explain">UPDATE = DML, GRANT = DCL, ROLLBACK = TCL। TRUNCATE সাধারণত DDL হিসেবে শ্রেণিবদ্ধ (যদিও data মোছে) — তাই MySQL/Oracle-এ implicit commit।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) আপনার Django app-এ user delete-এ order-ও যেন না হারায় (audit দরকার)। FK কীভাবে সাজাবেন?</p>
+  <ul>
+    <li><code>on_delete=CASCADE</code></li>
+    <li data-correct><code>PROTECT</code>/<code>RESTRICT</code> + user-এ soft delete (<code>is_active=False</code>/<code>deleted_at</code>)</li>
+    <li>FK তুলে দেওয়া</li>
+    <li>TRUNCATE ব্যবহার</li>
+  </ul>
+  <div class="explain">আর্থিক/আইনি রেকর্ড cascade-এ হারানো বিপজ্জনক। Soft delete + restrict রেকর্ড রাখে; GDPR-এর জন্য আলাদা anonymization প্রক্রিয়া।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Database vs DBMS vs RDBMS?</div><div class="b">Database = data সংগ্রহ; DBMS = সেটি manage করার software; RDBMS = table + key + SQL + ACID-ভিত্তিক DBMS।</div></div>
+  <div class="fcard"><div class="f">DDL / DML / DQL / DCL / TCL?</div><div class="b">Structure (CREATE, ALTER, DROP, TRUNCATE) / Data (INSERT, UPDATE, DELETE) / Query (SELECT) / Permission (GRANT, REVOKE) / Transaction (COMMIT, ROLLBACK, SAVEPOINT)।</div></div>
+  <div class="fcard"><div class="f">Candidate key?</div><div class="b">Minimal unique column-সেট; এদের একটি PK, বাকিগুলো alternate (UNIQUE)।</div></div>
+  <div class="fcard"><div class="f">Surrogate বনাম natural key?</div><div class="b">Surrogate = কৃত্রিম id (stable, ছোট); natural = business data (email)। Default: surrogate PK + natural-এ UNIQUE।</div></div>
+  <div class="fcard"><div class="f">ON DELETE actions?</div><div class="b">CASCADE (child মোছে), SET NULL, SET DEFAULT, RESTRICT/NO ACTION (delete আটকায়)।</div></div>
+  <div class="fcard"><div class="f">তিন ধরনের data integrity?</div><div class="b">Entity (PK), Domain (type/CHECK/NOT NULL), Referential (FK)।</div></div>
+  <div class="fcard"><div class="f">View vs Materialized view?</div><div class="b">View = saved query (data নেই); Materialized = result সংরক্ষিত, refresh লাগে, দ্রুত read।</div></div>
+  <div class="fcard"><div class="f">Procedure vs Function?</div><div class="b">Procedure: CALL, transaction control, ঐচ্ছিক return। Function: value ফেরত, query-তে expression হিসেবে।</div></div>
+  <div class="fcard"><div class="f">Trigger কখন নয়?</div><div class="b">লুকানো business logic, chain/recursion, bulk load-এ ধীর। ব্যবহার: audit, updated_at, ছোট integrity।</div></div>
+  <div class="fcard"><div class="f">DELETE vs TRUNCATE vs DROP?</div><div class="b">DELETE: row, WHERE, log, rollback। TRUNCATE: সব row, দ্রুত, identity reset। DROP: table-ই শেষ।</div></div>
+  <div class="fcard"><div class="f">Cursor কেন এড়াবেন?</div><div class="b">Row-by-row (RBAR) ধীর; set-based SQL/window function ভালো।</div></div>
+  <div class="fcard"><div class="f">Partitioning vs Sharding?</div><div class="b">Partitioning = এক server-এ table ভাগ; sharding = বহু server-এ data ভাগ।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Database = data; DBMS = manager software; RDBMS = table + relation + SQL + ACID। File system-এর তুলনায় integrity, concurrency, recovery, query power।</li>
+  <li>SQL ৫ ভাগ: <b>DDL</b> (structure) · <b>DML</b> (data) · <b>DQL</b> (SELECT) · <b>DCL</b> (GRANT/REVOKE) · <b>TCL</b> (COMMIT/ROLLBACK)।</li>
+  <li>DB-র ধরন: relational, document, KV, wide-column, graph, time-series, in-memory, vector। Default = PostgreSQL; polyglot persistence বাস্তব।</li>
+  <li>Keys: super ⊃ candidate ⊃ primary; alternate = UNIQUE; composite = একাধিক column; FK = referential integrity; surrogate PK + natural UNIQUE।</li>
+  <li>Schema = (১) logical নকশা, (২) namespace। MySQL-এ schema = database।</li>
+  <li>Constraints DB-তেই রাখুন (race condition!): NOT NULL, UNIQUE, CHECK, DEFAULT, PK, FK। <code>CASCADE</code> সাবধান; আর্থিক data-এ RESTRICT + soft delete।</li>
+  <li>Integrity: entity / domain / referential (+ business)। Redundancy → anomaly (insert/update/delete) → normalization।</li>
+  <li>View = saved query; materialized view = stored result + REFRESH। Updatable: সরল view + <code>WITH CHECK OPTION</code>।</li>
+  <li>Procedure (CALL, transaction control) vs Function (value, SELECT-এ)। Logic DB-তে = test/debug/lock-in খরচ।</li>
+  <li>Trigger: audit/timestamp ঠিক; লুকানো logic, chain, bulk-এ ধীর — misuse।</li>
+  <li><b>DELETE</b> (DML, WHERE, rollback) · <b>TRUNCATE</b> (সব row, দ্রুত, identity reset, DBMS-ভেদে rollback) · <b>DROP</b> (table শেষ)।</li>
+  <li>Cursor = RBAR; set-based preferred। Replication ≠ backup; partition ≠ shard।</li>
+  <li>পরের পেজ: <a href="db-sql.html">SQL Queries</a> · <a href="db-design.html">Database Design</a> · <a href="db-index-perf.html">Index ও Performance</a> · <a href="db-transactions.html">Transactions</a>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+
+  /* ---------- SQL Category Classifier ---------- */
+  var Q = [
+    ["CREATE TABLE users (id INT PRIMARY KEY);","DDL","Table structure তৈরি = Data Definition।"],
+    ["INSERT INTO users VALUES (1);","DML","Row যোগ = Data Manipulation।"],
+    ["SELECT * FROM users WHERE id = 1;","DQL","শুধু data পড়া = Query (কেউ কেউ DML-এর অংশ ধরে)।"],
+    ["GRANT SELECT ON users TO analyst;","DCL","Permission দেওয়া = Data Control।"],
+    ["ROLLBACK;","TCL","Transaction undo = Transaction Control।"],
+    ["TRUNCATE TABLE logs;","DDL","Data মোছে কিন্তু DDL হিসেবে শ্রেণিবদ্ধ — তাই MySQL/Oracle-এ implicit commit।"],
+    ["ALTER TABLE users ADD COLUMN age INT;","DDL","Structure বদল = DDL।"],
+    ["UPDATE users SET age = 30 WHERE id = 1;","DML","Row পরিবর্তন = DML।"],
+    ["SAVEPOINT before_bulk;","TCL","Transaction-এর ভেতরে checkpoint = TCL।"],
+    ["REVOKE INSERT ON users FROM intern;","DCL","Permission তুলে নেওয়া = DCL।"],
+    ["DROP INDEX idx_email;","DDL","Schema object ধ্বংস = DDL।"],
+    ["DELETE FROM users WHERE id = 9;","DML","Row মোছা = DML।"]
+  ];
+  var order = [], qi = 0, score = 0, answered = 0, locked = false;
+  function shuffle(){ order = Q.map(function(_,i){return i;}); for(var i=order.length-1;i>0;i--){ var j=(i*7+3)%(i+1); var t=order[i]; order[i]=order[j]; order[j]=t; } order = order.slice(0,10); }
+  var cats = ["DDL","DML","DQL","DCL","TCL"];
+  function showQ(){
+    locked = false;
+    if(qi>=order.length){
+      document.getElementById("clsQ").textContent = "শেষ! চূড়ান্ত স্কোর: "+score+" / "+order.length;
+      document.getElementById("clsBtns").innerHTML = "";
+      document.getElementById("clsLog").textContent = score>=9 ? "চমৎকার — SQL taxonomy আপনার আয়ত্তে।" : "TRUNCATE (DDL) আর SELECT (DQL) নিয়ে আবার ভাবুন।";
+      return;
+    }
+    var q = Q[order[qi]];
+    document.getElementById("clsQ").textContent = (qi+1)+"/"+order.length+"  "+q[0];
+    document.getElementById("clsBtns").innerHTML = cats.map(function(c){return '<button data-c="'+c+'">'+c+'</button>';}).join("");
+    Array.prototype.forEach.call(document.getElementById("clsBtns").children, function(b){
+      b.onclick = function(){
+        if(locked) return; locked = true; answered++;
+        var ok = b.getAttribute("data-c")===q[1];
+        if(ok) score++;
+        b.className = ok ? "primary" : "";
+        document.getElementById("clsScore").textContent = "স্কোর "+score+"/"+answered;
+        document.getElementById("clsLog").textContent = (ok?"✅ সঠিক — ":"❌ সঠিক উত্তর "+q[1]+" — ")+q[2];
+      };
+    });
+  }
+  function start(){ shuffle(); qi=0; score=0; answered=0; document.getElementById("clsScore").textContent="স্কোর 0/0"; document.getElementById("clsLog").textContent="একটি উত্তর বেছে নিন…"; showQ(); }
+  document.getElementById("clsNext").onclick = function(){ if(qi<order.length){ qi++; showQ(); } };
+  document.getElementById("clsRestart").onclick = start;
+  start();
+
+  /* ---------- DELETE / TRUNCATE / DROP Playground ---------- */
+  var base = [{id:1,n:"A"},{id:2,n:"B"},{id:3,n:"C"},{id:4,n:"D"},{id:5,n:"E"}];
+  var T = {exists:true, rows:base.slice(), next:6};
+  var snap = null;            // transaction snapshot
+  var committedDDL = false;
+  function clone(o){ return JSON.parse(JSON.stringify(o)); }
+  function inTx(){ return document.getElementById("dtTx").checked; }
+  function db(){ return document.getElementById("dtDb").value; }
+  function begin(){ if(inTx() && !snap){ snap = clone(T); } }
+  function draw(msg){
+    var st = document.getElementById("dtStage");
+    if(!T.exists){ st.innerHTML = '<span class="pill r">table নেই (DROP হয়েছে) — structure, index, constraint সব গেছে</span>'; }
+    else {
+      st.innerHTML = '<div style="margin-bottom:6px"><span class="pill b">rows: '+T.rows.length+'</span> <span class="pill">next id: '+T.next+'</span> '+(snap?'<span class="pill y">transaction open</span>':'<span class="pill g">auto-commit</span>')+'</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap">'+ (T.rows.map(function(r){return '<span class="pill">'+r.id+':'+esc(r.n)+'</span>';}).join("") || '<i style="color:var(--ink-3)">খালি table (structure আছে)</i>') + '</div>';
+    }
+    if(msg) document.getElementById("dtLog").textContent = msg;
+  }
+  function ddlCommits(){ // MySQL/Oracle: DDL implicit commit → খোলা transaction শেষ
+    if(db()==="my" && snap){ snap = null; return " (⚠ DDL implicit commit করল — আগের pending কাজসহ transaction শেষ, rollback আর সম্ভব নয়)"; }
+    return "";
+  }
+  document.getElementById("dtDel").onclick = function(){
+    if(!T.exists) return draw("table নেই।");
+    begin(); var n=T.rows.length; T.rows = T.rows.filter(function(r){return r.id<=3;});
+    draw("DELETE ... WHERE id > 3 → "+(n-T.rows.length)+" row গেল। Identity counter ("+T.next+") একই থাকে; row-by-row log; trigger চলত।");
+  };
+  document.getElementById("dtDelAll").onclick = function(){
+    if(!T.exists) return draw("table নেই।");
+    begin(); var n=T.rows.length; T.rows = [];
+    draw("DELETE (সব) → "+n+" row গেল। Identity counter এখনও "+T.next+" — পরের INSERT "+T.next+" পাবে।");
+  };
+  document.getElementById("dtTrunc").onclick = function(){
+    if(!T.exists) return draw("table নেই।");
+    var warn = ddlCommits(); if(db()==="pg") begin();
+    T.rows = []; T.next = 1;
+    draw("TRUNCATE → সব row গেল, identity reset (next id = 1), page deallocate (দ্রুত), WHERE নেই।"+warn+(db()==="pg"&&snap?" PostgreSQL/SQL Server-এ transaction-এর ভেতরে হলে ROLLBACK কাজ করবে।":""));
+  };
+  document.getElementById("dtDrop").onclick = function(){
+    if(!T.exists) return draw("table আগেই নেই।");
+    var warn = ddlCommits(); if(db()==="pg") begin();
+    T.exists = false; T.rows = [];
+    draw("DROP → table-ই শেষ।"+warn+(db()==="pg"&&snap?" Transaction-এর ভেতরে হলে ROLLBACK-এ ফিরে আসবে।":""));
+  };
+  document.getElementById("dtIns").onclick = function(){
+    if(!T.exists) return draw("table নেই — INSERT ব্যর্থ।");
+    begin(); T.rows.push({id:T.next, n:String.fromCharCode(64+((T.next-1)%26)+1)}); T.next++;
+    draw("INSERT → নতুন row, id = "+(T.next-1)+"।");
+  };
+  document.getElementById("dtRb").onclick = function(){
+    if(!snap){ draw("কোনো খোলা transaction নেই — rollback করার কিছু নেই (auto-commit/DDL commit হয়ে গেছে)।"); return; }
+    T = snap; snap = null; draw("ROLLBACK → transaction-এর সব পরিবর্তন বাতিল।");
+  };
+  document.getElementById("dtCm").onclick = function(){
+    if(!snap){ draw("খোলা transaction নেই।"); return; }
+    snap = null; draw("COMMIT → পরিবর্তন স্থায়ী।");
+  };
+  document.getElementById("dtReset").onclick = function(){ T = {exists:true, rows:base.slice(), next:6}; snap=null; draw("Reset।"); };
+  draw();
+})();
+</script>
+</body>
+</html>

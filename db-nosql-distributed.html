@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NoSQL, CAP ও Distributed Database — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-nosql-distributed">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · NoSQL ও Distributed Systems</span>
+  <h1>NoSQL, CAP ও Distributed Database</h1>
+  <p class="lead">"NoSQL কি SQL-এর চেয়ে ভালো?" — এই প্রশ্নের উত্তর "না, প্রশ্নটাই ভুল" দিয়ে শুরু করতে পারলে আপনি মিড-লেভেল থেকে সিনিয়রের দিকে। এই পেজে NoSQL-এর ধরন, document modeling, CAP/PACELC, eventual consistency ও quorum, replication, sharding, consistent hashing আর table partitioning — সঙ্গে তিনটি interactive widget (CAP explorer, quorum calculator, consistent-hash ring)।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + ৩টি Widget + Runnable + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Scalability-র সিঁড়ি। সিনিয়র উত্তরের মূল কথা — প্রতিটি ধাপ আগেরটা ব্যর্থ হলে, সবচেয়ে সস্তা আগে। Sharding বা NoSQL-এ লাফ দেওয়া সর্বশেষ বিকল্প, প্রথম নয়।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  A["১. Query ও Index<br/>ঠিক করুন"] --> B["২. Cache<br/>(Redis)"]
+  B --> C["৩. Vertical scale<br/>(বড় মেশিন)"]
+  C --> D["৪. Read replica<br/>(read scale)"]
+  D --> E["৫. Table partitioning<br/>(একই DB)"]
+  E --> F["৬. Sharding<br/>(write scale)"]
+  F --> G["৭. Polyglot persistence<br/>(workload-ভিত্তিক NoSQL)"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>NoSQL কী? Relational (SQL) database থেকে কীভাবে আলাদা?</h2>
+  <div class="say">
+    <p><b>NoSQL</b> ("Not Only SQL") হলো এমন database-এর পরিবার যারা fixed table-row schema ও join-কেন্দ্রিক relational model-এর বাইরে আলাদা data model (document, key-value, wide-column, graph…) ব্যবহার করে — সাধারণত <b>flexible schema, horizontal scalability ও নির্দিষ্ট access pattern-এ উচ্চ performance</b>-এর লক্ষ্যে, প্রায়ই consistency বা join/transaction-এর সুবিধা কিছুটা ছেড়ে। এটা একটি প্রযুক্তি নয় — একটি ছাতা-শব্দ।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>SQL (Relational)</th><th>NoSQL</th></tr>
+    <tr><td>Data model</td><td>Table, row, column; relation</td><td>Document / key-value / wide-column / graph / ...</td></tr>
+    <tr><td>Schema</td><td>Schema-on-write (আগে ঠিক করা, কঠোর)</td><td>Schema-on-read / flexible (তবে "schemaless" মিথ — schema থাকে application-এ)</td></tr>
+    <tr><td>Query</td><td>Standard SQL, ad-hoc, join, aggregation</td><td>Database-নির্দিষ্ট API; join সীমিত; query-first design</td></tr>
+    <tr><td>Transaction</td><td>পূর্ণ ACID, multi-row/table</td><td>প্রায়ই single-document/partition atomic; কেউ কেউ multi-doc (MongoDB 4.0+, DynamoDB transactions)</td></tr>
+    <tr><td>Scaling</td><td>Vertical + read replica; sharding কঠিন (manual/Citus/Vitess)</td><td>অনেকেই built-in horizontal sharding ও replication</td></tr>
+    <tr><td>Consistency</td><td>Strong (default)</td><td>Tunable — eventual থেকে strong</td></tr>
+    <tr><td>সেরা কখন</td><td>Structured, relational, ACID, জটিল query, reporting</td><td>বিপুল scale, নমনীয় structure, নির্দিষ্ট pattern, low-latency</td></tr>
+    <tr><td>উদাহরণ</td><td>PostgreSQL, MySQL, SQL Server, Oracle</td><td>MongoDB, Redis, Cassandra, DynamoDB, Neo4j</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>NoSQL আন্দোলনের জন্ম ২০০০-এর দশকে: Google (Bigtable), Amazon (Dynamo) দেখল একটি বিশাল relational DB-কে বহু মেশিনে ভাগ করা কঠিন ও ব্যয়বহুল। তারা join, strict schema ও cross-row transaction ছেড়ে "সহজে ভাগ হয়" এমন data model বানাল। অর্থাৎ <b>trade-off</b> — জাদু নয়।</p>
+  </div>
+
+  <div class="trap">
+    <p>তিনটি সাধারণ ভুল: (১) "NoSQL মানে SQL নেই" — অনেক NoSQL-এ SQL-ধাঁচ ভাষা আছে (CQL, N1QL/SQL++, PartiQL)। (২) "NoSQL সবসময় দ্রুত/স্কেলেবল" — ভুল data model-এ MongoDB-ও ধীর; আর PostgreSQL এক নোডেই ঢের সামলায়। (৩) "NoSQL = schemaless" — schema শুধু DB থেকে application-এ সরে যায়; version/migration সমস্যা থেকে যায়। আরও: আধুনিক PostgreSQL (jsonb, GIN) ও MySQL (JSON) document-ধাঁচ কাজও করে — এই সীমারেখা ঝাপসা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>NewSQL কী? (CockroachDB, Spanner, TiDB — SQL + ACID + horizontal scale)</li>
+    <li>"Schema-less" হলে migration সমস্যা কীভাবে সামলান? (schema version field, lazy migration)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>NoSQL-এর ধরন: Document, Key-Value, Wide-Column, Graph (+ Time-series, Search, Vector)</h2>
+  <div class="say">
+    <p>মূল চার ধরন: <b>Document</b> (JSON-ধাঁচ nested document — MongoDB, CouchDB), <b>Key-Value</b> (key দিয়ে opaque value — Redis, DynamoDB, Memcached), <b>Wide-Column / Column-Family</b> (partition key + clustering key, sparse column — Cassandra, HBase, ScyllaDB), <b>Graph</b> (node + edge, relationship traversal — Neo4j, Amazon Neptune)। আধুনিক যোগ: <b>Time-series</b> (InfluxDB, TimescaleDB), <b>Search</b> (Elasticsearch/OpenSearch), <b>Vector</b> (pgvector, Pinecone, Milvus, Qdrant)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>Data model</th><th>উদাহরণ DB</th><th>সেরা use case</th><th>দুর্বলতা</th></tr>
+    <tr><td><b>Document</b></td><td>Self-contained JSON/BSON document, collection-এ; nested array/object</td><td>MongoDB, CouchDB, Firestore</td><td>Content/catalog, user profile, CMS, ঘন ঘন বদলানো schema</td><td>বহু-document relationship ও join ধীর/জটিল</td></tr>
+    <tr><td><b>Key-Value</b></td><td><code>key → value</code> (opaque blob বা structure)</td><td>Redis, DynamoDB, Memcached, etcd</td><td>Cache, session, rate limit counter, leaderboard (sorted set), feature flag</td><td>Value-র ভেতরে query সীমিত (DynamoDB-তে index আছে)</td></tr>
+    <tr><td><b>Wide-column</b></td><td>Row key (partition) → sorted column-গুলো; query-first table</td><td>Cassandra, ScyllaDB, HBase, Bigtable</td><td>বিশাল write throughput: IoT, event log, messaging, time-ordered data</td><td>Ad-hoc query, join নেই; modeling কঠিন; secondary index সীমিত</td></tr>
+    <tr><td><b>Graph</b></td><td>Node + edge + property; traversal (Cypher/Gremlin)</td><td>Neo4j, Neptune, ArangoDB</td><td>Social network, recommendation, fraud ring, knowledge graph, route</td><td>বড় scale-এ sharding কঠিন; সাধারণ OLTP-তে overkill</td></tr>
+    <tr><td><b>Time-series</b></td><td>Timestamp + tag + value; time-bucket compression</td><td>InfluxDB, TimescaleDB, Prometheus</td><td>Metrics, monitoring, sensor</td><td>Update/delete-ভিত্তিক workload নয়</td></tr>
+    <tr><td><b>Search</b></td><td>Inverted index</td><td>Elasticsearch, OpenSearch, Solr</td><td>Full-text, log search, faceting, autocomplete</td><td>Primary store নয় (durability/transaction); eventual</td></tr>
+    <tr><td><b>Vector</b></td><td>Embedding vector + ANN index (HNSW/IVF)</td><td>pgvector, Pinecone, Milvus, Qdrant</td><td>Semantic search, RAG, recommendation</td><td>Approximate result; filtering+scale trade-off</td></tr>
+  </table></div>
+
+  <h3>Key-Value: Redis ঝলক</h3>
+<pre><code class="language-bash">SET session:42 '{"uid":7}' EX 3600        # ১ ঘণ্টা TTL
+INCR rate:ip:1.2.3.4                       # atomic counter (rate limiter)
+ZADD leaderboard 1500 "anika"              # sorted set
+ZREVRANGE leaderboard 0 9 WITHSCORES       # top 10
+SET lock:report 1 NX EX 30                 # simple distributed lock (সতর্ক: Redlock বিতর্ক)</code></pre>
+
+  <h3>Document: MongoDB ঝলক</h3>
+<pre><code class="language-javascript">db.users.insertOne({ name: "Anika", tags: ["vip"], address: { city: "Dhaka" } });
+db.users.find({ "address.city": "Dhaka", tags: "vip" });
+db.orders.aggregate([
+  { $match: { status: "paid" } },
+  { $group: { _id: "$customerId", total: { $sum: "$amount" } } },
+  { $sort: { total: -1 } }, { $limit: 5 }
+]);
+db.users.createIndex({ "address.city": 1 });</code></pre>
+
+  <h3>Runnable — relational-এ JSON document (SQLite JSON functions)</h3>
+  <p>Document-ধাঁচ data relational DB-তেও রাখা যায় (PostgreSQL <code>jsonb</code> আরও শক্তিশালী — GIN index, <code>@&gt;</code> operator)। SQLite-এর <code>json_extract</code>/<code>json_each</code> দিয়ে অনুভব করুন:</p>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE doc(id INTEGER PRIMARY KEY, body TEXT);
+INSERT INTO doc VALUES
+ (1,'{"name":"Anika","tags":["vip","dhaka"],"address":{"city":"Dhaka"}}'),
+ (2,'{"name":"Bashir","tags":["new"],"address":{"city":"Sylhet"}}');
+
+SELECT json_extract(body,'$.name')         AS name,
+       json_extract(body,'$.address.city') AS city,
+       json_array_length(body,'$.tags')    AS n_tags
+FROM doc;
+
+-- array flatten (document → rows)
+SELECT d.id, j.value AS tag FROM doc d, json_each(d.body, '$.tags') j;
+
+-- filter by nested field
+SELECT id FROM doc WHERE json_extract(body,'$.address.city') = 'Dhaka';</code></pre>
+
+  <div class="note">
+    <p>Dialect: PostgreSQL → <code>body-&gt;'address'-&gt;&gt;'city'</code> ও <code>jsonb_path_query</code>, index: <code>CREATE INDEX ON doc USING GIN (body jsonb_path_ops)</code>। MySQL → <code>JSON_EXTRACT</code>/<code>-&gt;&gt;</code>, generated column + index।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Redis কি durable? (RDB snapshot + AOF; কিন্তু primary DB হিসেবে সতর্কতা)</li>
+    <li>Elasticsearch-কে কেন primary database বানানো উচিত নয়?</li>
+    <li>Column-family আর columnar (Parquet/Redshift) এক জিনিস? (না! wide-column = row-oriented partition; columnar = analytics storage layout)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Document modeling: Embed বনাম Reference — কখন কোনটা?</h2>
+  <div class="say">
+    <p>Document DB-তে ডিজাইনের মূল প্রশ্ন: related data <b>একই document-এ embed</b> করব, নাকি <b>আলাদা document-এ reference (id)</b> রেখে? নিয়ম: যে data <b>একসাথে পড়া হয়</b>, একসাথে বদলায়, সংখ্যা সীমিত ("বাউন্ডেড") ও parent-এর জীবনচক্রের সাথে বাঁধা — তা embed। যা অসীমভাবে বাড়ে, আলাদাভাবে query হয়, বা বহু জায়গা থেকে refer হয় — তা reference। Relational-এর উল্টো: <b>query-first</b>, entity-first নয়।</p>
+  </div>
+
+<pre><code class="language-json">// EMBED — blog post-এ comment (সীমিত, একসাথে পড়া হয়)
+{
+  "_id": "post_1",
+  "title": "Indexing 101",
+  "author": { "id": "u7", "name": "Anika" },     // কিছু অংশ কপি (denormalized)
+  "comments": [
+    { "by": "Bashir", "text": "দারুণ!", "at": "2024-05-01" },
+    { "by": "Chaity", "text": "ধন্যবাদ", "at": "2024-05-02" }
+  ]
+}
+
+// REFERENCE — অসীম বাড়বে (লক্ষ comment) বা আলাদাভাবে query হবে
+{ "_id": "post_1", "title": "Indexing 101", "author_id": "u7" }
+{ "_id": "c_901", "post_id": "post_1", "by": "Bashir", "text": "দারুণ!" }   // আলাদা collection, index(post_id)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Embed</th><th>Reference</th></tr>
+    <tr><td>Read</td><td>এক round-trip, join নেই</td><td>একাধিক query / <code>$lookup</code></td></tr>
+    <tr><td>Write/Update</td><td>Document বড় হয়; কপি করা তথ্য বদলাতে বহু document update</td><td>এক জায়গায় update (normalized)</td></tr>
+    <tr><td>Atomicity</td><td>Single-document atomic ✅</td><td>Multi-document transaction লাগে</td></tr>
+    <tr><td>Size</td><td>MongoDB document সীমা ১৬ MB — unbounded array বিপজ্জনক ("unbounded array anti-pattern")</td><td>সীমা নেই</td></tr>
+    <tr><td>কখন</td><td>1:1, 1:few, "contains" সম্পর্ক, read-heavy</td><td>1:many (বিশাল), many:many, ঘন ঘন বদলানো shared data</td></tr>
+  </table></div>
+
+  <h3>প্যাটার্ন</h3>
+  <ul>
+    <li><b>Extended reference:</b> reference রাখুন, সঙ্গে বারবার লাগে এমন ক'টি field কপি (<code>author.name</code>) — join এড়াতে।</li>
+    <li><b>Subset pattern:</b> সাম্প্রতিক ১০টি review embed; বাকি আলাদা collection-এ।</li>
+    <li><b>Bucket pattern:</b> time-series/event — ঘণ্টা-ভিত্তিক bucket document-এ অনেক reading।</li>
+    <li><b>Computed/precomputed:</b> <code>comment_count</code> রাখুন (সতর্ক: hot document)।</li>
+    <li><b>Schema versioning:</b> প্রতি document-এ <code>schema_version</code> — lazy migration।</li>
+  </ul>
+
+  <div class="trap">
+    <p>Document DB-তে relational ধাঁচে সব normalize করে <code>$lookup</code> দিয়ে join করাই সবচেয়ে সাধারণ ভুল — তাহলে PostgreSQL-ই ভালো ছিল। উল্টোদিকে, সবকিছু embed করে ১৬ MB-এর কাছে পৌঁছে যাওয়া আরেক ভুল। প্রশ্ন করুন: "এই data কি সবসময় parent-এর সাথেই পড়া হয়? সংখ্যা কি বাউন্ডেড?"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Many-to-many MongoDB-তে কীভাবে? (দুই দিকে id-array, বা junction collection)</li>
+    <li>Embedded কপি stale হলে? (change stream/event দিয়ে async update, অথবা সহনীয় stale)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>NoSQL না Relational — কীভাবে সিদ্ধান্ত নেবেন? (Polyglot persistence)</h2>
+  <div class="say">
+    <p>সিনিয়র stance: <b>"Default PostgreSQL; NoSQL বেছে নিই নির্দিষ্ট কারণ থাকলে।"</b> প্রশ্ন করি: data কেমন (structured/relationship)? access pattern কী? consistency/transaction লাগবে? scale কত (write throughput, data size)? team-এর অভিজ্ঞতা? ops খরচ? বেশির ভাগ app-এর scale PostgreSQL এক নোডে + replica-তে সামলায়। বড় সিস্টেমে <b>polyglot persistence</b> — প্রতিটি কাজের জন্য উপযুক্ত store: core data PostgreSQL, cache/session Redis, search Elasticsearch, analytics warehouse।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart TD
+  A["নতুন প্রকল্প"] --> B{"Structured, relationship,<br/>ACID, ad-hoc query লাগবে?"}
+  B -->|"হ্যাঁ বা অনিশ্চিত"| PG["PostgreSQL<br/>(default পছন্দ)"]
+  B -->|"না"| C{"Access pattern কী?"}
+  C -->|"key দিয়ে lookup, cache, session"| KV["Redis / DynamoDB"]
+  C -->|"nested document, ঘন ঘন বদলানো schema"| DOC["MongoDB<br/>(বা PostgreSQL jsonb)"]
+  C -->|"বিশাল write, time-ordered"| WC["Cassandra / Scylla / Timescale"]
+  C -->|"relationship traversal"| G["Neo4j / graph"]
+  C -->|"full-text search"| ES["Elasticsearch"]
+  C -->|"embedding similarity"| V["pgvector / vector DB"]
+  PG --> Z["স্কেল লাগলে: index → cache →<br/>replica → partition → shard"]
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>NoSQL বেছে নেওয়ার ন্যায্য কারণ</th><th>Relational-ই ভালো যখন</th></tr>
+    <tr><td>এক নোডের সীমা ছাড়ানো write throughput (লক্ষ write/sec)</td><td>জটিল query, join, reporting, ad-hoc analytics</td></tr>
+    <tr><td>Multi-region active-active, 99.999% availability লক্ষ্য</td><td>শক্তিশালী ACID, financial correctness</td></tr>
+    <tr><td>Data-র গঠন সত্যিই hierarchical/variable (CMS, catalog)</td><td>Data-র relationship ঘন (orders ↔ products ↔ users)</td></tr>
+    <tr><td>Access pattern সরল ও আগেভাগে জানা (key lookup)</td><td>Access pattern বদলাতে থাকে, নতুন প্রশ্ন আসে</td></tr>
+    <tr><td>Graph traversal, full-text, vector — বিশেষায়িত কাজ</td><td>ছোট–মাঝারি scale (বেশির ভাগ application)</td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p>Interview-তে "আমি X চিনি তাই X" নয়; বলুন: "আমি access pattern ও consistency আগে জানতে চাই। অনিশ্চিত থাকলে PostgreSQL, কারণ jsonb দিয়ে flexibility পাই আর transaction ও SQL-এর শক্তি রাখি; বাস্তব bottleneck প্রমাণিত হলে নির্দিষ্ট ক্ষেত্রে বিশেষায়িত store যোগ করি — আর দুই store-এর মধ্যে sync ও consistency-র খরচ হিসাব রাখি।"</p>
+  </div>
+
+  <div class="warn">
+    <p>Polyglot-এর লুকানো দাম: বেশি সিস্টেম = বেশি ops, backup, monitoring, ও data sync (dual write সমস্যা — <a href="db-transactions.html">outbox pattern</a>)। "Resume-driven development" থেকে সাবধান।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>MongoDB বনাম PostgreSQL jsonb — কখন কোনটা?</li>
+    <li>E-commerce-এ কোন অংশ কোন store-এ রাখবেন? (orders/payments: PostgreSQL; cart/session: Redis; catalog search: Elasticsearch; clickstream: Kafka + warehouse)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>CAP Theorem কী? (CP বনাম AP, PACELC)</h2>
+  <div class="say">
+    <p>CAP: distributed data store একসাথে তিনটির সবটা দিতে পারে না — <b>Consistency</b> (প্রতিটি read সর্বশেষ write দেখে — linearizability), <b>Availability</b> (প্রতিটি non-failed node প্রতিটি request-এর উত্তর দেয়), <b>Partition tolerance</b> (network বিচ্ছিন্ন হলেও সিস্টেম চলে)। বাস্তবে network partition অনিবার্য, তাই P <i>ঐচ্ছিক নয়</i>; আসল বিকল্প: <b>partition চলাকালীন C না A</b> — <b>CP</b> (উত্তর না দিয়ে/error দিয়ে ঠিক থাকা) বনাম <b>AP</b> (stale/conflicting উত্তর দিয়ে চালু থাকা)।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart TD
+  P["Network partition ঘটল"] --> Q{"কী ছাড়বেন?"}
+  Q -->|"Availability ছাড়ুন"| CP["CP: minority পক্ষ error দেয়<br/>etcd, ZooKeeper, HBase, MongoDB (default), Spanner"]
+  Q -->|"Consistency ছাড়ুন"| AP["AP: stale বা conflict সহ উত্তর<br/>Cassandra, DynamoDB, Riak, CouchDB"]
+  </pre>
+
+  <h3>সঠিক সংজ্ঞা — যেখানে সবাই ভুল করে</h3>
+  <ul>
+    <li><b>C (CAP)</b> = <i>linearizability</i> (single up-to-date copy-র মতো আচরণ)। <b>ACID-এর C নয়</b> (যা invariant)।</li>
+    <li><b>A</b> = প্রতিটি <i>জীবিত</i> node-এর সফল উত্তর (error/timeout নয়) — "high availability" (৯৯.৯৯%) বলতে যা বোঝায় তার চেয়ে কঠোর সংজ্ঞা।</li>
+    <li><b>P</b> সবসময় থাকতে হয়: single-node না হলে partition হবেই (switch, GC pause, misconfig)। তাই "CA system" বিতর্কিত — কার্যত single-node RDBMS বা সত্যিকারের partition-মুক্ত পরিবেশ।</li>
+    <li>CAP শুধু <b>partition চলাকালীন</b> trade-off বলে। Partition না থাকলে C ও A দুটোই সম্ভব।</li>
+    <li>Category একটি spectrum ও <b>configurable</b> — Cassandra consistency level দিয়ে CP-র দিকে যেতে পারে; MongoDB <code>w:majority</code>/<code>readConcern</code> দিয়ে।</li>
+  </ul>
+
+  <h3>PACELC — CAP-এর সম্প্রসারণ</h3>
+  <p><b>P</b>artition হলে <b>A</b> না <b>C</b>; <b>E</b>lse (স্বাভাবিক অবস্থায়) <b>L</b>atency না <b>C</b>onsistency? অর্থাৎ partition না থাকলেও replication-এর কারণে latency বনাম consistency trade-off থাকে। উদাহরণ: Dynamo/Cassandra = PA/EL (partition-এ available, নইলে low latency); HBase/BigTable-ধাঁচ, Spanner = PC/EC (সবসময় consistency, latency দিয়ে মূল্য); MongoDB (default) ≈ PA/EC-এর কাছাকাছি (সংজ্ঞা configuration-নির্ভর)।</p>
+
+  <h3>CAP Trade-off Explorer</h3>
+  <div class="widget" id="capw">
+    <p><b>দুই node (N1, N2), একটি value x:</b> network partition চালু করে CP বনাম AP আচরণ দেখুন। CP মোডে প্রতিটি operation-কে দুই node-ই নিশ্চিত করতে হয় (quorum = ২/২); AP মোডে প্রতিটি node নিজের মতো সাড়া দেয়।</p>
+    <div class="row">
+      <label>Mode <select id="capMode"><option value="CP">CP (consistency আগে)</option><option value="AP">AP (availability আগে)</option></select></label>
+      <button id="capPart">🔌 Partition চালু</button>
+      <span class="pill g" id="capNet">Network: সচল</span>
+    </div>
+    <div class="row">
+      <button id="capW1">Client A: N1-এ x=2 লিখুন</button>
+      <button id="capW2">Client B: N2-এ x=3 লিখুন</button>
+      <button id="capR1">N1 থেকে পড়ুন</button>
+      <button id="capR2">N2 থেকে পড়ুন</button>
+      <button id="capHeal">Heal ও reconcile</button>
+      <button id="capReset">Reset</button>
+    </div>
+    <div class="stage" id="capStage"></div>
+    <div class="log" id="capLog"></div>
+  </div>
+
+  <div class="trap">
+    <p>"MongoDB CP, Cassandra AP" মুখস্থ বলা — অসম্পূর্ণ। দুটোই configurable (Cassandra <code>QUORUM</code>, MongoDB <code>w:1</code> + secondary read stale)। আর "CAP-এ তিনটির যেকোনো দুটি বেছে নিন" — বিভ্রান্তিকর; P ছাড়া উপায় নেই, তাই বাছাই C বনাম A।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Google Spanner কীভাবে "CA-এর কাছাকাছি" দাবি করে? (TrueTime + private network → partition বিরল, কিন্তু CP সংজ্ঞাতেই)</li>
+    <li>ZooKeeper/etcd কেন CP? (Raft/Paxos majority quorum; minority পক্ষ writes নেয় না)</li>
+    <li>PACELC-এর "EL" কী বোঝায়?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Eventual Consistency, BASE, Quorum (R+W&gt;N), Vector Clock, CRDT</h2>
+  <div class="say">
+    <p><b>Eventual consistency:</b> নতুন update না এলে সব replica শেষমেশ একই value-তে পৌঁছায় — কিন্তু মাঝের সময়ে stale read সম্ভব। <b>BASE</b> (Basically Available, Soft state, Eventual consistency) হলো ACID-এর বিপরীত দর্শন — availability ও scale আগে। <b>Quorum:</b> N replica-র মধ্যে write W-টিতে, read R-টি থেকে; <b>R + W &gt; N</b> হলে read ও write-এর মধ্যে অন্তত একটি common replica থাকে, তাই read সর্বশেষ write দেখে (strong-ish)।</p>
+  </div>
+
+  <h3>ACID বনাম BASE</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>ACID</th><th>BASE</th></tr>
+    <tr><td>লক্ষ্য</td><td>Correctness, integrity</td><td>Availability, scale</td></tr>
+    <tr><td>Consistency</td><td>Strong</td><td>Eventual</td></tr>
+    <tr><td>Isolation</td><td>Transaction-ভিত্তিক</td><td>নেই/সীমিত; app সামলায়</td></tr>
+    <tr><td>উপযুক্ত</td><td>টাকা, inventory, booking</td><td>Social feed, like count, shopping cart (Dynamo-র মূল উদাহরণ), analytics</td></tr>
+  </table></div>
+
+  <h3>Eventual consistency-র বাস্তব সমস্যা ও সমাধান</h3>
+  <ul>
+    <li><b>Read-your-writes:</b> নিজের post করে refresh-এ নিজেরটাই না দেখা। সমাধান — write-এর পর ঐ user-কে কিছুক্ষণ leader থেকে পড়ানো, session stickiness, version/LSN token।</li>
+    <li><b>Monotonic reads:</b> একবার নতুন দেখে পরে আবার পুরনো দেখা না (একই replica-তে টেনে রাখা)।</li>
+    <li><b>Conflict resolution:</b> দুই replica-য় concurrent write → <b>Last-Write-Wins (LWW)</b> (সহজ কিন্তু ডেটা হারায়, clock skew-নির্ভর), <b>Vector clock</b> (causality ধরে concurrent write চিহ্নিত — Dynamo/Riak; application merge করে), <b>CRDT</b> (Conflict-free Replicated Data Types — counter, set, ইত্যাদি, গাণিতিকভাবে merge যোগ্য; Redis Enterprise, Riak, collaborative editing)।</li>
+    <li><b>Anti-entropy:</b> read repair, hinted handoff, Merkle tree sync — replica-কে পুনর্মিলন।</li>
+  </ul>
+
+  <h3>Quorum Calculator</h3>
+  <div class="widget" id="qrw">
+    <p><b>N, R, W</b> বেছে দেখুন consistency গ্যারান্টি, fault tolerance ও আনুমানিক latency। (Replica latency: 5, 12, 30, 80, 200, 250, 300 ms — নমুনা; request দ্রুততম R/W-তম replica-র জন্য অপেক্ষা করে।)</p>
+    <div class="row">
+      <label>N (replica) <input type="number" id="qrN" min="1" max="7" value="3" style="width:64px"></label>
+      <label>R <input type="number" id="qrR" min="1" max="7" value="2" style="width:64px"></label>
+      <label>W <input type="number" id="qrW" min="1" max="7" value="2" style="width:64px"></label>
+      <button id="qrP1">Quorum (3,2,2)</button><button id="qrP2">Read-fast (3,1,3)</button><button id="qrP3">Write-fast (3,3,1)</button><button id="qrP4">Eventual (3,1,1)</button>
+    </div>
+    <div class="stage" id="qrOut"></div>
+  </div>
+
+  <div class="why">
+    <p>কেন R+W&gt;N কাজ করে? কারণ write W-টি replica-য় গেছে, read R-টি থেকে; দুই সেটের মোট size N-কে ছাড়িয়ে যায়, তাই pigeonhole principle অনুযায়ী অন্তত একটি replica উভয়েই আছে — সেটি নতুন value বহন করে, আর version/timestamp দিয়ে read সেটি বেছে নেয়। Cassandra-য় <code>QUORUM</code> = ⌊N/2⌋+1; Dynamo-র মূল পেপারে (N,R,W) = (3,2,2) বহুল ব্যবহৃত।</p>
+  </div>
+
+<pre><code class="language-sql">-- Cassandra: প্রতি query-তে tunable consistency
+CONSISTENCY QUORUM;                       -- cqlsh
+INSERT INTO users (id, name) VALUES (1, 'Anika');
+-- Multi-DC: LOCAL_QUORUM (নিজের region-এ quorum, cross-region latency এড়ায়)
+-- ONE = দ্রুত কিন্তু stale সম্ভব; ALL = সবচেয়ে শক্ত কিন্তু একটি node ডাউনেই ব্যর্থ</code></pre>
+
+  <div class="trap">
+    <p>R+W&gt;N মানে পূর্ণ linearizability নয় — sloppy quorum/hinted handoff, concurrent write, clock skew-এ এখনও অস্বাভাবিকতা সম্ভব। আর "eventual consistency" মানে "অনিশ্চিত" নয় — সাধারণত মিলিসেকেন্ড-সেকেন্ডে converge হয়; সমস্যা হলো মাঝের জানালার জন্য ডিজাইন করা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Shopping cart-এ concurrent add দুই replica-য় — কীভাবে merge? (set union CRDT / vector clock + app merge)</li>
+    <li>Counter (like count) distributed-এ কীভাবে? (G-Counter CRDT, sharded counter)</li>
+    <li>LWW কেন বিপজ্জনক? (clock skew, silent data loss)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Database Replication — ধরন, lag, failover, split-brain ও design considerations</h2>
+  <div class="say">
+    <p><b>Replication</b> হলো data-র কপি একাধিক node-এ রাখা — উদ্দেশ্য: <b>availability/failover, read scaling, geo-locality, backup/analytics offload</b>। প্রধান topology: <b>Leader–Follower</b> (primary/replica, পুরনো নাম master–slave), <b>Multi-leader</b> (master–master), <b>Leaderless</b> (Dynamo-ধাঁচ, quorum)। Replication <b>sync</b> (leader follower-এর ack-এর অপেক্ষা), <b>async</b> (অপেক্ষা করে না — দ্রুত কিন্তু failover-এ data হারাতে পারে) বা <b>semi-sync</b> (অন্তত একজনের ack)। <b>Replication ≠ backup</b> — ভুল <code>DELETE</code> সব replica-য় যায়।</p>
+  </div>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant C as Client
+  participant L as Leader
+  participant F1 as Follower 1
+  participant F2 as Follower 2
+  C->>L: INSERT / UPDATE
+  L-->>C: OK (async - commit হয়ে গেছে)
+  L-)F1: WAL / binlog stream
+  L-)F2: WAL / binlog stream
+  C->>F1: SELECT (নিজের লেখা পড়তে চায়)
+  F1-->>C: পুরনো data (replication lag)
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Topology</th><th>সুবিধা</th><th>সমস্যা</th></tr>
+    <tr><td><b>Leader–Follower</b></td><td>সহজ, conflict নেই; read scale</td><td>Write bottleneck (এক leader); failover জটিল; lag</td></tr>
+    <tr><td><b>Multi-leader</b> (master–master)</td><td>Multi-region write, leader ডাউনেও write চলে</td><td><b>Write conflict</b> (resolution লাগে), auto-increment collision, জটিল — সাধারণত এড়ান</td></tr>
+    <tr><td><b>Leaderless</b> (Cassandra, Dynamo)</td><td>উচ্চ availability, কোনো failover নেই</td><td>Eventual consistency, quorum মাথাব্যথা, read repair</td></tr>
+  </table></div>
+
+  <h3>Sync বনাম Async বনাম Semi-sync</h3>
+  <ul>
+    <li><b>Async (ডিফল্ট প্রায়):</b> leader commit করেই ack। Leader crash হলে follower-এ পৌঁছায়নি এমন commit হারায় (RPO > 0)।</li>
+    <li><b>Sync:</b> follower-এ লেখার পর ack — RPO=0 কিন্তু follower ধীর/ডাউন হলে leader আটকে (availability কমে)। PostgreSQL <code>synchronous_commit</code>, <code>synchronous_standby_names</code> (<code>ANY 1 (…)</code> quorum-ধাঁচ)।</li>
+    <li><b>Semi-sync (MySQL):</b> অন্তত একটি replica relay log-এ পেয়েছে — মাঝামাঝি।</li>
+  </ul>
+
+  <h3>বাস্তব ধরন ও প্রযুক্তি</h3>
+  <div class="tablewrap"><table>
+    <tr><th>বিভাজন</th><th>ধরন</th><th>ব্যাখ্যা</th></tr>
+    <tr><td>Topology</td><td>Master–slave / master–master</td><td>উপরের টেবিল</td></tr>
+    <tr><td>কী পাঠায়</td><td><b>Physical / WAL streaming</b></td><td>Byte-level WAL; replica হুবহু কপি, একই major version, পুরো cluster। PostgreSQL streaming replication। খুব দক্ষ কিন্তু selective নয়।</td></tr>
+    <tr><td></td><td><b>Logical</b></td><td>Row-level পরিবর্তন (INSERT/UPDATE/DELETE) বা SQL; selective table, ভিন্ন version/DB-তে। PostgreSQL logical replication (publication/subscription), MySQL row-based binlog, Debezium CDC-র ভিত্তি।</td></tr>
+    <tr><td>SQL Server ধরন</td><td>Snapshot / Transactional / Merge</td><td><b>Snapshot:</b> নির্দিষ্ট সময়ের পুরো data কপি (ছোট বা কম বদলানো data)। <b>Transactional:</b> প্রতিটি committed change প্রায়-real-time ধারাবাহিকভাবে। <b>Merge:</b> দুই পক্ষেই পরিবর্তন, পরে merge ও conflict resolution (offline/mobile)।</td></tr>
+    <tr><td>MySQL</td><td>Statement-based / Row-based / Mixed binlog</td><td>Row-based নিরাপদ (non-deterministic function সমস্যা নেই)।</td></tr>
+  </table></div>
+
+  <h3>Replication setup-এ বিবেচ্য বিষয়</h3>
+  <ul>
+    <li><b>Replication lag:</b> monitor (<code>pg_stat_replication</code>, <code>Seconds_Behind_Master</code>); lag-সচেতন read routing; ভারী long query replica-য় conflict/lag।</li>
+    <li><b>Read-your-writes:</b> write-এর পর নিজের read leader-এ।</li>
+    <li><b>Failover:</b> স্বয়ংক্রিয় (Patroni, Orchestrator, RDS Multi-AZ, Sentinel) বনাম ম্যানুয়াল; কাকে promote (সবচেয়ে এগিয়ে থাকা replica), পুরনো leader fence করা (STONITH) — নইলে <b>split-brain</b> (দুই leader একসাথে লেখে → data diverge)।</li>
+    <li><b>RPO/RTO:</b> sync বনাম async বেছে নেওয়ার ভিত্তি।</li>
+    <li><b>Network/bandwidth, geo-latency;</b> cross-region replication সাধারণত async।</li>
+    <li><b>Schema change</b> replica-য়ও যায় — বড় DDL lag বাড়ায়।</li>
+    <li><b>Conflict handling</b> (multi-leader হলে); <b>security:</b> replication traffic TLS, আলাদা role।</li>
+    <li><b>Backup:</b> replica থেকে backup নেওয়া যায়, কিন্তু replication নিজে backup নয় (<a href="db-ops.html">Backup ও PITR</a>)।</li>
+    <li><b>Monitoring:</b> lag, replication slot bloat (PostgreSQL: নিষ্ক্রিয় slot WAL জমিয়ে disk ভরায়)।</li>
+  </ul>
+
+<pre><code class="language-sql">-- PostgreSQL: replica-র অবস্থা
+SELECT client_addr, state, sync_state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes
+FROM pg_stat_replication;
+-- replica-তে: কত পেছনে?
+SELECT now() - pg_last_xact_replay_timestamp() AS replay_delay;</code></pre>
+
+  <div class="warn">
+    <p>Read replica থেকে পড়ানো মানেই "অবিলম্বে পুরো ডেটা সঠিক" নয়। Checkout-এর পর "order confirmation" পাতা replica থেকে পড়লে মাঝেমধ্যে "order নেই!" — classic bug। Critical read leader থেকে, বাকি replica।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Split-brain কীভাবে প্রতিরোধ? (quorum-ভিত্তিক leader election — Raft/Paxos, fencing token, STONITH)</li>
+    <li>Synchronous replication-এ replica ডাউন হলে leader কী করে? (আটকে যায়, বা fallback async — সিদ্ধান্ত নিতে হয়)</li>
+    <li>Logical vs physical replication কখন কোনটা?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Database Sharding কী? কখন করবেন, কীভাবে (Shard key, strategy, ঝুঁকি)</h2>
+  <div class="say">
+    <p><b>Sharding</b> (horizontal partitioning across nodes) হলো একটি বড় dataset-কে <b>shard key</b> অনুযায়ী ভাগ করে আলাদা আলাদা database server-এ রাখা — প্রতিটি shard পুরো data-র একটি অংশ ধরে এবং নিজে স্বাধীন (প্রায়ই নিজের replica সহ)। উদ্দেশ্য <b>write scale ও storage scale</b>। এটি <b>শেষ অবলম্বন</b> — বিশাল জটিলতার দাম: cross-shard join/transaction, resharding, hot spot, operational ভার।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  APP["Application"] --> R["Router / Shard map<br/>(shard key → shard)"]
+  R --> S1[("Shard 1<br/>users A–H")]
+  R --> S2[("Shard 2<br/>users I–P")]
+  R --> S3[("Shard 3<br/>users Q–Z")]
+  S1 -.-> R1[("replica")]
+  S2 -.-> R2[("replica")]
+  S3 -.-> R3[("replica")]
+  </pre>
+
+  <h3>Strategy</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Strategy</th><th>কীভাবে</th><th>সুবিধা</th><th>সমস্যা</th></tr>
+    <tr><td><b>Range-based</b></td><td>Key range (user_id 1–1M → shard1)</td><td>Range query সহজ, বোঝা সহজ</td><td><b>Hot spot</b> (নতুন id সবসময় শেষ shard-এ), অসম বিতরণ</td></tr>
+    <tr><td><b>Hash-based</b></td><td><code>hash(key) % N</code> বা consistent hashing</td><td>সুষম বিতরণ</td><td>Range query সব shard-এ; <code>% N</code>-এ N বদলালে প্রায় সব data সরে — তাই consistent hashing</td></tr>
+    <tr><td><b>Directory/Lookup</b></td><td>আলাদা mapping table (key → shard)</td><td>নমনীয়, ম্যানুয়াল পুনর্বণ্টন সহজ</td><td>Lookup table নিজেই bottleneck/SPOF; cache লাগে</td></tr>
+    <tr><td><b>Geo/Tenant-based</b></td><td>Region বা tenant অনুযায়ী</td><td>Data residency, locality, tenant isolation</td><td>অসম tenant আকার (একটি বড় tenant hot shard)</td></tr>
+  </table></div>
+
+  <h3>Shard key নির্বাচন — সবচেয়ে গুরুত্বপূর্ণ সিদ্ধান্ত</h3>
+  <ul>
+    <li><b>High cardinality, সুষম বিতরণ:</b> <code>user_id</code> ভালো; <code>country</code>, <code>status</code> খারাপ।</li>
+    <li><b>Query-র সাথে মেলে:</b> বেশির ভাগ query shard key-তে filter করলে এক shard-এ যায় (single-shard query)। নইলে <b>scatter-gather</b> (সব shard ঘুরে merge) — ধীর।</li>
+    <li><b>Monotonic key এড়ান</b> (সময়/auto-increment) — সব নতুন write এক shard-এ (hot shard)।</li>
+    <li><b>Immutable:</b> key বদলালে row-কে shard পাল্টাতে হয়।</li>
+    <li><b>Tenant-first schema:</b> সব table-এ <code>tenant_id</code> রাখলে co-located join সম্ভব।</li>
+  </ul>
+
+  <h3>সমস্যা</h3>
+  <ul>
+    <li><b>Cross-shard join ও transaction:</b> join application-এ; atomic multi-shard নেই (2PC/saga — <a href="db-transactions.html">Transactions</a>)।</li>
+    <li><b>Global unique/auto-increment:</b> shard-ভিত্তিক ID range, Snowflake/UUIDv7।</li>
+    <li><b>Resharding:</b> shard যোগ/ভাগ ব্যথাদায়ক; virtual shard (অনেক ছোট logical shard → কম physical node) আগে থেকে বেশি বানিয়ে রাখা।</li>
+    <li><b>Hot shard / celebrity problem:</b> একটি tenant/user অতিরিক্ত ট্রাফিক। সমাধান: key-তে salt, আলাদা shard।</li>
+    <li><b>Schema change, backup, monitoring</b> N গুণ।</li>
+    <li><b>Rebalancing</b> চলাকালে data-সরানো লোড।</li>
+  </ul>
+
+  <h3>কখন shard করবেন — সিঁড়ি</h3>
+  <p>Sharding-এর আগে ক্লান্ত করুন: (১) query/index tuning, (২) caching, (৩) vertical scale (এখনকার মেশিন বিশাল), (৪) read replica, (৫) table partitioning ও archive, (৬) workload আলাদা (analytics offload)। যখন <b>একক নোডের write throughput বা storage সীমা</b> সত্যিই ছাড়ায় — তখনই। বিকল্প: managed distributed SQL (CockroachDB, Spanner, YugabyteDB, TiDB), Vitess (MySQL), Citus (PostgreSQL) — sharding-এর জটিলতা কিছুটা তাদের উপর।</p>
+
+  <div class="trap">
+    <p><b>Vertical বনাম horizontal partitioning</b> গুলিয়ে ফেলা: <i>horizontal</i> = row ভাগ (একই schema, ভিন্ন row সেট) — sharding। <i>Vertical</i> = column ভাগ (বড়/কম ব্যবহৃত column আলাদা table-এ) বা functional split (user DB / order DB আলাদা service)। আর "partitioning = sharding" নয়: partitioning একই server-এ table-কে ভাগ করে; sharding একাধিক server-এ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Instagram/Discord-এর মতো কোম্পানি shard key কী নিয়েছে? (user/server id; Snowflake-ধাঁচ ID যাতে shard info থাকে)</li>
+    <li>Cross-shard transaction এড়াতে data কীভাবে model করবেন? (aggregate এক shard-এ)</li>
+    <li>Shard ভরে গেলে কী করবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Consistent Hashing — কেন দরকার, কীভাবে কাজ করে?</h2>
+  <div class="say">
+    <p>সাধারণ <code>hash(key) % N</code>-এ N (node সংখ্যা) বদলালেই প্রায় সব key-র owner বদলে যায় → বিশাল data migration/cache miss ঝড়। <b>Consistent hashing</b> node ও key দুটোকে একই <b>hash ring</b>-এ বসায়; key-র owner = ring-এ ঘড়ির কাঁটার দিকে প্রথম node। Node যোগ/বাদে শুধু প্রতিবেশী অংশের key সরে (গড়ে ~ <code>K/N</code> key)। <b>Virtual node (vnode)</b> দিয়ে বিতরণ সুষম হয়। Cassandra, DynamoDB, Memcached client, CDN, load balancer ব্যবহার করে।</p>
+  </div>
+
+  <div class="widget" id="chw">
+    <p><b>Consistent-Hash Ring:</b> Node যোগ/বাদ দিন; ৬০টি key-র owner (রং) ও কতগুলো key সরল তা দেখুন। তুলনায় <code>hash % N</code> পদ্ধতিতে কতগুলো সরত তাও দেখাচ্ছে (১০০০ নমুনা key-তে)।</p>
+    <div class="row">
+      <button id="chAdd">+ Node যোগ</button><button id="chRem">− শেষ Node বাদ</button>
+      <label>Virtual node প্রতি node-এ <select id="chV"><option value="1">1</option><option value="8" selected>8</option><option value="32">32</option></select></label>
+    </div>
+    <div class="stage"><svg id="chSvg" viewBox="0 0 300 270" style="width:100%;max-width:380px;display:block;margin:auto"></svg></div>
+    <div class="log" id="chLog"></div>
+  </div>
+
+  <h3>Runnable — ring বনাম modulo, key movement</h3>
+<pre><code class="language-python" data-run>import hashlib, bisect
+from collections import Counter
+
+def h(s): return int(hashlib.md5(s.encode()).hexdigest(), 16)
+
+keys = [f"user:{i}" for i in range(10000)]
+
+def mod_owner(k, n): return h(k) % n
+
+def build_ring(nodes, vnodes=100):
+    return sorted((h(f"{n}#{i}"), n) for n in nodes for i in range(vnodes))
+
+def ring_owner(ring, k):
+    pts = [p for p, _ in ring]
+    return ring[bisect.bisect(pts, h(k)) % len(ring)][1]
+
+before = build_ring(["A", "B", "C"])
+after  = build_ring(["A", "B", "C", "D"])          # নতুন node D
+
+moved_ring = sum(ring_owner(before, k) != ring_owner(after, k) for k in keys)
+moved_mod  = sum(mod_owner(k, 3) != mod_owner(k, 4) for k in keys)
+print(f"consistent hashing: {moved_ring/len(keys):.1%} key সরেছে (আদর্শ ≈ 25%)")
+print(f"hash % N          : {moved_mod/len(keys):.1%} key সরেছে")
+print("বিতরণ:", dict(sorted(Counter(ring_owner(after, k) for k in keys).items())))</code></pre>
+
+  <div class="why">
+    <p>Vnode ছাড়া মাত্র ৩–৪টি বিন্দু ring-এ — এলোমেলো হওয়ায় কেউ বিশাল অংশ পায়, কেউ সামান্য। প্রতি node-কে ১০০+ vnode দিলে law of large numbers-এ সুষম হয়; আর ভিন্ন ক্ষমতার machine-এ বেশি vnode দেওয়া যায়। Node ডাউন হলে তার vnode-গুলো ছড়িয়ে বহু প্রতিবেশীর কাছে যায় — একজনের উপর হঠাৎ ভার চাপে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Replication factor 3 হলে key কোন কোন node-এ থাকে? (ring-এ পরপর ৩টি আলাদা physical node)</li>
+    <li>Rendezvous (HRW) hashing ও jump hash কী? বিকল্প।</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Table Partitioning কী? (Range / List / Hash, Partition Pruning) — Sharding থেকে কীভাবে আলাদা?</h2>
+  <div class="say">
+    <p><b>Partitioning</b> হলো একটি logical table-কে একই database server-এ একাধিক ছোট physical অংশে (partition) ভাগ করা, একটি <b>partition key</b> অনুযায়ী। Application একটিই table দেখে। উপকার: <b>partition pruning</b> (query শুধু প্রাসঙ্গিক partition ছোঁয়), পুরনো data দ্রুত drop/archive (<code>DROP PARTITION</code> — O(1)), মেইনটেন্যান্স (vacuum/index rebuild ছোট অংশে), বড় table-এ index ছোট। <b>Sharding</b>-এর সাথে পার্থক্য: partitioning <i>এক server</i>, sharding <i>একাধিক server</i>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>কীভাবে</th><th>উদাহরণ/কখন</th></tr>
+    <tr><td><b>Range</b></td><td>মান-সীমা অনুযায়ী</td><td>মাস/বছর অনুযায়ী log, orders — সবচেয়ে সাধারণ</td></tr>
+    <tr><td><b>List</b></td><td>নির্দিষ্ট মানের তালিকা</td><td>region (<code>'BD','IN'</code>), status</td></tr>
+    <tr><td><b>Hash</b></td><td><code>hash(key) mod N</code></td><td>সুষম বিতরণ, hot spot এড়ানো; range query-তে সাহায্য নয়</td></tr>
+    <tr><td><b>Composite</b></td><td>Range তারপর hash/list</td><td>মাস অনুযায়ী, প্রতি মাসে tenant-hash</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL declarative partitioning (10+)
+CREATE TABLE events (
+  id BIGINT GENERATED ALWAYS AS IDENTITY,
+  tenant_id INT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  payload JSONB,
+  PRIMARY KEY (id, created_at)           -- PK-তে partition key থাকতেই হবে
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE events_2024_05 PARTITION OF events FOR VALUES FROM ('2024-05-01') TO ('2024-06-01');
+CREATE TABLE events_2024_06 PARTITION OF events FOR VALUES FROM ('2024-06-01') TO ('2024-07-01');
+
+-- pruning: শুধু events_2024_05 স্ক্যান হবে
+EXPLAIN SELECT * FROM events WHERE created_at &gt;= '2024-05-10' AND created_at &lt; '2024-05-20';
+
+-- পুরনো data ফেলা: তাৎক্ষণিক, কোনো বড় DELETE/vacuum নয়
+ALTER TABLE events DETACH PARTITION events_2024_05;
+DROP TABLE events_2024_05;
+
+-- MySQL
+-- CREATE TABLE events (...) PARTITION BY RANGE (TO_DAYS(created_at)) (PARTITION p202405 VALUES LESS THAN (TO_DAYS('2024-06-01')), ...);</code></pre>
+
+  <div class="note">
+    <p>Dialect: SQLite partitioning সমর্থন করে না (তাই static উদাহরণ)। PostgreSQL ও MySQL-এ partition key অবশ্যই PK/UNIQUE constraint-এর অংশ হতে হয় (global unique index নেই)। সাধারণত নতুন partition আগে থেকে তৈরি রাখুন (<code>pg_partman</code>, cron) — না থাকলে insert fail বা default partition-এ জমা হয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Partitioning</th><th>Sharding</th></tr>
+    <tr><td>কোথায়</td><td>একই server/instance</td><td>একাধিক server</td></tr>
+    <tr><td>Application-এর জানা</td><td>স্বচ্ছ (এক table)</td><td>Router/shard-aware (বা Vitess/Citus সামলায়)</td></tr>
+    <tr><td>উদ্দেশ্য</td><td>Query pruning, maintenance, lifecycle</td><td>Write/storage scale-out</td></tr>
+    <tr><td>Cross-partition query/transaction</td><td>স্বাভাবিক (এক DB)</td><td>কঠিন</td></tr>
+    <tr><td>ব্যর্থতা</td><td>এক server — SPOF</td><td>আংশিক ব্যর্থতা</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Partition key query-তে না থাকলে pruning হয় না — সব partition স্ক্যান (এবং বেশি partition = planning overhead)। "বেশি partition বেশি ভালো" নয়; হাজার-হাজার partition planner ধীর করে। আর partitioning index-এর বিকল্প নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কোন কোন ক্ষেত্রে partitioning কোনো উপকার করে না?</li>
+    <li>Partition key কেমন নির্বাচন? (সবসময় query-তে থাকা, সাধারণত time)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Wide-column/DynamoDB ধাঁচের query-first modeling ও highly-scalable schema design</h2>
+  <div class="say">
+    <p>Cassandra/DynamoDB-তে schema আগে entity দিয়ে নয়, <b>আগে query দিয়ে</b> ডিজাইন হয়: প্রতিটি প্রধান query-র জন্য আলাদা table (denormalized, ডুপ্লিকেট ঠিক আছে)। Primary key = <b>Partition key</b> (data কোন node-এ — hash) + <b>Clustering/Sort key</b> (partition-এর ভেতরে sorted)। Query অবশ্যই partition key দিয়ে। Join নেই; read-এ efficiency পেতে write-এ ডুপ্লিকেশন।</p>
+  </div>
+
+<pre><code class="language-sql">-- Cassandra (CQL): "একজন user-এর সাম্প্রতিক order" — query-first
+CREATE TABLE orders_by_user (
+  user_id  uuid,
+  order_ts timestamp,
+  order_id uuid,
+  total    int,
+  PRIMARY KEY ((user_id), order_ts, order_id)       -- partition key = user_id, clustering = order_ts
+) WITH CLUSTERING ORDER BY (order_ts DESC);
+
+SELECT * FROM orders_by_user WHERE user_id = ? LIMIT 20;   -- এক partition, sorted, দ্রুত
+
+-- ভিন্ন query ("দিন অনুযায়ী সব order") = আলাদা table (denormalized কপি)
+CREATE TABLE orders_by_day (day date, order_ts timestamp, order_id uuid, user_id uuid, total int,
+  PRIMARY KEY ((day), order_ts, order_id));
+-- ⚠ day একা partition key হলে "hot partition" (একদিনের সব write এক node-এ) → (day, bucket) যৌগিক key</code></pre>
+
+  <h3>Scalable schema সাধারণ নীতি (SQL ও NoSQL উভয়ে)</h3>
+  <ul>
+    <li><b>Partition key সুষম ও high-cardinality;</b> hot partition/hot key এড়ান (time-only key নয়; bucket/salt)।</li>
+    <li><b>Partition আকার সীমিত</b> (Cassandra: ~১০০ MB / ১ লক্ষ cell-এর কাছাকাছি সুপারিশ) — unbounded partition নয়।</li>
+    <li><b>Single-partition operation:</b> একসাথে বদলায় এমন data এক partition/aggregate-এ।</li>
+    <li><b>Idempotent write, immutable/append-only event</b> — replay ও retry নিরাপদ।</li>
+    <li><b>TTL/retention</b> বিল্ট-ইন (Cassandra TTL, DynamoDB TTL, Redis EXPIRE)।</li>
+    <li><b>Denormalize জেনেবুঝে</b> এবং sync কৌশল (events/CDC) রাখুন।</li>
+    <li><b>Secondary index সাবধানে</b> — Cassandra-তে high-cardinality secondary index বিপজ্জনক; DynamoDB-তে GSI আলাদা table-এর মতো খরচ।</li>
+    <li><b>Big data basics:</b> hot data (OLTP) ও cold/analytics data আলাদা; stream (Kafka) → warehouse/lake — বিস্তারিত <a href="db-ops.html">ETL, Data Warehouse ও Big Data</a>।</li>
+  </ul>
+
+<pre><code class="language-text">DynamoDB single-table design (সংক্ষেপে)
+PK              SK                    data
+USER#42         PROFILE               {name, email}
+USER#42         ORDER#2024-05-01#9001 {total}
+USER#42         ORDER#2024-05-03#9002 {total}
+-- Query(PK = USER#42, SK begins_with ORDER#)  → user-এর সব order, এক request
+-- Hot partition এড়াতে write sharding (suffix #0..#9)</code></pre>
+
+  <div class="trap">
+    <p>Cassandra/DynamoDB-তে "পরে ভাবব কী query লাগবে" — বিপর্যয়। Access pattern পরিবর্তন মানে table re-design ও data migration। যেখানে ad-hoc query অনিশ্চিত, সেখানে relational ভালো।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Hot partition কীভাবে ধরবেন ও সারাবেন? (metrics: per-partition throttling; salting/bucketing)</li>
+    <li>DynamoDB on-demand বনাম provisioned capacity? RCU/WCU কী?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Redis, MongoDB, Cassandra, Neo4j — কোনটা কেন? (সংক্ষিপ্ত তুলনা ও pitfalls)</h2>
+  <div class="say">
+    <p>প্রতিটি DB একটি নির্দিষ্ট trade-off: <b>Redis</b> = in-memory, microsecond latency, সরল structure (cache/session/counter/queue)। <b>MongoDB</b> = flexible document, secondary index, aggregation pipeline, replica set + sharding। <b>Cassandra</b> = leaderless, linear write scale, multi-DC, query-first। <b>Neo4j</b> = native graph traversal। <b>DynamoDB</b> = managed, predictable single-digit-ms, serverless scale।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>DB</th><th>শক্তি</th><th>সতর্কতা</th></tr>
+    <tr><td>Redis</td><td>Cache, TTL, atomic ops, pub/sub, sorted set, streams</td><td>RAM-সীমিত; persistence নির্ভরযোগ্যতা configuration-নির্ভর; cache stampede, eviction policy, <code>KEYS *</code> production-এ নিষিদ্ধ; Redlock বিতর্ক</td></tr>
+    <tr><td>MongoDB</td><td>Developer-friendly, nested data, horizontal scale</td><td>Schema discipline (validation), unbounded array, multi-doc transaction খরচ, shard key ভুল = আজীবন কষ্ট, <code>$lookup</code> join ব্যয়বহুল</td></tr>
+    <tr><td>Cassandra</td><td>Massive write, multi-DC HA, no SPOF</td><td>Ad-hoc query নেই, tombstone (delete/TTL), repair, modeling শিখতে কঠিন, eventual</td></tr>
+    <tr><td>DynamoDB</td><td>Zero-ops, autoscale, global tables</td><td>Access pattern আগে ঠিক; hot partition; খরচ (read/write unit); item ৪০০ KB; vendor lock-in</td></tr>
+    <tr><td>Neo4j</td><td>Deep relationship query (6 degrees)</td><td>Scale-out কঠিন; SQL-এ recursive CTE প্রায়ই যথেষ্ট</td></tr>
+    <tr><td>Elasticsearch</td><td>Search, analytics, logs</td><td>Primary store নয়; mapping explosion; heap tuning</td></tr>
+  </table></div>
+
+<pre><code class="language-python"># Python-এ cache-aside (Redis) — সবচেয়ে সাধারণ NoSQL ব্যবহার
+import json, redis
+r = redis.Redis()
+
+def get_user(uid):
+    key = f"user:{uid}"
+    if (hit := r.get(key)):                      # ১) cache hit
+        return json.loads(hit)
+    user = db_fetch_user(uid)                    # ২) miss → DB (source of truth)
+    r.setex(key, 300, json.dumps(user))          # ৩) TTL সহ cache (stampede এড়াতে jitter)
+    return user
+
+def update_user(uid, data):
+    db_update_user(uid, data)
+    r.delete(f"user:{uid}")                      # invalidate (write-around)</code></pre>
+
+  <div class="follow"><ul>
+    <li>Cache stampede কী ও কীভাবে ঠেকাবেন? (lock/single-flight, TTL jitter, stale-while-revalidate)</li>
+    <li>Cache invalidation কেন কঠিন? (write-through বনাম invalidate; race)</li>
+  </ul></div>
+</section>
+
+<!-- ============ QUIZ ============ -->
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) Network partition চলাকালীন একটি সিস্টেম minority পক্ষের node-গুলোকে request reject করায় যাতে stale data না যায়। সিস্টেমটি CAP-এ কী?</p>
+  <ul>
+    <li>AP</li>
+    <li data-correct>CP — availability ছেড়ে consistency রক্ষা</li>
+    <li>CA</li>
+    <li>এটা CAP-এর বিষয়ই নয়</li>
+  </ul>
+  <div class="explain">Partition-এ উত্তর না দিয়ে (unavailable) consistency রাখা = CP (যেমন etcd, ZooKeeper, HBase)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) N=5, W=3, R=2 হলে কী বলা যায়?</p>
+  <ul>
+    <li>R+W=5 = N, তাই strong consistency নিশ্চিত</li>
+    <li data-correct>R+W=5 N-এর সমান, বেশি নয় — read stale হতে পারে (overlap নিশ্চিত নয়)</li>
+    <li>R+W&gt;N, তাই strong</li>
+    <li>W কম, তাই কখনো stale নয়</li>
+  </ul>
+  <div class="explain">Overlap নিশ্চিত করতে R+W &gt; N লাগে। এখানে ৫ = ৫, তাই write-পাওয়া ৩টি আর read-করা ২টি আলাদা হতে পারে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>hash(key) % N</code> sharding-এ ৩ থেকে ৪ node করলে প্রায় কত শতাংশ key সরে, আর consistent hashing-এ?</p>
+  <ul>
+    <li>দুটোতেই ~২৫%</li>
+    <li data-correct>modulo-তে প্রায় ~৭৫%, consistent hashing-এ ~২৫%</li>
+    <li>modulo-তে ০%</li>
+    <li>দুটোতেই ১০০%</li>
+  </ul>
+  <div class="explain">Modulo-তে N বদলালে বেশির ভাগ key-র residue বদলায়; ring-এ শুধু নতুন node-এর অংশ (~১/৪) সরে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) Blog post-এর comment (লক্ষ লক্ষ হতে পারে) MongoDB-তে কীভাবে রাখবেন?</p>
+  <ul>
+    <li>Post document-এর ভেতরে embedded array</li>
+    <li data-correct>আলাদা collection, <code>post_id</code>-তে index (reference); শুধু সাম্প্রতিক কয়েকটি embed (subset pattern)</li>
+    <li>Comment রাখবেনই না</li>
+    <li>প্রতি comment-এর জন্য আলাদা database</li>
+  </ul>
+  <div class="explain">Unbounded array ১৬ MB document সীমা ও write amplification ডেকে আনে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) নতুন startup, সাধারণ web app। "Scale-এর জন্য MongoDB নেব?" সবচেয়ে ভালো উত্তর?</p>
+  <ul>
+    <li>হ্যাঁ, NoSQL সবসময় স্কেলেবল</li>
+    <li data-correct>প্রথমে access pattern ও consistency জানব; অনিশ্চিত হলে PostgreSQL (jsonb সহ) — প্রয়োজন প্রমাণিত হলে বিশেষায়িত store</li>
+    <li>সরাসরি Cassandra</li>
+    <li>কোনো database লাগবে না</li>
+  </ul>
+  <div class="explain">বেশির ভাগ application-এর scale PostgreSQL + replica + cache-এ সামলানো যায়। প্রয়োজন-ভিত্তিক সিদ্ধান্ত।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) Async replication-এ leader হঠাৎ crash করল এবং follower promote হলো। কী ঝুঁকি?</p>
+  <ul>
+    <li>কোনো ঝুঁকি নেই</li>
+    <li data-correct>যেসব commit follower-এ পৌঁছায়নি তা হারাতে পারে; পুরনো leader ফিরে এলে split-brain/diverge হতে পারে — fencing দরকার</li>
+    <li>Data দ্বিগুণ হয়ে যাবে</li>
+    <li>Schema মুছে যাবে</li>
+  </ul>
+  <div class="explain">Async-এ RPO > 0; split-brain এড়াতে পুরনো leader fence করতে হয়।</div>
+</div>
+
+<!-- ============ FLASHCARDS ============ -->
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">CAP-এ C, A, P?</div><div class="b">C = linearizability, A = প্রতিটি জীবিত node উত্তর দেয়, P = partition সহ্য। Partition অনিবার্য → বাছাই C বনাম A।</div></div>
+  <div class="fcard"><div class="f">PACELC?</div><div class="b">Partition হলে A/C; নইলে (Else) Latency/Consistency trade-off।</div></div>
+  <div class="fcard"><div class="f">Quorum শর্ত?</div><div class="b">R + W &gt; N → read সর্বশেষ write-এর replica ছুঁয়ে যায়।</div></div>
+  <div class="fcard"><div class="f">BASE?</div><div class="b">Basically Available, Soft state, Eventually consistent — ACID-এর বিপরীত দর্শন।</div></div>
+  <div class="fcard"><div class="f">Embed বনাম reference?</div><div class="b">একসাথে পড়া ও বাউন্ডেড → embed; অসীম/আলাদা query/বহু-জায়গা-refer → reference।</div></div>
+  <div class="fcard"><div class="f">Sharding বনাম partitioning?</div><div class="b">Partitioning: একই server-এ table ভাগ। Sharding: একাধিক server-এ data ভাগ।</div></div>
+  <div class="fcard"><div class="f">Good shard key?</div><div class="b">High cardinality, সুষম, query-তে থাকে, immutable; monotonic নয়।</div></div>
+  <div class="fcard"><div class="f">Consistent hashing কেন?</div><div class="b">Node বদলালে শুধু ~K/N key সরে; vnode দিয়ে সুষম বিতরণ।</div></div>
+  <div class="fcard"><div class="f">Replication ≠ ?</div><div class="b">Backup। ভুল DELETE সব replica-য় যায়।</div></div>
+  <div class="fcard"><div class="f">Split-brain?</div><div class="b">দুই node নিজেকে leader ভেবে লেখে; fencing/quorum election দিয়ে ঠেকাতে হয়।</div></div>
+  <div class="fcard"><div class="f">Cassandra primary key?</div><div class="b">Partition key (node নির্ধারণ) + clustering key (partition-এর ভেতর order)। Query-first।</div></div>
+  <div class="fcard"><div class="f">NoSQL কখন?</div><div class="b">বিশাল write scale, multi-region HA, নির্দিষ্ট pattern, graph/search/vector — নইলে default PostgreSQL।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>NoSQL = ছাতা-শব্দ: document, KV, wide-column, graph (+ time-series, search, vector); schema "নেই" নয়, app-এ সরে যায়।</li>
+  <li>Default PostgreSQL (jsonb সহ); NoSQL নির্দিষ্ট কারণে; polyglot-এর ops ও sync দাম আছে।</li>
+  <li>Document: embed (বাউন্ডেড, একসাথে পড়া) বনাম reference (অসীম/shared); subset, bucket, extended reference।</li>
+  <li>CAP: P অনিবার্য; partition-এ CP (error) বনাম AP (stale/conflict); PACELC-এ latency/consistency; ACID-C ≠ CAP-C।</li>
+  <li>Eventual: read-your-writes, LWW/vector clock/CRDT, quorum R+W&gt;N, tunable consistency।</li>
+  <li>Replication: leader–follower (async/sync/semi-sync), multi-leader (conflict), leaderless; logical vs physical; failover + fencing; replication ≠ backup।</li>
+  <li>Sharding = শেষ উপায়: range/hash/directory; shard key সুষম + query-aligned; cross-shard join/txn কঠিন; vnode/consistent hashing।</li>
+  <li>Partitioning (এক server): pruning, DROP PARTITION; key query-তে থাকতে হবে; PK-তে partition key।</li>
+  <li>Scale সিঁড়ি: index → cache → vertical → replica → partition → shard → polyglot।</li>
+  <li>Wide-column: query-first, partition key + clustering key, hot partition এড়াতে bucket।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+  /* ============ CAP explorer ============ */
+  var cap, capLogs=[];
+  function capInit(){ cap={n1:{v:1,ts:0},n2:{v:1,ts:0},clock:0,part:false,lost:[]}; capLogs=[]; capDraw(); }
+  function capMode(){return $("capMode").value;}
+  function capLog(m){capLogs.push(m); capDraw();}
+  function capDraw(){
+    function node(name,n){return '<div style="flex:1;min-width:130px;text-align:center;border:2px solid var(--line);border-radius:12px;padding:10px;background:var(--surface)"><b>'+name+'</b><div style="font:700 26px var(--mono);margin:6px 0">x = '+n.v+'</div><div style="font-size:12.5px;color:var(--ink-2)">version/ts: '+n.ts+'</div></div>';}
+    var link=cap.part?'<div style="flex:0 0 80px;text-align:center;color:var(--bad);font-weight:700">✂️<br>partition</div>':'<div style="flex:0 0 80px;text-align:center;color:var(--good);font-weight:700">⇄<br>sync</div>';
+    $("capStage").innerHTML='<div style="display:flex;gap:10px;align-items:center">'+node("N1",cap.n1)+link+node("N2",cap.n2)+'</div>';
+    $("capNet").className="pill "+(cap.part?"r":"g"); $("capNet").textContent="Network: "+(cap.part?"partitioned":"সচল");
+    $("capPart").textContent=cap.part?"🔌 Partition বন্ধ (heal ছাড়া)":"🔌 Partition চালু";
+    $("capLog").textContent=capLogs.length?capLogs.join("\n"):"একটি action চাপুন। প্রথমে partition ছাড়া write/read, তারপর partition চালু করে CP ও AP তুলনা করুন।";
+  }
+  function capWrite(which,val){
+    var node=which===1?cap.n1:cap.n2, other=which===1?cap.n2:cap.n1, tag="N"+which;
+    if(!cap.part){ cap.clock++; node.v=val; node.ts=cap.clock; other.v=val; other.ts=cap.clock; return capLog("✓ "+tag+": write x="+val+" — দুই node-এ replicate হলো (strongly consistent)"); }
+    if(capMode()==="CP") return capLog("✗ "+tag+": write x="+val+" REJECTED — peer-এ পৌঁছানো যায় না, quorum নেই → UNAVAILABLE (Consistency রক্ষা, Availability গেল)");
+    cap.clock++; node.v=val; node.ts=cap.clock; capLog("✓ "+tag+": write x="+val+" গ্রহণ (শুধু "+tag+"-এ) — AVAILABLE, কিন্তু অপর node জানে না → diverge");
+  }
+  function capRead(which){
+    var node=which===1?cap.n1:cap.n2, other=which===1?cap.n2:cap.n1, tag="N"+which;
+    if(!cap.part) return capLog("✓ "+tag+": read x → "+node.v+" (সর্বশেষ)");
+    if(capMode()==="CP") return capLog("✗ "+tag+": read REJECTED — সর্বশেষ value নিশ্চিত করা যায় না → UNAVAILABLE");
+    var stale=other.ts>node.ts;
+    capLog((stale?"⚠ ":"✓ ")+tag+": read x → "+node.v+(stale?" — STALE! অপর node-এ নতুন value ("+other.v+") আছে (Consistency গেল, Availability রইল)":""));
+  }
+  function capHeal(){
+    cap.part=false;
+    if(cap.n1.v!==cap.n2.v){
+      var w=cap.n1.ts>=cap.n2.ts?cap.n1:cap.n2, l=w===cap.n1?cap.n2:cap.n1;
+      capLog("🔗 Heal: conflict (N1="+cap.n1.v+", N2="+cap.n2.v+") → Last-Write-Wins: x="+w.v+" জিতল, x="+l.v+" নীরবে হারিয়ে গেল (lost update!)। কখনো vector clock/CRDT/app merge লাগে।");
+      l.v=w.v; l.ts=w.ts;
+    } else capLog("🔗 Heal: দুই node ইতিমধ্যে একই — কোনো conflict নেই।");
+  }
+  $("capPart").onclick=function(){ if(cap.part) capHeal(); else { cap.part=true; capLog("✂️ Network partition ঘটল — N1 ও N2 পরস্পরকে পায় না। Mode: "+capMode()); } };
+  $("capW1").onclick=function(){capWrite(1,2);}; $("capW2").onclick=function(){capWrite(2,3);};
+  $("capR1").onclick=function(){capRead(1);}; $("capR2").onclick=function(){capRead(2);};
+  $("capHeal").onclick=capHeal; $("capReset").onclick=capInit; $("capMode").onchange=function(){capLog("Mode বদলে "+capMode());};
+  capInit();
+
+  /* ============ Quorum calculator ============ */
+  var LAT=[5,12,30,80,200,250,300];
+  function qr(){
+    var N=Math.max(1,Math.min(7,parseInt($("qrN").value,10)||1)), R=Math.max(1,Math.min(N,parseInt($("qrR").value,10)||1)), W=Math.max(1,Math.min(N,parseInt($("qrW").value,10)||1));
+    $("qrN").value=N; $("qrR").value=R; $("qrW").value=W;
+    var strong=R+W>N, lat=LAT.slice(0,N).sort(function(a,b){return a-b;});
+    var wl=lat[W-1], rl=lat[R-1];
+    var out='<p><span class="pill '+(strong?"g":"y")+'">R+W = '+(R+W)+(strong?" > ":" ≤ ")+'N = '+N+'</span> '+(strong?'<b>Read সর্বশেষ write দেখবে</b> (অন্তত '+(R+W-N)+'টি replica উভয়ে common)।':'<b>Eventual consistency</b> — stale read সম্ভব (overlap নিশ্চিত নয়)।')+'</p>'+
+    '<ul><li>Write সহ্য করে <b>'+(N-W)+'</b>টি replica-র ব্যর্থতা (W='+W+' ack লাগে)।</li>'+
+    '<li>Read সহ্য করে <b>'+(N-R)+'</b>টি replica-র ব্যর্থতা (R='+R+' উত্তর লাগে)।</li>'+
+    '<li>আনুমানিক write latency ≈ <b>'+wl+' ms</b> ('+W+'-তম দ্রুততম replica), read ≈ <b>'+rl+' ms</b> ('+R+'-তম)।</li>'+
+    (W===N?'<li>⚠ W=N: একটি replica ডাউন হলেই write ব্যর্থ — availability কম।</li>':'')+
+    (2*W<=N?'<li>⚠ W ≤ N/2: দুই concurrent write আলাদা replica-সেটে যেতে পারে — write-write conflict সম্ভব (W > N/2 চাই)।</li>':'')+
+    '<li>Cassandra নাম: '+(W===1?"ONE":(W===N?"ALL":(W===Math.floor(N/2)+1?"QUORUM":"কাস্টম")))+' (write), '+(R===1?"ONE":(R===N?"ALL":(R===Math.floor(N/2)+1?"QUORUM":"কাস্টম")))+' (read)।</li></ul>';
+    $("qrOut").innerHTML=out;
+  }
+  ["qrN","qrR","qrW"].forEach(function(id){$(id).addEventListener("input",qr);$(id).addEventListener("change",qr);});
+  function preset(n,r,w){return function(){$("qrN").value=n;$("qrR").value=r;$("qrW").value=w;qr();};}
+  $("qrP1").onclick=preset(3,2,2);$("qrP2").onclick=preset(3,1,3);$("qrP3").onclick=preset(3,3,1);$("qrP4").onclick=preset(3,1,1);
+  qr();
+
+  /* ============ Consistent-hash ring ============ */
+  var NAMES=["A","B","C","D","E","F","G","H"], COLORS=["#1d4ed8","#c2410c","#157f3b","#b45309","#6d28d9","#b42318","#0f766e","#be185d"];
+  var nodes=["A","B","C"], prevOwner=null, prevNodes=null, M=3600;
+  function fnv(s){var x=2166136261;for(var i=0;i<s.length;i++){x^=s.charCodeAt(i);x=Math.imul(x,16777619)>>>0;}
+    x^=x>>>16; x=Math.imul(x,2246822507)>>>0; x^=x>>>13; x=Math.imul(x,3266489909)>>>0; x^=x>>>16; return x>>>0;}
+  function pos(s){return fnv(s)%M;}
+  var DRAW=60, SAMPLE=1000;
+  function ringPoints(ns,v){var p=[];ns.forEach(function(n){for(var i=0;i<v;i++)p.push({p:pos(n+"#"+i),n:n});});p.sort(function(a,b){return a.p-b.p;});return p;}
+  function own(ring,kp){for(var i=0;i<ring.length;i++){if(ring[i].p>=kp)return ring[i].n;}return ring[0].n;}
+  function ang(p){return p/M*2*Math.PI-Math.PI/2;}
+  function ch(changed){
+    var v=parseInt($("chV").value,10), ring=ringPoints(nodes,v), svg="";
+    var cx=150,cy=135,r=100;
+    svg+='<circle cx="'+cx+'" cy="'+cy+'" r="'+r+'" fill="none" style="stroke:var(--line)" stroke-width="2"/>';
+    var col=function(n){return COLORS[NAMES.indexOf(n)];};
+    var cnt={}; nodes.forEach(function(n){cnt[n]=0;});
+    var ownerNow={}, i;
+    for(i=0;i<SAMPLE;i++){var o=own(ring,pos("key"+i)); ownerNow[i]=o; cnt[o]++;}
+    // draw keys
+    for(i=0;i<DRAW;i++){var kp=pos("key"+i), a=ang(kp), o2=own(ring,kp);
+      svg+='<circle cx="'+(cx+(r-14)*Math.cos(a)).toFixed(1)+'" cy="'+(cy+(r-14)*Math.sin(a)).toFixed(1)+'" r="3.2" fill="'+col(o2)+'" opacity="0.85"/>'; }
+    // draw node points
+    ring.forEach(function(pt){var a=ang(pt.p);
+      svg+='<rect x="'+(cx+r*Math.cos(a)-5).toFixed(1)+'" y="'+(cy+r*Math.sin(a)-5).toFixed(1)+'" width="10" height="10" rx="2" fill="'+col(pt.n)+'" style="stroke:var(--bg)" stroke-width="1.5"/>';});
+    // legend
+    nodes.forEach(function(n,k){svg+='<rect x="'+(20+k*34)+'" y="250" width="10" height="10" rx="2" fill="'+col(n)+'"/><text x="'+(34+k*34)+'" y="259" font-size="11" fill="currentColor">'+n+'</text>';});
+    svg+='<text x="150" y="140" text-anchor="middle" font-size="12" fill="currentColor" style="opacity:.7">hash ring</text>';
+    $("chSvg").innerHTML=svg;
+    var msg="Nodes: "+nodes.join(", ")+"  | vnode/node: "+v+"\nবিতরণ (১০০০ key): "+nodes.map(function(n){return n+"="+cnt[n];}).join("  ");
+    if(changed&&prevOwner){
+      var moved=0; for(i=0;i<SAMPLE;i++){ if(prevOwner[i]!==ownerNow[i]) moved++; }
+      var movedMod=0; for(i=0;i<SAMPLE;i++){ var h=fnv("key"+i); if(h%prevNodes!==h%nodes.length) movedMod++; }
+      msg+="\n\nসদ্য পরিবর্তন: "+prevNodes+" → "+nodes.length+" node\nConsistent hashing: "+(moved/SAMPLE*100).toFixed(1)+"% key সরেছে   |   hash % N হলে: "+(movedMod/SAMPLE*100).toFixed(1)+"% সরত";
+    } else msg+="\n\nNode যোগ/বাদ দিয়ে দেখুন কতগুলো key সরে।";
+    $("chLog").textContent=msg; prevOwner=ownerNow;
+  }
+  function snapshot(){var v=parseInt($("chV").value,10), ring=ringPoints(nodes,v), o={}; for(var i=0;i<SAMPLE;i++) o[i]=own(ring,pos("key"+i)); prevOwner=o; prevNodes=nodes.length;}
+  $("chAdd").onclick=function(){ if(nodes.length>=8) return; snapshot(); nodes.push(NAMES[nodes.length]); ch(true); };
+  $("chRem").onclick=function(){ if(nodes.length<=1) return; snapshot(); nodes.pop(); ch(true); };
+  $("chV").onchange=function(){ prevOwner=null; ch(false); };
+  ch(false);
+})();
+</script>
+</body>
+</html>

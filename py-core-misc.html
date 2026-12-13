@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Core Quick-fire — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-core-misc">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Basic · টপিক ৫</span>
+  <h1>Core Quick-fire: str/repr, Serialization, PEP 8, pip, Operators, Comprehension ও ১০টি Gotcha</h1>
+  <p class="lead">Interview-এর "ছোট প্রশ্ন"-গুলো ছোট নয় — <code>str</code> বনাম <code>repr</code>, <code>pickle</code> কেন বিপজ্জনক, <code>capitalize()</code> বাকি অক্ষর কী করে, list comprehension সত্যিই কেন দ্রুত, <code>round(2.5)</code> কেন 2। প্রতিটির সঠিক ও গভীর উত্তর এখানে — source note-এর ভুলগুলো ঠিক করে, runnable code ও প্রতিটি gotcha-র predicted output-সহ।</p>
+  <div class="meta-row"><span>⏱ ~৫০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + ১০ Gotcha + Truthiness Explorer + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> নিচের map-এ প্রতিটি প্রশ্ন কোন "ক্ষেত্র"-এর অংশ তা দেখুন। Quick-fire প্রশ্নে তিন লাইনে সঠিক উত্তর দিয়ে <i>একটি গভীরতার সংকেত</i> (internals, trap, version) যোগ করাই কৌশল।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  ROOT(("Core<br/>Quick-fire"))
+  ROOT --> A["Objects &amp; text"]
+  ROOT --> B["Style &amp; tooling"]
+  ROOT --> C["Language rules"]
+  ROOT --> D["Performance"]
+  A --> A1["str vs repr"]
+  A --> A2["capitalize / title / upper"]
+  A --> A3["Serialization<br/>(pickle, json, marshal)"]
+  B --> B1["PEP 8 · PEP 20<br/>black · ruff · mypy"]
+  B --> B2["pip · venv · wheels<br/>pyproject · uv"]
+  C --> C1["Literals"]
+  C --> C2["not / is / in"]
+  C --> C3["help / dir / vars"]
+  C --> C4["১০ Gotcha"]
+  D --> D1["List comprehension<br/>vs for loop"]
+  D --> D2["Generator intro"]
+  D --> D3[".pyc vs .py"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>str()</code> বনাম <code>repr()</code> — পার্থক্য কী?</h2>
+  <div class="say">
+    <p><code>str(obj)</code> (→ <code>__str__</code>) বানায় <b>মানুষের জন্য readable</b> রূপ — user-facing output। <code>repr(obj)</code> (→ <code>__repr__</code>) বানায় <b>developer-এর জন্য unambiguous</b> রূপ — debugging/log, আদর্শভাবে এমন string যা <code>eval()</code> করলে সমান object ফিরে আসে (<code>datetime.date(2024, 1, 15)</code>)। <code>print()</code> <code>str</code> ব্যবহার করে; REPL ও container-এর ভেতরের element দেখাতে <code>repr</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import datetime
+d = datetime.date(2024, 1, 15)
+print("str :", str(d))                  # 2024-01-15
+print("repr:", repr(d))                 # datetime.date(2024, 1, 15)
+print("eval(repr(d)) == d :", eval(repr(d), {"datetime": datetime}) == d)
+
+s = "hello\nworld"
+print("\nstr  →", str(s))               # newline আসল line-break
+print("repr →", repr(s))                # 'hello\nworld' — quote ও escape সহ
+print("'5' vs 5 →", repr("5"), repr(5)) # type পার্থক্য repr-এ দেখা যায়
+
+# container সবসময় ভেতরের element-এর repr ব্যবহার করে
+print("\nlist:", ["a", 1, d])            # str(list) = repr-এর ছাঁচে
+tab = "tab\t"
+print("f-string {x!r} →", f"{tab!r}", "| {x!s} →", f"{tab!s}|")
+
+# fallback নিয়ম
+class OnlyRepr:
+    def __repr__(self): return "OnlyRepr()"
+class OnlyStr:
+    def __str__(self): return "friendly"
+class Both:
+    def __str__(self): return "friendly"
+    def __repr__(self): return "Both()"
+
+print("\nOnlyRepr  print:", OnlyRepr(), "| repr:", repr(OnlyRepr()))       # str → repr-এ fallback
+print("OnlyStr   print:", OnlyStr(), "| repr:", repr(OnlyStr())[:20] + "…")  # repr → default <...at 0x…>
+print("Both      print:", Both(), "| repr:", repr(Both()), "| in list:", [Both()])</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>__str__</code> / <code>str()</code></th><th><code>__repr__</code> / <code>repr()</code></th></tr>
+    <tr><td>উদ্দেশ্য</td><td>readable, শেষ-ব্যবহারকারীর জন্য</td><td>unambiguous, ডেভেলপারের জন্য</td></tr>
+    <tr><td>কে ব্যবহার করে</td><td><code>print</code>, <code>str()</code>, <code>format</code>, f-string (default)</td><td>REPL, debugger, <code>logging %r</code>, container-এর ভেতরে, <code>!r</code></td></tr>
+    <tr><td>Fallback</td><td>না থাকলে <code>__repr__</code></td><td>না থাকলে <code>&lt;Class object at 0x…&gt;</code></td></tr>
+    <tr><td>আদর্শ</td><td>সুন্দর/সংক্ষিপ্ত</td><td><code>eval</code>-যোগ্য, না হলে <code>&lt;…&gt;</code> ছাঁচে তথ্যবহুল</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>নিয়ম:</b> সবসময় <code>__repr__</code> লিখুন (debug-এর জন্য), <code>__str__</code> কেবল আলাদা user-friendly রূপ চাইলে। কারণ <code>__str__</code>-এর fallback আছে <code>__repr__</code>, উল্টোটা নেই। <code>@dataclass</code> ও <code>namedtuple</code> স্বয়ংক্রিয়ভাবে ভালো <code>__repr__</code> দেয়। Log-এ string interpolate করলে <code>{x!r}</code> ব্যবহার করুন — trailing space/newline/<code>"5"</code> বনাম <code>5</code> ধরা পড়ে।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note-এর সংজ্ঞা ঠিক, কিন্তু অসম্পূর্ণ — "unambiguous" মানে সাধারণত <b>eval-able</b> (আদর্শ, গ্যারান্টি নয়)। আর container-এর <code>print</code> ভেতরের object-এর <code>__str__</code> নয় <code>__repr__</code> ডাকে — তাই কেবল <code>__str__</code> লিখলে <code>print([obj])</code>-এ ভালো রূপ আসে না। <code>__repr__</code>-এ sensitive data (password/token) রাখবেন না — log-এ ফাঁস হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__format__</code> কী? (f-string-এ <code>{x:&gt;10}</code> format spec)</li>
+    <li><code>__repr__</code>-এ সবসময় class name রাখা ভালো কেন? (<code>type(self).__name__</code> — subclass-এ সঠিক)</li>
+    <li><code>reprlib</code> কেন? (বড় container-এর সংক্ষিপ্ত repr)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Serialization ও Deserialization কী? (pickle বনাম json বনাম marshal)</h2>
+  <div class="say">
+    <p><b>Serialization</b> হলো memory-র object/data-structure-কে এমন একটি <b>byte stream বা text</b>-এ রূপান্তর করা যা file-এ রাখা বা network-এ পাঠানো যায়; <b>deserialization</b> তার উল্টো — সেই stream থেকে আবার object/data তৈরি। Python-এ প্রধান পাঁচটি: <b><code>json</code></b> (text, language-neutral, সীমিত type), <b><code>pickle</code></b> (binary, Python-specific, প্রায় সব object, <i>নিরাপত্তা-ঝুঁকিপূর্ণ</i>), <b><code>marshal</code></b> (internal, <code>.pyc</code>-এর জন্য), এবং বাইরের <b>protobuf / msgpack / Avro</b>।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Source note-এর ভুল:</b> "…recreate the actual <i>Java object</i> in memory" — serialization Java-নির্দিষ্ট ধারণা নয়, সব ভাষায় আছে। Python-এ pickle <i>Python object</i> ফিরিয়ে আনে; JSON শুধু সমতুল্য <i>data</i> (dict/list/str/number) ফেরত দেয় — আসল class instance নয়।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  O["Python object<br/>(memory-তে)"] -- "serialize / dump" --> B["bytes বা text<br/>(file / network / cache)"]
+  B -- "deserialize / load" --> O2["নতুন object<br/>(সমান মান, আলাদা identity)"]
+  B --- J["json: text, নিরাপদ"]
+  B --- P["pickle: binary, Python-only,<br/>load = code execution ঝুঁকি"]
+  B --- M["marshal: .pyc, অস্থির format"]
+  B --- X["protobuf / msgpack / Avro:<br/>cross-language, schema/compact"]
+  </pre>
+
+<pre><code class="language-python" data-run>import json, pickle, marshal, datetime
+
+data = {"name": "Rahim", "scores": (90, 85), "tags": {"a", "b"}, "age": 30}
+
+# ---------- JSON ----------
+try:
+    json.dumps(data)
+except TypeError as e:
+    print("json:", e)                       # set সমর্থিত নয়
+
+safe = {**data, "tags": sorted(data["tags"])}
+txt = json.dumps(safe, ensure_ascii=False)
+print(txt)
+back = json.loads(txt)
+print("tuple → list হয়ে গেল:", back["scores"], type(back["scores"]).__name__)
+print("int key → str:", json.loads(json.dumps({1: "x"})))
+
+# datetime/custom type: default= hook
+def enc(o):
+    if isinstance(o, (datetime.date, datetime.datetime)): return o.isoformat()
+    if isinstance(o, set): return sorted(o)
+    raise TypeError(f"{type(o).__name__} serializable নয়")
+print(json.dumps({"when": datetime.date(2024, 1, 15), "s": {3, 1}}, default=enc))
+
+# ---------- Pickle ----------
+blob = pickle.dumps(data)                 # binary bytes
+print("\npickle:", type(blob).__name__, len(blob), "bytes | protocol:", pickle.DEFAULT_PROTOCOL)
+clone = pickle.loads(blob)
+print("set ও tuple ঠিক থাকে:", clone == data, type(clone["scores"]).__name__, type(clone["tags"]).__name__)
+
+# ---------- marshal (শুধু core type, version-নির্ভর) ----------
+print("marshal:", marshal.loads(marshal.dumps([1, "a", (2.5, None)])))
+try:
+    marshal.dumps(datetime.date(2024, 1, 1))
+except ValueError as e:
+    print("marshal custom class:", e)</code></pre>
+
+  <h3>⚠️ Pickle-এর নিরাপত্তা ঝুঁকি (<code>__reduce__</code>)</h3>
+  <p><code>pickle.loads(data)</code> আসলে একটি ছোট <b>virtual machine-এর opcode চালায়</b> — যে opcode যেকোনো callable (<code>os.system</code>, <code>subprocess</code>, ...) ডেকে আর্গুমেন্ট পাঠাতে পারে। একটি class তার <code>__reduce__</code>-এ "আমাকে ফেরাতে এই function ডাকো" বলতে পারে — তাই attacker-এর বানানো pickle load করা মানে <b>arbitrary code execution (RCE)</b>। নিচের demo নিরীহ (শুধু print), কিন্তু পদ্ধতি একই।</p>
+<pre><code class="language-python" data-run>import pickle
+
+class Payload:
+    def __reduce__(self):
+        # (callable, args) — loads() এটাই চালাবে। বাস্তব আক্রমণে এখানে os.system(...) থাকত।
+        return (print, ("⚠️ pickle.loads() চলাকালীন arbitrary callable চলে গেল!",))
+
+evil_bytes = pickle.dumps(Payload())
+print("bytes তৈরি হলো, এখনও কিছু চলেনি")
+obj = pickle.loads(evil_bytes)            # এখানে print চলল — object তৈরির আগেই
+print("loads ফেরত দিল:", obj)              # print()-এর ফেরত None
+
+# নিরাপদ করার চেষ্টা: find_class override করে allow-list
+import io
+class SafeUnpickler(pickle.Unpickler):
+    ALLOWED = {("builtins", "list"), ("builtins", "dict")}
+    def find_class(self, module, name):
+        if (module, name) not in self.ALLOWED:
+            raise pickle.UnpicklingError(f"নিষিদ্ধ: {module}.{name}")
+        return super().find_class(module, name)
+
+try:
+    SafeUnpickler(io.BytesIO(evil_bytes)).load()
+except pickle.UnpicklingError as e:
+    print("allow-list আটকাল:", e)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>json</code></th><th><code>pickle</code></th><th><code>marshal</code></th><th>protobuf / msgpack</th></tr>
+    <tr><td>Format</td><td>text (UTF-8)</td><td>binary</td><td>binary</td><td>binary</td></tr>
+    <tr><td>Human-readable</td><td>হ্যাঁ</td><td>না</td><td>না</td><td>না</td></tr>
+    <tr><td>Cross-language</td><td><b>হ্যাঁ</b></td><td>না (Python-only)</td><td>না</td><td><b>হ্যাঁ</b></td></tr>
+    <tr><td>Type সমর্থন</td><td>dict, list, str, number, bool, null</td><td>প্রায় সব (class, set, tuple, recursive)</td><td>core type (int, str, list, code object)</td><td>schema-নির্ধারিত (protobuf); msgpack ≈ binary JSON</td></tr>
+    <tr><td>Untrusted data-তে নিরাপদ</td><td><b>হ্যাঁ</b></td><td><b>না</b></td><td>না (garantee নেই)</td><td>হ্যাঁ</td></tr>
+    <tr><td>Version stable</td><td>হ্যাঁ</td><td>protocol/class path-নির্ভর</td><td><b>না</b> (Python version-এর সাথে বদলায়)</td><td>schema evolution সমর্থিত</td></tr>
+    <tr><td>ব্যবহার</td><td>API, config, log</td><td>trusted cache, ML model snapshot, multiprocessing</td><td>শুধু <code>.pyc</code> (internal)</td><td>gRPC/microservice, event stream, কম size/দ্রুত</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>JSON-এর সীমা:</b> tuple→list, int dict-key→string, <code>set</code>/<code>datetime</code>/<code>Decimal</code>/custom class নেই (<code>default=</code> hook লাগে), comment নেই, <code>NaN</code>/<code>Infinity</code> default-এ লেখে (standard-বিরুদ্ধ; <code>allow_nan=False</code>), বড় int JS-এ precision হারায়, cyclic reference হলে <code>ValueError</code>। <b>Pickle:</b> class definition importable হতে হবে (path বদলালে load ভাঙে), protocol 5 (3.8+; 3.14-এ default) out-of-band buffer দেয়, <code>cloudpickle/dill</code> lambda/closure-ও pickle করে (Spark, Dask)। <b>Alternatives:</b> <code>yaml.safe_load</code> (কখনও <code>yaml.load</code> নয়), <code>shelve</code>, MessagePack, Avro, CBOR, Parquet, ORM/DB।</p>
+  </div>
+
+  <div class="tip">
+    <p>Senior উত্তর: "External/untrusted input → সবসময় JSON বা schema-ভিত্তিক format (protobuf/pydantic validated)। Pickle শুধু নিজের trusted process-এর মধ্যে (যেমন <code>multiprocessing</code>, trusted cache) — আর cache-এ রাখলে HMAC দিয়ে sign করুন, কারণ Redis/file তে কেউ লিখতে পারলেই RCE।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__getstate__</code>/<code>__setstate__</code> কী? (pickle-এর আগে/পরে state বদলানো — যেমন DB connection বাদ দেওয়া)</li>
+    <li>Object identity pickle-এ কীভাবে সংরক্ষিত (shared reference ও cycle — memo)?</li>
+    <li>Django cache/session-এ pickle কেন ঝুঁকিপূর্ণ? (secret key leak হলে RCE — signed/JSON serializer পছন্দ করুন)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>PEP 8 কী? (Style guide, naming, tools, PEP 20)</h2>
+  <div class="say">
+    <p><b>PEP</b> = <i>Python Enhancement Proposal</i> (language/process-এর design document); <b>PEP 8</b> হলো Python code-এর <b>style guide</b> — readability ও consistency-র জন্য। মূল কথা: ৪-space indentation, ৭৯ অক্ষরের লাইন (docstring/comment ৭২), naming convention (<code>snake_case</code> function/variable, <code>PascalCase</code> class, <code>UPPER_CASE</code> constant), import ক্রম (stdlib → third-party → local), <code>is None</code>, সুস্পষ্ট whitespace। Team-এ এটি tool দিয়ে <b>স্বয়ংক্রিয়ভাবে enforce</b> করা হয় (<code>black</code>, <code>ruff</code>, <code>flake8</code>)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>PEP 8 নিয়ম</th></tr>
+    <tr><td>Indentation</td><td>৪ space (tab নয়, মিশাবেন না)</td></tr>
+    <tr><td>Line length</td><td>৭৯ (docstring/comment ৭২); আধুনিক team প্রায়ই ৮৮ (<code>black</code> default) বা ১০০–১২০ — project-এ <code>pyproject.toml</code>-এ ঠিক করুন</td></tr>
+    <tr><td>Naming</td><td>function/variable/module: <code>snake_case</code>; class: <code>CapWords</code>; constant: <code>UPPER_SNAKE</code>; internal: <code>_leading</code>; keyword-clash: <code>class_</code></td></tr>
+    <tr><td>Imports</td><td>আলাদা লাইনে; ক্রম: stdlib, third-party, local (blank line দিয়ে); wildcard <code>import *</code> এড়ান</td></tr>
+    <tr><td>Whitespace</td><td><code>x = 1</code> (operator-এ space), <code>f(x)</code> (বন্ধনীর আগে নয়), <code>d["k"]</code>, কমার পরে space; keyword-arg-এ <code>=</code>-র দুই পাশে space নয়: <code>f(a=1)</code></td></tr>
+    <tr><td>Comparison</td><td><code>if x is None</code>, <code>if not seq</code> (<code>if len(seq) == 0</code> নয়), <code>if flag</code> (<code>== True</code> নয়)</td></tr>
+    <tr><td>Exceptions</td><td>bare <code>except:</code> নয়; নির্দিষ্ট exception ধরুন</td></tr>
+    <tr><td>Docstring</td><td>PEP 257 — triple double-quote, public module/class/function-এ</td></tr>
+    <tr><td>Lambda</td><td>name-এ assign করবেন না (<code>def</code> লিখুন)</td></tr>
+  </table></div>
+
+<pre><code class="language-python">import os, sys                      # ❌ এক লাইনে একাধিক import
+from math import *                  # ❌ wildcard
+
+def CalcTotal(Items,tax = 0.1):     # ❌ নাম, space
+    Total=0
+    for i in Items :                # ❌ colon-এর আগে space
+        Total+=i
+    if Total == None: return 0      # ❌ == None, এক লাইনে if
+    return Total*(1+tax)
+
+# ✅ PEP 8 অনুযায়ী
+import os
+import sys
+
+from math import floor
+
+
+def calc_total(items, tax=0.1):
+    """Items-এর যোগফলে tax যোগ করে ফেরত দেয়।"""
+    total = sum(items)
+    if not items:
+        return 0
+    return total * (1 + tax)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Tool</th><th>কাজ</th><th>নোট</th></tr>
+    <tr><td><b>black</b></td><td>Opinionated auto-formatter</td><td>default line ৮৮; argue করার দরকার নেই</td></tr>
+    <tr><td><b>ruff</b></td><td>অতি-দ্রুত linter + formatter (Rust)</td><td>flake8, isort, pyupgrade, bandit ইত্যাদির নিয়ম একসাথে; আজ জনপ্রিয় default</td></tr>
+    <tr><td><b>flake8</b></td><td>Style + সাধারণ error (pycodestyle + pyflakes + mccabe)</td><td>plugin-নির্ভর</td></tr>
+    <tr><td><b>pylint</b></td><td>গভীর static analysis</td><td>ধীর কিন্তু বিস্তৃত</td></tr>
+    <tr><td><b>isort</b></td><td>import সাজায়</td><td>ruff-এও আছে</td></tr>
+    <tr><td><b>mypy / pyright</b></td><td>Type checker (PEP 484 hints)</td><td>style নয়, type-safety</td></tr>
+    <tr><td><b>pre-commit</b> + CI</td><td>commit/PR-এর আগে সব চালায়</td><td>team-wide enforce</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import this      # PEP 20 — The Zen of Python</code></pre>
+
+  <div class="why">
+    <p><b>কেন ৭৯?</b> পাশাপাশি দুটি file/diff পড়া, terminal ও code-review সহজ — ঐতিহাসিক কারণও আছে (৮০ কলামের terminal)। PEP 8 নিজেই বলে "A foolish consistency is the hobgoblin of little minds" — project-এর নিজস্ব consistency, PEP 8-এর চেয়ে বড়। <b>PEP 20 (Zen)</b>: "Readability counts", "Explicit is better than implicit", "Simple is better than complex", "There should be one obvious way to do it" ইত্যাদি — design-প্রশ্নের উত্তরে উদ্ধৃত করা যায়।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note: "PEP refers to Python Enhancement Proposals and is one of the most readable and eye-pleasing coding styles" — <b>PEP ≠ শুধু style</b>। PEP হলো সব ধরনের প্রস্তাব (PEP 8 style, PEP 20 Zen, PEP 484 type hints, PEP 703 free-threading)। PEP 8 হলো style-সংক্রান্ত একটি নির্দিষ্ট PEP। এটি "রায়" নয়, "guideline"।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Team-এ code style নিয়ে তর্ক কীভাবে শেষ করবেন? (auto-formatter + CI check)</li>
+    <li>Type hints (PEP 484/585/604) কী ও runtime-এ enforce হয় কি? (না — শুধু tool/IDE)</li>
+    <li>Docstring style: Google / NumPy / reST?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Python-এ Literal কী? কত ধরনের? (character literal আছে কি?)</h2>
+  <div class="say">
+    <p><b>Literal</b> হলো source code-এ সরাসরি লেখা fixed মান (<code>42</code>, <code>"hi"</code>, <code>[1, 2]</code>) — compile-time-এ একটি object-এর জন্য নির্দেশ। Python-এ literal-এর প্রকার: <b>string ও bytes</b> (single/double/triple quote, raw <code>r""</code>, f-string, bytes <code>b""</code>), <b>numeric</b> (int — decimal/hex <code>0x</code>/octal <code>0o</code>/binary <code>0b</code>/underscore <code>1_000</code>, float, complex <code>3+4j</code>), <b>boolean</b> (<code>True</code>/<code>False</code>), <b>special</b> (<code>None</code>, <code>Ellipsis</code>/<code>...</code>), এবং <b>collection display</b> (list, tuple, set, dict)।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Source note-এর ভুল:</b> "Character Literal: single character in double-quotes" — Python-এ <b>কোনো আলাদা character type/literal নেই</b>। <code>'a'</code> একটি <code>str</code> যার length ১ (C/Java-র <code>char</code> নয়)। আবার "literal = primitive data types-এর fixed মান" ঠিক নয় — Python-এ primitive বলে কিছু নেই; সব মান object (<code>int</code> ও object)। আর "five types"-এর তালিকায় <code>None</code>, bytes, Ellipsis, f-string বাদ পড়েছে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>samples = {
+    "str (single)"      : 'hello',
+    "str (triple)"      : """multi
+line""",
+    "raw str"           : r"C:\new\table",           # backslash আক্ষরিক
+    "f-string"          : f"{3 * 7} = {'twenty-one'!r}",
+    "bytes"             : b"abc",
+    "int dec/hex/oct/bin": (255, 0xFF, 0o377, 0b11111111),
+    "int with _"        : 1_000_000,
+    "float"             : (3.14, 1e-3, float("inf")),
+    "complex"           : 3 + 4j,
+    "bool"              : True,
+    "None"              : None,
+    "Ellipsis"          : ...,
+    "list/tuple/set/dict": ([1], (1,), {1}, {"k": 1}),
+}
+for name, v in samples.items():
+    print(f"{name:20} {v!r:38} {type(v).__name__}")
+
+print()
+c = 'a'
+print("char নেই:", type(c).__name__, len(c), "| indexing একটি str:", type('abc'[0]).__name__)
+print("bytes[0] →", b'a'[0], "(int!)  | ord('a') =", ord('a'), "| chr(97) =", chr(97))
+print("True + True =", True + True, "| bool int-এর subclass:", issubclass(bool, int))
+print("raw বনাম normal:", len(r"\n"), len("\n"))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>প্রকার</th><th>উদাহরণ</th><th>type</th></tr>
+    <tr><td>String</td><td><code>"a"</code>, <code>'a'</code>, <code>"""…"""</code>, <code>r"\d"</code>, <code>f"{x}"</code></td><td><code>str</code></td></tr>
+    <tr><td>Bytes</td><td><code>b"abc"</code></td><td><code>bytes</code></td></tr>
+    <tr><td>Integer</td><td><code>10</code>, <code>0xA</code>, <code>0o12</code>, <code>0b1010</code>, <code>1_000</code></td><td><code>int</code> (arbitrary precision)</td></tr>
+    <tr><td>Float</td><td><code>1.5</code>, <code>1e3</code></td><td><code>float</code></td></tr>
+    <tr><td>Imaginary/Complex</td><td><code>2j</code>, <code>1+2j</code></td><td><code>complex</code></td></tr>
+    <tr><td>Boolean</td><td><code>True</code>, <code>False</code></td><td><code>bool</code></td></tr>
+    <tr><td>None</td><td><code>None</code></td><td><code>NoneType</code></td></tr>
+    <tr><td>Ellipsis</td><td><code>...</code></td><td><code>ellipsis</code></td></tr>
+    <tr><td>Displays</td><td><code>[]</code>, <code>()</code>, <code>{}</code>, <code>{1}</code></td><td><code>list</code>…</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Literal compile-time-এ constant হিসেবে code object-এর <code>co_consts</code>-এ যায় (immutable literal-এর ক্ষেত্রে) — এ কারণেই একই function-এর ভেতরের একই literal সবসময় একই object। List/dict literal প্রতিবার <b>নতুন</b> object বানায় (mutable)। f-string 3.12 থেকে PEP 701-এ আরও নমনীয় (nested quotes)।</p>
+  </div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>not</code>, <code>is</code>, <code>in</code> operator-এর কাজ কী?</h2>
+  <div class="say">
+    <p><code>not x</code> — truthiness উল্টে <code>bool</code> ফেরত দেয়। <code>a is b</code> — <b>identity</b>: দুটি নাম একই object-কে ধরে কিনা (<code>is not</code> তার নেতিবাচক)। <code>x in container</code> — <b>membership</b>: element container-এ আছে কিনা (list/tuple/str/set/dict/range…; <code>not in</code> নেতিবাচক)। তিনটিই boolean-ধর্মী operator, তবে কাজ একদম আলাদা।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>Source note-এর ভুল:</b> "<code>is</code> returns true when both operands are true" — <b>ভুল</b>। <code>is</code> truthiness দেখে না; <code>[] is []</code> False, <code>0 is 0.0</code> False। সঠিক: "দুই operand <i>একই object</i> হলে True" (<code>id(a) == id(b)</code>)। আর "operators are special functions" ও আংশিক — <code>in</code>-এর পেছনে <code>__contains__</code>, <code>not</code>-এর পেছনে <code>__bool__</code>/<code>__len__</code>, কিন্তু <code>is</code> ও <code>and/or/not</code> overload করা যায় না।</p>
+  </div>
+
+<pre><code class="language-python" data-run>print("not 0:", not 0, "| not []:", not [], "| not 'a':", not "a")
+
+# in: type-ভেদে অর্থ আলাদা
+print("\n3 in [1, 2, 3]       :", 3 in [1, 2, 3])          # element
+print("'ell' in 'hello'     :", 'ell' in 'hello')          # substring!
+print("'a' in {'a': 1}      :", 'a' in {'a': 1})           # key (value নয়)
+print("1 in d.values()      :", 1 in {'a': 1}.values())     # value চাই .values()
+print("5 in range(10)       :", 5 in range(10))            # O(1) গাণিতিকভাবে
+print("2 not in (1, 3)      :", 2 not in (1, 3))
+print("'x' not in 'abc' ≡ not 'x' in 'abc':", 'x' not in 'abc', not 'x' in 'abc')
+
+# is vs ==
+a = [1]; b = [1]; c = a
+print("\na is b:", a is b, "| a == b:", a == b, "| a is c:", a is c)
+print("None check:", None is None, "| is not:", a is not None)
+
+# and / or — bool নয়, operand ফেরত দেয় (short-circuit)
+print("\n0 or 'default'   →", 0 or "default")
+print("'x' and 'y'      →", 'x' and 'y')
+print("[] or {} or None →", [] or {} or None)
+print("1 < 3 < 5 (chain)→", 1 < 3 < 5, "| 1 < 3 > 2 →", 1 < 3 > 2)
+
+# custom class-এ in = __contains__
+class Evens:
+    def __contains__(self, n): return n % 2 == 0
+print("\n10 in Evens():", 10 in Evens(), "| 7 in Evens():", 7 in Evens())</code></pre>
+
+  <div class="widget" id="truthw">
+    <p><b>Truthiness &amp; Operator Explorer:</b> একটি মান বেছে নিন — <code>bool()</code>, <code>not</code>, <code>== False</code>, <code>is None</code> এবং <code>is False</code> কী দেয় দেখুন। (এগুলো Python-এর আসল ফল।) লক্ষ করুন: <code>0 == False</code> True কিন্তু <code>0 is False</code> False!</p>
+    <div class="row"><b>মান:</b> <select id="truthSel"></select></div>
+    <div class="stage" id="truthStage"></div>
+    <div class="log" id="truthLog"></div>
+  </div>
+
+  <div class="why">
+    <p><b>Truthiness নিয়ম:</b> <code>bool(x)</code> প্রথমে <code>x.__bool__()</code>, না থাকলে <code>x.__len__() != 0</code>, দুটোই না থাকলে সবসময় True। Falsy built-in: <code>None</code>, <code>False</code>, শূন্য সংখ্যা (<code>0</code>, <code>0.0</code>, <code>0j</code>), খালি sequence/collection (<code>""</code>, <code>[]</code>, <code>()</code>, <code>{}</code>, <code>set()</code>, <code>range(0)</code>)। <code>in</code> list-এ O(n), set/dict-এ O(1) গড়ে; fallback: <code>__contains__</code> → <code>__iter__</code> → <code>__getitem__</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>if x:</code> বনাম <code>if x is not None:</code> — কখন কোনটি? (0/খালি list valid মান হলে দ্বিতীয়টি)</li>
+    <li><code>not x in y</code> আর <code>x not in y</code> সমান? (হ্যাঁ, কিন্তু দ্বিতীয়টি পড়তে ভালো)</li>
+    <li><code>and</code>/<code>or</code>-কে overload করা যায় না কেন? (short-circuit — bitwise <code>&amp;</code>/<code>|</code> overload হয়)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>help()</code> ও <code>dir()</code> কী কাজে লাগে? (সাথে <code>vars</code>, <code>type</code>, <code>inspect</code>)</h2>
+  <div class="say">
+    <p><code>dir(obj)</code> object-এর <b>valid attribute/method-এর নামের তালিকা</b> দেয় (argument ছাড়া <code>dir()</code> বর্তমান scope-এর নাম)। <code>help(obj)</code> সেই object-এর <b>documentation (docstring, signature)</b> দেখায় — interactive exploration-এর জন্য। দুটি "built-in function-এর সংক্ষিপ্ত তালিকা" দেয় — source-এর এই বাক্য ভুল: তারা যেকোনো object/module/class-এর উপর কাজ করে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import inspect
+
+x = "hello"
+names = [n for n in dir(x) if not n.startswith("_")]     # public method-গুলো
+print("str-এর প্রথম ১০টি public name:", names[:10])
+print("মোট:", len(dir(x)), "(dunder সহ) |", len(names), "(public)")
+
+print("\n'upper' in dir(str) :", "upper" in dir(str))
+print("dir() — current scope:", [n for n in dir() if not n.startswith("_")][:5])
+
+# help-এর উপাদান: docstring ও signature
+print("\ndoc  :", inspect.getdoc(str.capitalize).splitlines()[0])
+print("sig  :", inspect.signature(sorted))
+
+# vars / __dict__ — instance-এর আসল attribute
+class User:
+    kind = "human"
+    def __init__(self, name): self.name = name; self.age = 20
+u = User("Rahim")
+print("\nvars(u)       :", vars(u))                       # instance dict (kind নেই)
+print("'kind' in dir(u):", "kind" in dir(u), "(class attr সহ)")
+print("type(u)       :", type(u), "| isinstance:", isinstance(u, User))
+
+# inspect
+print("\ncallable(len) :", callable(len), "| isfunction(len):", inspect.isfunction(len), "| isbuiltin:", inspect.isbuiltin(len))
+print("members (class-এর function):", [n for n, m in inspect.getmembers(User, inspect.isfunction)])</code></pre>
+
+<pre><code class="language-python">&gt;&gt;&gt; help(len)
+Help on built-in function len in module builtins:
+
+len(obj, /)
+    Return the number of items in a container.
+
+&gt;&gt;&gt; help("modules")       # সব installed module
+&gt;&gt;&gt; help(str.split)       # method-এর doc
+# মনে রাখুন: ? (IPython/Jupyter) → len? , len?? (source)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Tool</th><th>দেয়</th></tr>
+    <tr><td><code>dir(obj)</code></td><td>attribute/method-এর <b>নাম</b> (inherited ও dunder সহ); <code>__dir__</code> দিয়ে customize</td></tr>
+    <tr><td><code>help(obj)</code></td><td>docstring + signature + class hierarchy (pydoc-এর wrapper)</td></tr>
+    <tr><td><code>vars(obj)</code></td><td><code>obj.__dict__</code> — instance-এর নিজস্ব attribute <b>ও মান</b></td></tr>
+    <tr><td><code>type(obj)</code> / <code>isinstance</code></td><td>type পরীক্ষা (<code>isinstance</code> subclass ধরে)</td></tr>
+    <tr><td><code>inspect</code> module</td><td>signature, source (<code>getsource</code>), members, stack frame, <code>iscoroutinefunction</code></td></tr>
+    <tr><td><code>callable(x)</code>, <code>hasattr/getattr</code></td><td>runtime introspection</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>dir()</code> object-এর <code>__dir__()</code> ডাকে এবং ফলাফল sort করে — তাই তা "বাস্তবে access করা যায় এমন সব"-র গ্যারান্টি নয় (dynamic <code>__getattr__</code>-এর নাম আসে না)। <code>help()</code> ভেতরে <code>pydoc</code> চালায় এবং <code>__doc__</code> পড়ে — তাই ভালো docstring লিখলে <code>help</code> ও IDE tooltip দুটোই সমৃদ্ধ হয়।</p>
+  </div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>String-এর প্রথম অক্ষর capitalize করা: <code>capitalize()</code> বনাম <code>title()</code> বনাম <code>upper()</code> (pitfall)</h2>
+  <div class="say">
+    <p><code>capitalize()</code> প্রথম অক্ষর uppercase করে <b>এবং বাকি সব অক্ষর lowercase করে ফেলে</b> (নতুন string ফেরত, মূলটা অক্ষত)। <code>title()</code> প্রতিটি শব্দের প্রথম অক্ষর uppercase, বাকি lowercase — কিন্তু apostrophe-কে শব্দ-সীমা ধরে ভুল দেয়। <code>upper()</code> সব অক্ষর uppercase। শুধু প্রথম অক্ষর বড় করে বাকি <i>অবিকৃত</i> রাখতে: <code>s[:1].upper() + s[1:]</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>s = "hELLO wORLD from python"
+print("capitalize:", s.capitalize())     # Hello world from python  ← বাকি lowercase!
+print("title     :", s.title())          # Hello World From Python
+print("upper     :", s.upper())
+print("swapcase  :", s.swapcase())
+print("শুধু প্রথম অক্ষর বড়:", s[:1].upper() + s[1:])
+
+# source note: "capitalize returns original if already capitalized" — ভুল
+print("\n'API docs'.capitalize() →", "API docs".capitalize())   # Api docs — 'API' নষ্ট!
+print("'NASA'.capitalize()      →", "NASA".capitalize())
+
+# title()-এর apostrophe pitfall
+print("\n\"they're\".title()      →", "they're".title())          # They'Re
+print("\"o'neil\".title()        →", "o'neil".title())
+import string
+print("string.capwords        →", string.capwords("they're here"))   # They're Here
+
+# immutable: মূল string বদলায় না
+t = "python"
+t.upper()
+print("\nassign ছাড়া:", t, "| assign করে:", t.upper())
+
+# লেটার-সংবেদনশীল: Unicode
+print("\n'ß'.upper() =", "ß".upper(), "(দুই অক্ষর!) | casefold:", "ß".casefold())
+print("Bangla-তে case নেই:", "বাংলা".upper() == "বাংলা")
+print("তুলনায় lower নয়, casefold:", "Straße".casefold() == "STRASSE".casefold())</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Method</th><th>"hELLO wORLD"-এ</th><th>নোট</th></tr>
+    <tr><td><code>capitalize()</code></td><td><code>Hello world</code></td><td>প্রথম বড়, <b>বাকি সব ছোট</b></td></tr>
+    <tr><td><code>title()</code></td><td><code>Hello World</code></td><td>প্রতিটি শব্দ; <code>they're</code> → <code>They'Re</code></td></tr>
+    <tr><td><code>upper()</code></td><td><code>HELLO WORLD</code></td><td>সব বড়</td></tr>
+    <tr><td><code>lower()</code> / <code>casefold()</code></td><td><code>hello world</code></td><td>case-insensitive তুলনায় <code>casefold()</code> (Unicode-সঠিক)</td></tr>
+    <tr><td><code>swapcase()</code></td><td><code>Hello World</code></td><td>উল্টানো</td></tr>
+    <tr><td><code>s[:1].upper()+s[1:]</code></td><td><code>HELLO wORLD</code></td><td>বাকি অবিকৃত</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Source note-এর "if the string already contains a capital letter at the beginning, returns the original text" — <b>ভুল</b>। <code>"hELLO".capitalize()</code> → <code>"Hello"</code>; আর <code>"API"</code> → <code>"Api"</code> (বাকি lowercase হয়ে যায়)। সব string method <b>নতুন string</b> ফেরত দেয় — string immutable, তাই <code>s.upper()</code> লিখে assign না করলে কিছুই বদলায় না।</p>
+  </div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>pip</code> কী? (venv, requirements.txt, wheel vs sdist, pyproject, uv/poetry)</h2>
+  <div class="say">
+    <p><code>pip</code> হলো Python-এর standard <b>package installer</b> — <b>"Pip Installs Packages"</b> (recursive acronym; পূর্ণরূপ "Python Installer Package" <i>নয়</i>)। এটি PyPI (বা অন্য index) থেকে package ও তার dependency নামিয়ে <b>বর্তমানে active Python environment-এর <code>site-packages</code>-এ</b> install করে। Best practice: প্রতি project-এ আলাদা <b>virtual environment</b> (<code>python -m venv .venv</code>), dependency <code>requirements.txt</code> বা <code>pyproject.toml</code>-এ lock/pin।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note: "installs it into the working directory without any user intervention" — <b>ভুল</b>। Working directory-তে নয়; active interpreter-এর <code>site-packages</code>-এ (venv না থাকলে global/user site — যা বিপজ্জনক; PEP 668 আধুনিক Linux-এ system Python-এ <code>externally-managed-environment</code> error দিয়ে আটকায়)। আর "without intervention" নয় — dependency conflict ও version resolution আছে।</p>
+  </div>
+
+<pre><code class="language-bash"># পরিষ্কার environment
+python -m venv .venv
+source .venv/bin/activate              # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip    # `python -m pip` — সঠিক interpreter-এর pip নিশ্চিত
+
+# install / uninstall
+pip install requests                   # সর্বশেষ
+pip install "requests==2.32.3"         # নির্দিষ্ট
+pip install "requests&gt;=2.30,&lt;3"       # range
+pip install "django~=5.0"              # compatible release (&gt;=5.0, ==5.*)
+pip install -e .                       # editable (develop) mode
+pip install "fastapi[standard]"        # extras
+pip uninstall requests
+
+# দেখা ও পিন
+pip list
+pip show requests                      # version, location, dependencies
+pip freeze &gt; requirements.txt          # সব installed package pin
+pip install -r requirements.txt
+pip check                              # dependency conflict যাচাই
+
+# নিরাপত্তা/পুনরুৎপাদনযোগ্যতা
+pip install --require-hashes -r requirements.txt   # hash-verified
+pip install pip-tools &amp;&amp; pip-compile requirements.in   # lock file বানায়</code></pre>
+
+<pre><code class="language-python" data-run>import sys, sysconfig
+
+print("এই interpreter-এর prefix :", sys.prefix)
+print("pip এখানে install করে    :", sysconfig.get_paths()["purelib"])
+print("venv-এর ভেতরে?          :", sys.prefix != getattr(sys, "base_prefix", sys.prefix))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>ব্যাখ্যা</th></tr>
+    <tr><td><b>Wheel (<code>.whl</code>)</b></td><td>Pre-built binary distribution (আসলে zip) — শুধু extract; compiler লাগে না; দ্রুত। নাম থেকে বোঝা যায় Python/ABI/platform (<code>manylinux</code>)।</td></tr>
+    <tr><td><b>sdist (<code>.tar.gz</code>)</b></td><td>Source distribution — install-এর সময় build (C extension হলে compiler/header লাগে); wheel না থাকলে fallback।</td></tr>
+    <tr><td><b><code>pyproject.toml</code></b></td><td>আধুনিক project config: build-system (PEP 517/518), metadata ও dependency (PEP 621), tool config (black, ruff, pytest)। <code>setup.py</code>/<code>setup.cfg</code>-এর উত্তরসূরি।</td></tr>
+    <tr><td><b>requirements.txt vs lock</b></td><td><code>pip freeze</code> transitive সহ সব pin করে; "abstract" dependency আলাদা (<code>requirements.in</code>/pyproject) রাখা ভালো।</td></tr>
+    <tr><td><b>pipx</b></td><td>CLI tool (black, httpie) আলাদা venv-এ install — global দূষণ ছাড়া।</td></tr>
+    <tr><td><b>uv / poetry / pdm / hatch / conda</b></td><td><code>uv</code> — Rust-এ অতি দ্রুত pip+venv+lock (<code>uv pip install</code>, <code>uv sync</code>); <code>poetry/pdm</code> — dependency resolver + lock + publish; <code>conda</code> — non-Python (C/CUDA) dependency সহ।</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>কেন venv?</b> প্রতি project-এর dependency-র আলাদা version (Project A-তে Django 3, B-তে Django 5) সহাবস্থান; system Python ভাঙে না; deploy-এ পুনরুৎপাদনযোগ্য। venv মূলত একটি folder: <code>python</code> binary-র link + নিজস্ব <code>site-packages</code> + <code>pyvenv.cfg</code>। <code>activate</code> শুধু <code>PATH</code> বদলায়। Docker-এ venv প্রায়ই লাগে না, কিন্তু <code>pip install --no-cache-dir</code> ও multi-stage build লাগে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dependency conflict ("dependency hell") কীভাবে সামলাবেন? (resolver, constraints file, lock)</li>
+    <li><code>pip install</code> ও <code>python -m pip install</code> পার্থক্য? (কোন interpreter-এর pip)</li>
+    <li>Supply-chain attack থেকে বাঁচতে? (pin + hash, private index, <code>pip-audit</code>, typo-squatting সচেতনতা)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>List comprehension কেন (সাধারণত) for loop-এর চেয়ে দ্রুত?</h2>
+  <div class="say">
+    <p>সঠিক ও সংক্ষিপ্ত: comprehension-এ প্রতিটি iteration-এ <b>তিনটি কাজ বাঁচে</b> — <code>list.append</code> attribute lookup, method call-এর overhead, এবং ধীর <code>STORE/LOAD</code> বাড়তি bytecode — কারণ compiler বিশেষ <code>LIST_APPEND</code> opcode ব্যবহার করে। ফলে সাধারণত <b>~১০–৩০% দ্রুত</b> (কখনো বেশি, কখনো প্রায় সমান)। এটি "জাদু" নয় — শুধু eval loop-এ কম instruction।</p>
+  </div>
+
+  <div class="warn">
+    <p><b>Source note-এর দুটি দাবি সংশোধনযোগ্য:</b> (৩) "comprehension আগে থেকেই জানে list কত বড় হবে, তাই resize এড়ায়" — <b>ভুল</b>; comprehension ও <code>LIST_APPEND</code>-এ ধীরে ধীরে বাড়ায়, আগাম size জানে না (জানলে <code>[None]*n</code> বা <code>list(range)</code> আলাদা)। (৪) "loop interpreted bytecode, comprehension C code" — <b>বিভ্রান্তিকর</b>; দুটোই একই eval loop-এ bytecode হিসেবে চলে, পার্থক্য instruction সংখ্যায়। আর "always faster" নয় — body ভারী হলে (function call, I/O) পার্থক্য নগণ্য।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import dis, timeit
+
+def with_loop(n):
+    out = []
+    for i in range(n):
+        out.append(i * 2)           # প্রতি iteration: LOAD_ATTR append + CALL
+    return out
+
+def with_comp(n):
+    return [i * 2 for i in range(n)]    # প্রতি iteration: LIST_APPEND
+
+def with_map(n):
+    return list(map(lambda i: i * 2, range(n)))
+
+# ---- প্রমাণ ১: bytecode (নেস্টেড comprehension code object-ও খুঁজে) ----
+def ops(f):
+    res = []
+    def walk(c):
+        for ins in dis.get_instructions(c):
+            res.append((ins.opname, str(ins.argrepr)))
+        for k in c.co_consts:
+            if hasattr(k, "co_code"): walk(k)
+    walk(f.__code__)
+    return res
+
+for f in (with_loop, with_comp):
+    o = ops(f)
+    print(f"{f.__name__:10} LIST_APPEND আছে? {'LIST_APPEND' in [x[0] for x in o]!s:5} | "
+          f"'.append' lookup আছে? {any('append' in a for _, a in o)}")
+
+# ---- প্রমাণ ২: মাপা (আপনার মেশিনে সংখ্যা আলাদা; অনুপাতটা দেখুন) ----
+N = 20000
+res = {}
+for f in (with_loop, with_comp, with_map):
+    res[f.__name__] = min(timeit.repeat(lambda: f(N), number=20, repeat=3))
+base = res["with_comp"]
+print()
+for k, v in res.items():
+    print(f"{k:10} {v*1000:7.2f} ms   ({v/base:.2f}× comprehension)")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>কারণ</th><th>ব্যাখ্যা</th></tr>
+    <tr><td><code>.append</code> lookup বাঁচে</td><td>loop-এ প্রতি iteration-এ <code>out.append</code> খুঁজতে (<code>LOAD_ATTR</code>) হয়; comprehension-এ list একটি stack slot-এ থাকে, <code>LIST_APPEND</code> সরাসরি C-তে append</td></tr>
+    <tr><td>Call overhead বাঁচে</td><td>method call = argument ঠেলা/frame-less C call হলেও খরচ আছে; <code>LIST_APPEND</code> call নয়, opcode</td></tr>
+    <tr><td>Local variable দ্রুত</td><td>(3.11 ও আগে) comprehension আলাদা function scope — tight local lookup; (3.12+, PEP 709) inline হওয়ায় function call খরচও নেই</td></tr>
+    <tr><td>Adaptive specialization (3.11+)</td><td>দুটোই optimize হয়, তাই পার্থক্য আগের চেয়ে কমেছে</td></tr>
+  </table></div>
+
+  <h3>Comprehension বনাম Generator expression বনাম <code>map</code></h3>
+<pre><code class="language-python" data-run>import sys
+
+lst = [x * x for x in range(1000)]          # সব এখনই memory-তে
+gen = (x * x for x in range(1000))          # lazy — একটি করে
+print("list size:", sys.getsizeof(lst), "bytes | generator size:", sys.getsizeof(gen), "bytes")
+
+print("sum(list)     :", sum([x for x in range(10)]))
+print("sum(generator):", sum(x for x in range(10)))     # বন্ধনী লাগে না, memory O(1)
+
+print("map (built-in):", list(map(str, range(5))))       # built-in function-এ map প্রায়ই সবচেয়ে দ্রুত
+print("comprehension  :", [str(i) for i in range(5)])</code></pre>
+
+  <div class="why">
+    <p><b>কখন কোনটা:</b> ফলাফল list লাগলে comprehension; একবারের iteration/aggregation-এ (sum/any/max) generator expression (memory সাশ্রয়, ছোট data-তে সামান্য ধীর); callable built-in-এ <code>map(str, xs)</code> (C-তে সম্পূর্ণ), lambda-সহ <code>map</code> সাধারণত comprehension-এর চেয়ে ধীর। <b>side-effect-এর জন্য comprehension লিখবেন না</b> (<code>[print(x) for x in xs]</code>)। Performance-এর গল্পে "measure, don't guess": <code>timeit</code> + <code>dis</code> + profile।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Comprehension সবসময় ২-৩ গুণ দ্রুত" — বাড়িয়ে বলা। সাধারণ পার্থক্য ছোট; আসল জয় <b>readability</b> ও কম boilerplate। আর "বড় data-তে nested comprehension দিয়ে সব করা" — পাঠযোগ্যতা নষ্ট করে; দুই স্তরের বেশি হলে loop/helper function লিখুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dict/set comprehension আছে? (<code>{k: v for …}</code>, <code>{x for …}</code>)</li>
+    <li>Comprehension-এর variable কি leak করে? (Python 3-এ না; নিজস্ব scope — PEP 709-এর পরেও আচরণ একই)</li>
+    <li>3.12-এ comprehension inlining (PEP 709) কী বদলাল?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>.pyc</code> বনাম <code>.py</code> (সংক্ষেপে)</h2>
+  <div class="say">
+    <p><code>.py</code> = মানুষের লেখা source; <code>.pyc</code> = CPython-এর compile করা <b>bytecode cache</b> (<code>__pycache__/name.cpython-312.pyc</code>), যা <b>import-করা module</b>-এর জন্য তৈরি হয় এবং পরের import-এ compile খরচ বাঁচায় — <b>runtime speed নয়, শুধু load/startup time</b>। Version-specific; source বদলালে (mtime/size বা hash না মিললে) আবার তৈরি হয়। <code>python main.py</code> চালালে <code>main.py</code>-এর <code>.pyc</code> বানানো হয় না।</p>
+  </div>
+  <div class="note">
+    <p>বিস্তারিত — compile pipeline, <code>dis</code>, hash-based pyc, <code>PYTHONDONTWRITEBYTECODE</code> — <a href="py-execution.html">"Python কীভাবে চলে?"</a> পেজে আছে। Source note-এর "<code>.pyc</code> files created when code is imported from another source" ঠিক আছে।</p>
+  </div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Generator কী? (এক অনুচ্ছেদে পরিচিতি)</h2>
+  <div class="say">
+    <p><b>Generator</b> এমন একটি function (বা expression) যা <code>yield</code> দিয়ে মান <b>একটি একটি করে, প্রয়োজনমতো (lazily)</b> উৎপন্ন করে, আর প্রতিবার <code>yield</code>-এ নিজের state (local variable, execution position) সংরক্ষণ করে থামে। Call করলে code চলে না — একটি <b>generator iterator</b> ফেরত আসে, <code>next()</code>/<code>for</code> চালালে এগোয়। ফলে বিশাল/অসীম sequence O(1) memory-তে প্রক্রিয়া করা যায়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def count_up(limit):
+    n = 1
+    while n &lt;= limit:
+        yield n            # থামে, মান দেয়, state মনে রাখে
+        n += 1
+
+g = count_up(3)
+print(type(g).__name__, "| শুরুতে কিছুই চলেনি")
+print(next(g), next(g), next(g))
+try:
+    next(g)
+except StopIteration:
+    print("শেষ → StopIteration")
+
+squares = (n * n for n in range(1_000_000))     # generator expression — লক্ষ মান, memory নগণ্য
+print("এখনও কিছু হিসাব হয়নি; প্রথম ৩টি:", [next(squares) for _ in range(3)])</code></pre>
+
+  <div class="trap">
+    <p>Source note: "Functions which return an iterable set of items are known as generators" — <b>অসম্পূর্ণ ও বিভ্রান্তিকর</b>। যেকোনো function যে list ফেরত দেয় সে generator নয়। Generator-এর পরিচয় <code>yield</code> (বা generator expression) ও <b>lazy, একবার-চলা iterator</b>। বিস্তারিত — <code>yield from</code>, <code>send()</code>, coroutine, <code>itertools</code> — <a href="py-iter-gen.html">Iterators, Generators, Coroutines</a> পেজে।</p>
+  </div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>১০টি জনপ্রিয় Gotcha — predict the output</h2>
+  <div class="say">
+    <p>প্রতিটি gotcha আগে নিজে ভেবে <b>output predict করুন</b>, তারপর Run করুন। নিচে প্রতিটির ব্যাখ্যা। Interview-এ "code দেখে output বলুন" ধরনের প্রশ্নে এই ১০টির যেকোনোটি আসতে পারে।</p>
+  </div>
+
+  <h3>১) <code>0.1 + 0.2 == 0.3</code></h3>
+<pre><code class="language-python" data-run>import math
+from decimal import Decimal
+print(0.1 + 0.2)                       # 0.30000000000000004
+print(0.1 + 0.2 == 0.3)                # False
+print(math.isclose(0.1 + 0.2, 0.3))    # True — tolerance দিয়ে তুলনা
+print(Decimal("0.1") + Decimal("0.2") == Decimal("0.3"))   # True — টাকা-পয়সায় Decimal
+print(round(0.1 + 0.2, 2) == 0.3)      # True</code></pre>
+  <p><b>ব্যাখ্যা:</b> float binary (IEEE 754 double)। ০.১, ০.২ binary-তে সসীমভাবে প্রকাশ করা যায় না (যেমন ১/৩ দশমিকে), তাই সামান্য ভুল জমে। এটি Python-এর বিশেষ সমস্যা নয় — সব ভাষায়। সমাধান: <code>math.isclose</code>, অর্থ/হিসাবে <code>Decimal</code> বা integer cents।</p>
+
+  <h3>২) <code>a = b = []</code></h3>
+<pre><code class="language-python" data-run>a = b = []              # একই list-এ দুটি নাম
+a.append(1)
+print(b)                # [1]
+
+x, y = [], []           # আলাদা list
+x.append(1)
+print(y)                # []
+
+grid = [[0] * 2] * 2    # একই row দুবার
+grid[0][0] = 9
+print(grid)             # [[9, 0], [9, 0]]</code></pre>
+  <p><b>ব্যাখ্যা:</b> <code>=</code> chain একই object-কে একাধিক নাম দেয় (copy নয়)। Immutable-এ (<code>a = b = 0</code>) নিরীহ, mutable-এ নয়। (বিস্তারিত: memory পেজ।)</p>
+
+  <h3>৩) <code>x += [..]</code> বনাম <code>x = x + [..]</code> — function-এর ভেতরে</h3>
+<pre><code class="language-python" data-run>def f1(x): x += [9]          # in-place mutate (caller দেখে)
+def f2(x): x = x + [9]       # নতুন list, local rebind (caller দেখে না)
+a, b = [1], [1]
+f1(a); f2(b)
+print(a, b)                  # [1, 9] [1]
+
+total = [0]
+def add_bad():
+    total += [1]             # UnboundLocalError: += মানে total-এ assign → total local হয়ে গেল
+def add_ok():
+    total.append(1)          # শুধু পড়া + mutate → global total
+try:
+    add_bad()
+except UnboundLocalError as e:
+    print("UnboundLocalError:", e)
+add_ok()
+print(total)                 # [0, 1]</code></pre>
+  <p><b>ব্যাখ্যা:</b> <code>x += y</code> list-এ <code>x.__iadd__(y)</code> (mutate) তারপর <code>x = result</code> assign; <code>x = x + y</code> নতুন list। Function-এ যে name-এ <i>assign</i> হয় compiler তাকে local ধরে — তাই global-এ <code>+=</code> করলে <code>global total</code> বা <code>.append</code>/<code>.extend</code> লাগে।</p>
+
+  <h3>৪) string-এ <code>is</code></h3>
+<pre><code class="language-python" data-run>a = "".join(["he", "llo"])
+b = "".join(["he", "llo"])
+print(a == b, a is b)                    # True False — মান এক, object আলাদা
+import sys
+print(sys.intern(a) is sys.intern(b))    # True
+n1, n2 = int("100"), int("100")
+m1, m2 = int("1000"), int("1000")
+print(n1 is n2, m1 is m2)                # True False (small int cache -5..256)</code></pre>
+  <p><b>ব্যাখ্যা:</b> <code>is</code> identity। Interning/caching implementation detail — কখনো <code>True</code> কখনো <code>False</code>; তাই মান তুলনায় সবসময় <code>==</code>।</p>
+
+  <h3>৫) Truthiness: <code>if x</code> বনাম <code>if x is not None</code>, এবং <code>or</code> default</h3>
+<pre><code class="language-python" data-run>for v in (0, 0.0, "", " ", "0", "False", [], [0], None):
+    print(f"{v!r:8} →", bool(v))
+
+port = 0
+print("ভুল: port or 8080         →", port or 8080)                 # 0 valid হলেও 8080!
+print("ঠিক: 8080 if None else..  →", port if port is not None else 8080)
+
+def connect(timeout=None):
+    timeout = 30 if timeout is None else timeout     # 0 সম্মান করে
+    return timeout
+print("connect(0) =", connect(0), "| connect() =", connect())</code></pre>
+  <p><b>ব্যাখ্যা:</b> Falsy: <code>None</code>, <code>False</code>, শূন্য, খালি container। <code>"0"</code> ও <code>"False"</code> string — non-empty, তাই True। <code>x or default</code> শূন্য/খালি valid মান হলে বাগ — তখন <code>is None</code>।</p>
+
+  <h3>৬) <code>except Exception</code> বনাম bare <code>except:</code></h3>
+<pre><code class="language-python" data-run>print("ValueError is-a Exception :", issubclass(ValueError, Exception))
+print("KeyboardInterrupt is-a Exception:", issubclass(KeyboardInterrupt, Exception))
+print("SystemExit is-a Exception:", issubclass(SystemExit, Exception))
+print("সবার root BaseException:", issubclass(SystemExit, BaseException))
+
+def swallow_bare():
+    try:
+        raise SystemExit("বন্ধ হও")            # যেমন sys.exit() / Ctrl+C
+    except:                                    # ❌ গিলে ফেলে
+        return "bare except: SystemExit আটকে দিল (program বন্ধ হলো না!)"
+
+def let_exit_pass():
+    try:
+        raise SystemExit("বন্ধ হও")
+    except Exception:                          # ✅ SystemExit আসবে না
+        return "এখানে আসবে না"
+
+print(swallow_bare())
+try:
+    let_exit_pass()
+except SystemExit as e:
+    print("except Exception: SystemExit বেরিয়ে গেল →", e)</code></pre>
+  <p><b>ব্যাখ্যা:</b> Bare <code>except:</code> <code>BaseException</code> (<code>KeyboardInterrupt</code>, <code>SystemExit</code>, <code>GeneratorExit</code>) পর্যন্ত গিলে ফেলে — Ctrl+C কাজ করে না। <code>except Exception</code> সাধারণ error ধরে। আরও ভালো: নির্দিষ্ট exception (<code>ValueError</code>), আর log/re-raise।</p>
+
+  <h3>৭) <code>if __name__ == "__main__"</code></h3>
+<pre><code class="language-python" data-run>print("এই file-এ __name__ =", __name__)       # সরাসরি চালালে '__main__'
+
+# import-এর অবস্থা simulate: একই code, __name__ আলাদা
+code = '''
+print("  [module] __name__ =", __name__)
+if __name__ == "__main__":
+    print("  [module] সরাসরি চালানো হয়েছে → main() চলবে")
+else:
+    print("  [module] import হয়েছে → main() চলবে না")
+'''
+print("সরাসরি run হলে:")
+exec(code, {"__name__": "__main__"})
+print("import হলে (name = 'mymodule'):")
+exec(code, {"__name__": "mymodule"})</code></pre>
+  <p><b>ব্যাখ্যা:</b> Python যে file সরাসরি চালায় তার <code>__name__</code> হয় <code>"__main__"</code>; import করলে module-এর নাম। তাই এই guard "script হিসেবে চালালে এটা করো, import হলে নয়" বোঝায় — test ও reuse সহজ, import-এ side-effect (server চালু, DB connect) এড়ায়। <code>multiprocessing</code> (spawn, Windows/macOS)-এ এটি বাধ্যতামূলক।</p>
+
+  <h3>৮) <code>global</code> ও <code>nonlocal</code></h3>
+<pre><code class="language-python" data-run>count = 0
+def bad():
+    count = count + 1          # UnboundLocalError — assign আছে বলে local
+def good():
+    global count
+    count += 1
+
+try:
+    bad()
+except UnboundLocalError as e:
+    print("bad:", e)
+good(); good()
+print("count =", count)
+
+def outer():
+    n = 0
+    def inner():
+        nonlocal n              # enclosing (global নয়) scope
+        n += 1
+        return n
+    return inner
+i = outer()
+print(i(), i(), i())
+print("পড়া global লাগে না:", (lambda: count)())   # শুধু পড়লে declaration অনাবশ্যক</code></pre>
+  <p><b>ব্যাখ্যা:</b> LEGB (Local → Enclosing → Global → Built-in)। Function-এ কোনো name-এ <b>assign</b> থাকলে সেটি পুরো function-এ local। Rebind করতে <code>global</code> (module scope) বা <code>nonlocal</code> (enclosing function scope)। বেশি <code>global</code> = code smell; class/closure/parameter ব্যবহার করুন।</p>
+
+  <h3>৯) <code>*args</code> mutable কিনা</h3>
+<pre><code class="language-python" data-run>def f(*args, **kwargs):
+    print(type(args).__name__, args, "|", type(kwargs).__name__, kwargs)
+    try:
+        args[0] = 99
+    except TypeError as e:
+        print("TypeError:", e)           # tuple immutable
+    kwargs["new"] = 1                    # কিন্তু kwargs dict (নতুন copy)
+
+d = {"a": 1}
+f([1, 2], **d)
+print("caller-এর d অপরিবর্তিত:", d)
+
+def g(*args):
+    args[0].append("মধ্যে mutate")        # ভেতরের list mutable
+lst = [1]
+g(lst)
+print(lst)
+
+def h(*args): return list(args)           # list দরকার হলে বানিয়ে নিন
+print(h(1, 2))</code></pre>
+  <p><b>ব্যাখ্যা:</b> <code>*args</code> সবসময় নতুন <b>tuple</b> (immutable), <code>**kwargs</code> নতুন <b>dict</b> (caller-এর dict-এর copy)। কিন্তু ভেতরের object-গুলো caller-এর সাথে shared — mutate হলে caller দেখে।</p>
+
+  <h3>১০) Integer division, <code>round(2.5)</code>, negative সংখ্যা</h3>
+<pre><code class="language-python" data-run>print("round(0.5), round(1.5), round(2.5), round(3.5) →", round(0.5), round(1.5), round(2.5), round(3.5))
+print("round(-2.5) →", round(-2.5), "| round(2.675, 2) →", round(2.675, 2))
+print("7 // 2 =", 7 // 2, "| -7 // 2 =", -7 // 2, "| int(-3.5) =", int(-3.5))   # floor বনাম truncate
+print("-7 % 2 =", -7 % 2, "| 7 % -2 =", 7 % -2, "| divmod(-7, 2) =", divmod(-7, 2))
+print("7 / 2 =", 7 / 2, "| type(4 / 2) =", type(4 / 2).__name__)
+
+from decimal import Decimal, ROUND_HALF_UP
+print("প্রচলিত ঝোঁক (half-up):", Decimal("2.5").quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+print("2.675 আসলে:", Decimal(2.675))</code></pre>
+  <p><b>ব্যাখ্যা:</b> Python 3-এর <code>round()</code> <b>banker's rounding</b> (round-half-to-even) — <code>.5</code> হলে নিকটতম <i>জোড়</i> সংখ্যায়: <code>round(2.5)=2</code>, <code>round(3.5)=4</code> (পক্ষপাত কমায়)। <code>round(2.675, 2)</code> = 2.67 কারণ float-এ ২.৬৭৫ আসলে ২.৬৭৪৯৯… । <code>//</code> floor (নেতিবাচক দিকে) করে, <code>int()</code> শূন্যের দিকে truncate করে; <code>%</code>-এর চিহ্ন divisor-এর মতো। <code>/</code> সবসময় float (Python 3)। প্রচলিত "০.৫ উপরে" চাইলে <code>Decimal</code> + <code>ROUND_HALF_UP</code>।</p>
+
+  <div class="follow"><ul>
+    <li>এই ১০টির মধ্যে কোনটা আপনার production-এ কামড়ে দিয়েছে? (নিজের গল্প তৈরি রাখুন)</li>
+    <li>Float equality-র বদলে কী ব্যবহার করবেন — আর টাকার হিসাবে?</li>
+    <li>Bare <code>except</code> কেন code review-এ reject হয়?</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>class A: def __str__(self): return "A!"</code> — <code>print([A()])</code> কী ছাপে?</p>
+  <ul>
+    <li><code>[A!]</code></li>
+    <li><code>['A!']</code></li>
+    <li data-correct><code>[&lt;__main__.A object at 0x…&gt;]</code></li>
+    <li><code>A!</code></li>
+  </ul>
+  <div class="explain">List তার element-এর <code>repr</code> ব্যবহার করে। <code>A</code>-তে শুধু <code>__str__</code> আছে, <code>__repr__</code> নেই — default repr আসে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>"hELLO wORLD".capitalize()</code> এর ফল?</p>
+  <ul>
+    <li><code>HELLO WORLD</code></li>
+    <li><code>Hello World</code></li>
+    <li data-correct><code>Hello world</code></li>
+    <li><code>HELLO wORLD</code></li>
+  </ul>
+  <div class="explain">প্রথম অক্ষর বড়, <b>বাকি সব ছোট</b>। <code>title()</code> হলে <code>Hello World</code>, শুধু প্রথম অক্ষর বড় করে বাকি অক্ষত রাখতে <code>s[:1].upper()+s[1:]</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) আপনি user-uploaded "session data" cache-এ রাখছেন এবং পরে <code>pickle.loads()</code> করছেন। সবচেয়ে বড় ঝুঁকি?</p>
+  <ul>
+    <li>Data size বেড়ে যাবে</li>
+    <li>tuple list হয়ে যাবে</li>
+    <li data-correct>Attacker-নির্মিত pickle load করলে <code>__reduce__</code>-এর মাধ্যমে arbitrary code execution (RCE)</li>
+    <li>Unicode হারিয়ে যাবে</li>
+  </ul>
+  <div class="explain"><code>pickle.loads</code> callable চালাতে পারে। Untrusted input-এ JSON/schema-ভিত্তিক format বা (যদি pickle লাগেই) HMAC-signed data ব্যবহার করুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) নিচের কোনটি <code>json.loads(json.dumps(x)) == x</code> <b>মিথ্যা</b> করবে?</p>
+  <ul>
+    <li><code>x = {"a": [1, 2]}</code></li>
+    <li data-correct><code>x = {1: "a"}</code></li>
+    <li><code>x = ["a", None, True]</code></li>
+    <li><code>x = 3.5</code></li>
+  </ul>
+  <div class="explain">JSON-এ object key সবসময় string — <code>{1: "a"}</code> ফিরে আসে <code>{"1": "a"}</code>। (tuple→list হওয়াও একই ধরনের লুকানো পরিবর্তন।)</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>round(2.5)</code>, <code>round(3.5)</code>, <code>-7 // 2</code> যথাক্রমে?</p>
+  <ul>
+    <li><code>3, 4, -3</code></li>
+    <li><code>2, 4, -3</code></li>
+    <li data-correct><code>2, 4, -4</code></li>
+    <li><code>3, 3, -4</code></li>
+  </ul>
+  <div class="explain">Banker's rounding: .5 → নিকটতম জোড়। <code>//</code> floor division: -3.5 → -4।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) List comprehension for-loop-এর চেয়ে দ্রুত হওয়ার <b>সঠিক</b> কারণ কোনটি?</p>
+  <ul>
+    <li>Comprehension আগে থেকে list-এর size জানে, তাই resize হয় না</li>
+    <li>Comprehension সরাসরি C code-এ চলে, loop Python-এ</li>
+    <li data-correct>প্রতি iteration-এ <code>.append</code> lookup ও method call বাঁচে (<code>LIST_APPEND</code> opcode)</li>
+    <li>Comprehension multi-thread-এ চলে</li>
+  </ul>
+  <div class="explain">উভয়ই একই eval loop-এ চলে এবং ধীরে ধীরে list বাড়ায়; পার্থক্য প্রতি iteration-এর কম instruction। সাধারণত ১০–৩০%।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) <code>timeout = user_timeout or 30</code> — <code>user_timeout = 0</code> হলে ফল?</p>
+  <ul>
+    <li>0</li>
+    <li data-correct>30 (0 falsy, তাই default জেতে — সম্ভাব্য bug)</li>
+    <li><code>None</code></li>
+    <li><code>TypeError</code></li>
+  </ul>
+  <div class="explain"><code>or</code> truthiness দেখে। 0 valid মান হলে <code>30 if user_timeout is None else user_timeout</code> লিখুন।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f"><code>str</code> বনাম <code>repr</code>?</div><div class="b"><code>str</code> readable (user), <code>repr</code> unambiguous (developer, ideally eval-able)। <code>__str__</code>-এর fallback <code>__repr__</code>; container ভেতরে repr দেখায়।</div></div>
+  <div class="fcard"><div class="f">Pickle কেন বিপজ্জনক?</div><div class="b"><code>loads</code> callable চালাতে পারে (<code>__reduce__</code>) → RCE। Untrusted data-তে নয়; JSON/protobuf ব্যবহার করুন।</div></div>
+  <div class="fcard"><div class="f">JSON-এর লুকানো পরিবর্তন?</div><div class="b">tuple → list, int key → str, set/datetime/Decimal সমর্থিত নয় (<code>default=</code> hook)।</div></div>
+  <div class="fcard"><div class="f">pip-এর পূর্ণরূপ?</div><div class="b">"Pip Installs Packages" (recursive)। Active environment-এর <code>site-packages</code>-এ install; project-এ venv ব্যবহার করুন।</div></div>
+  <div class="fcard"><div class="f">Wheel বনাম sdist?</div><div class="b">Wheel = pre-built (দ্রুত, compiler লাগে না); sdist = source (build লাগে, fallback)।</div></div>
+  <div class="fcard"><div class="f">Python-এ character literal?</div><div class="b">নেই। <code>'a'</code> হলো length-১ <code>str</code>। bytes-এ <code>b'a'[0]</code> int।</div></div>
+  <div class="fcard"><div class="f"><code>is</code> আর <code>==</code>?</div><div class="b"><code>is</code> identity (একই object), <code>==</code> মান। <code>is None</code> সঠিক।</div></div>
+  <div class="fcard"><div class="f"><code>capitalize()</code> pitfall?</div><div class="b">প্রথম অক্ষর বড়, <b>বাকি সব ছোট</b>। <code>title()</code> apostrophe-তে ভুল (<code>They'Re</code>)।</div></div>
+  <div class="fcard"><div class="f"><code>dir</code> বনাম <code>help</code> বনাম <code>vars</code>?</div><div class="b"><code>dir</code> নামের তালিকা; <code>help</code> docs; <code>vars</code> <code>__dict__</code> (নাম+মান)।</div></div>
+  <div class="fcard"><div class="f">Comprehension কেন দ্রুত?</div><div class="b"><code>LIST_APPEND</code> opcode — <code>.append</code> lookup ও call বাঁচে। ~১০–৩০%, সবসময় নয়; size আগাম জানে না।</div></div>
+  <div class="fcard"><div class="f"><code>round(2.5)</code>?</div><div class="b">2 — banker's rounding (half-to-even)। <code>round(3.5)=4</code>। <code>Decimal</code> + <code>ROUND_HALF_UP</code> প্রচলিত ধরন।</div></div>
+  <div class="fcard"><div class="f"><code>__name__ == "__main__"</code>?</div><div class="b">সরাসরি চালালে True; import-এ module-নাম। Script/test/reuse আলাদা করে।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li><code>repr</code> সবসময় লিখুন, <code>str</code> ঐচ্ছিক; <code>print</code> = str, container/REPL/log <code>!r</code> = repr।</li>
+  <li>Serialization: JSON (নিরাপদ, portable, সীমিত type) · pickle (Python-only, RCE ঝুঁকি) · marshal (.pyc) · protobuf/msgpack (cross-language, compact)।</li>
+  <li>PEP 8: ৪ space, ৭৯/৮৮ কলাম, snake_case/PascalCase/UPPER; tools — black, ruff, flake8, mypy, pre-commit। PEP ≠ শুধু style।</li>
+  <li>Literal: str/bytes/int/float/complex/bool/None/Ellipsis/collections; character literal নেই।</li>
+  <li><code>not</code> truthiness উল্টায়; <code>is</code> identity; <code>in</code> membership (<code>__contains__</code>); <code>and/or</code> operand ফেরত দেয়।</li>
+  <li><code>help</code> docs, <code>dir</code> names, <code>vars</code> instance dict, <code>inspect</code> গভীর introspection।</li>
+  <li><code>capitalize</code> বাকি lowercase করে; <code>title</code> apostrophe pitfall; string immutable — result assign করুন।</li>
+  <li>pip = Pip Installs Packages; venv, <code>python -m pip</code>, <code>freeze</code>, pyproject, wheel vs sdist; uv/poetry/pipx।</li>
+  <li>Comprehension দ্রুত (LIST_APPEND, ~10–30%); generator expression = lazy; measure করুন।</li>
+  <li>১০ Gotcha: float · <code>a=b=[]</code> · <code>+=</code>/global · <code>is</code> · truthiness/or · bare except · <code>__main__</code> · global/nonlocal · *args tuple · round/<code>//</code>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var items=[
+    {l:"0", b:false, eqF:true, none:false, isF:false, note:"শূন্য সংখ্যা falsy। 0 == False True (bool int-এর subclass), কিন্তু 0 is False নয়।"},
+    {l:"0.0", b:false, eqF:true, none:false, isF:false, note:"শূন্য float-ও falsy।"},
+    {l:"0j", b:false, eqF:true, none:false, isF:false, note:"শূন্য complex falsy।"},
+    {l:"1", b:true, eqF:false, none:false, isF:false, note:"1 == True, কিন্তু 1 is True → False।"},
+    {l:"False", b:false, eqF:true, none:false, isF:true, note:"একমাত্র False-ই 'is False'।"},
+    {l:"None", b:false, eqF:false, none:true, isF:false, note:"None falsy, কিন্তু None == False → False। None চেকে সবসময় 'is None'।"},
+    {l:"'' (খালি string)", b:false, eqF:false, none:false, isF:false, note:"খালি sequence falsy, কিন্তু '' == False → False (ভিন্ন type)।"},
+    {l:"' ' (একটি space)", b:true, eqF:false, none:false, isF:false, note:"non-empty string truthy — whitespace-ও।"},
+    {l:"'0'", b:true, eqF:false, none:false, isF:false, note:"string '0' truthy (শুধু খালি string falsy)।"},
+    {l:"'False'", b:true, eqF:false, none:false, isF:false, note:"string 'False' truthy — parse না করলে bool হয় না।"},
+    {l:"[] (খালি list)", b:false, eqF:false, none:false, isF:false, note:"খালি container falsy; [] == False → False।"},
+    {l:"[0]", b:true, eqF:false, none:false, isF:false, note:"element falsy হলেও list non-empty, তাই truthy।"},
+    {l:"{} / () / set()", b:false, eqF:false, none:false, isF:false, note:"সব খালি collection falsy।"},
+    {l:"range(0)", b:false, eqF:false, none:false, isF:false, note:"__len__() == 0 → falsy।"},
+    {l:"float('nan')", b:true, eqF:false, none:false, isF:false, note:"NaN truthy! (nan != nan কিন্তু শূন্য নয়)।"},
+    {l:"object() (সাধারণ instance)", b:true, eqF:false, none:false, isF:false, note:"__bool__/__len__ না থাকলে সবসময় truthy।"},
+    {l:"class-এ __bool__ → False", b:false, eqF:false, none:false, isF:false, note:"__bool__ আগে দেখা হয়; False ফেরত দিলে instance falsy।"},
+    {l:"class-এ __len__ → 0", b:false, eqF:false, none:false, isF:false, note:"__bool__ না থাকলে __len__ != 0 দিয়ে বিচার।"}
+  ];
+  var sel=document.getElementById("truthSel");
+  items.forEach(function(it,i){var o=document.createElement("option");o.value=i;o.textContent=it.l;sel.appendChild(o);});
+  function pill(txt,v){return '<span class="pill '+(v?'g':'r')+'">'+txt+' → '+(v?'True':'False')+'</span> ';}
+  function draw(){
+    var it=items[sel.value];
+    document.getElementById("truthStage").innerHTML=
+      '<div style="margin:6px 0">'+pill("bool(v) / if v",it.b)+pill("not v",!it.b)+'</div>'
+      +'<div style="margin:6px 0">'+pill("v == False",it.eqF)+pill("v is None",it.none)+pill("v is False",it.isF)+'</div>';
+    document.getElementById("truthLog").textContent=it.l+"\n"+it.note;
+  }
+  sel.onchange=draw; draw();
+})();
+</script>
+</body>
+</html>

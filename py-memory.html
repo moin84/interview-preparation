@@ -1,0 +1,964 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Memory, GC ও Argument Passing — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-memory">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Basic · টপিক ২</span>
+  <h1>Memory Management, GC ও Argument Passing</h1>
+  <p class="lead">"Python-এ memory কীভাবে manage হয়?", "argument কি pass by value না reference?", "<code>is</code> আর <code>==</code> কী আলাদা?", "shallow copy আর deep copy?" — এই চারটি প্রশ্ন আসলে একটাই ধারণার চার রূপ: <b>variable হলো object-এর নাম (reference), object নিজে heap-এ থাকে</b>। এই মানসিক ছবিটা পরিষ্কার হলে বাকি সব উত্তর নিজে নিজে বেরিয়ে আসে।</p>
+  <div class="meta-row"><span>⏱ ~৩০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১১টি প্রশ্ন + ২টি Interactive Widget + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> নিচের diagram-এ আছে একটি object-এর জীবনচক্র — তৈরি → reference count বাড়ে/কমে → ০ হলে সঙ্গে সঙ্গে মুক্তি, আর cycle থাকলে cyclic GC-র কাজ। এটা মাথায় থাকলে memory-সংক্রান্ত প্রায় সব প্রশ্নের উত্তর সাজানো যায়।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  A["নতুন object তৈরি<br/>(private heap-এ)"] --> B["refcount = 1<br/>(প্রথম নাম/reference)"]
+  B --> C{"আর কেউ reference<br/>করছে?"}
+  C -- "নতুন নাম / list-এ ঢোকানো<br/>(refcount +1)" --> C
+  C -- "del / scope শেষ / rebind<br/>(refcount -1)" --> D{"refcount == 0 ?"}
+  D -- "হ্যাঁ" --> E["সঙ্গে সঙ্গে dealloc<br/>(__del__ → memory ফেরত)"]
+  D -- "না" --> F{"অন্য কোনো object থেকে<br/>cycle তৈরি হয়েছে?"}
+  F -- "না" --> C
+  F -- "হ্যাঁ (a ↔ b)" --> G["Cyclic GC<br/>(generational) পরে খুঁজে বের করে"]
+  G --> E
+</pre>
+
+<!-- ================= Q1 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Python-এ Memory কীভাবে manage হয়? (Private heap ও Memory Manager)</h2>
+  <div class="say">
+    <p>Python-এ সব object একটি <b>private heap</b>-এ থাকে এবং সেই heap পুরোটাই <b>Python memory manager</b> নিয়ন্ত্রণ করে — programmer সরাসরি malloc/free করে না। Manager দুইভাবে কাজ করে: (১) <b>reference counting</b> দিয়ে সঙ্গে সঙ্গে অব্যবহৃত object মুছে ফেলে, (২) <b>cyclic garbage collector</b> দিয়ে reference cycle-এ আটকে থাকা object পরিষ্কার করে। ছোট object-এর জন্য আছে বিশেষ allocator <b>pymalloc</b> (arena → pool → block)।</p>
+  </div>
+
+  <p>Source note-এ বলা আছে "user-এর heap-এর উপর কোনো control নেই" — এটা আংশিক সত্য। Pure Python code থেকে আপনি allocator বদলাতে পারেন না ঠিকই, কিন্তু <code>gc</code>, <code>weakref</code>, <code>tracemalloc</code>, <code>sys.getsizeof</code>, <code>__slots__</code>, <code>del</code> দিয়ে অনেক প্রভাব ফেলা যায়। C extension লিখলে <code>PyMem_*</code>/<code>PyObject_*</code> API দিয়ে allocator hook পর্যন্ত করা যায় (<code>PYTHONMALLOC</code> env var-ও আছে)।</p>
+
+  <h3>Memory manager-এর স্তর</h3>
+  <pre class="mermaid">
+flowchart TB
+  P["Python code<br/>x = [1, 2, 3]"] --> O["Object-specific allocator<br/>(list/int/str-এর free list)"]
+  O --> PM["PyObject_Malloc → pymalloc<br/>(≤ 512 bytes)"]
+  O --> RM["বড় object (&gt; 512 B)<br/>সরাসরি C malloc"]
+  PM --> AR["Arena<br/>(1 MiB, 3.10+ 64-bit)"]
+  AR --> PO["Pool<br/>(16 KiB, একই size-class)"]
+  PO --> BL["Block<br/>(16, 32, 48 … 512 bytes)"]
+  AR --> OS["OS: mmap / VirtualAlloc"]
+  RM --> OS2["OS: brk / mmap (libc)"]
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>স্তর</th><th>কী</th><th>কেন</th></tr>
+    <tr><td><b>Arena</b></td><td>OS থেকে একসাথে নেওয়া বড় chunk (3.10+ এ 64-bit-এ 1 MiB; আগে 256 KiB)</td><td>OS call কমানো; পুরো arena খালি হলেই কেবল OS-কে ফেরত দেওয়া যায়</td></tr>
+    <tr><td><b>Pool</b></td><td>Arena-র ভেতরের ভাগ (3.10+ এ 16 KiB; আগে 4 KiB); একটি pool-এ <i>একই size-class</i>-এর block</td><td>Fragmentation কম, free block খোঁজা O(1)</td></tr>
+    <tr><td><b>Block</b></td><td>আসল object-এর জায়গা; size 16-byte-এর গুণিতক (৮ → ১৬ alignment, 3.8+), সর্বোচ্চ 512 byte</td><td>ছোট object-এর অনেক বেশি; জায়গা পুনর্ব্যবহার সহজ</td></tr>
+    <tr><td><b>Free list</b></td><td><code>int</code>, <code>float</code>, <code>list</code>, <code>tuple</code>, <code>dict</code> ইত্যাদির আলাদা কিছু free list/cache (version-ভেদে বদলায়)</td><td>বারবার তৈরি-ধ্বংস হওয়া ছোট object আরও দ্রুত</td></tr>
+  </table></div>
+
+  <h3>Allocator-এর তিনটি domain</h3>
+  <ul>
+    <li><b>Raw domain</b> (<code>PyMem_RawMalloc</code>) — GIL ছাড়া, সরাসরি system malloc।</li>
+    <li><b>Mem domain</b> (<code>PyMem_Malloc</code>) — Python-এর general buffer; default-এ pymalloc।</li>
+    <li><b>Object domain</b> (<code>PyObject_Malloc</code>) — Python object-এর জন্য; pymalloc।</li>
+  </ul>
+
+<pre><code class="language-python" data-run>import sys, tracemalloc
+
+# 1) প্রতিটি object-এর header আছে — ছোট জিনিসও ভারী
+print("int 0      :", sys.getsizeof(0), "bytes")
+print("empty list :", sys.getsizeof([]), "bytes")
+print("empty dict :", sys.getsizeof({}), "bytes")
+print("'' (str)   :", sys.getsizeof(""), "bytes")
+
+# 2) tracemalloc দিয়ে heap-এ কতটা বাড়ল মাপা
+tracemalloc.start()
+data = [str(i) * 5 for i in range(10_000)]
+current, peak = tracemalloc.get_traced_memory()
+print("\n10k string list ≈", current // 1024, "KiB")
+tracemalloc.stop()</code></pre>
+
+  <div class="why">
+    <p><b>কেন pymalloc?</b> প্রতিটি <code>int</code>/<code>str</code>/tuple-এর জন্য libc <code>malloc</code> ডাকলে প্রচুর small-allocation overhead ও fragmentation হতো। pymalloc একই size-class-এর block pool-এ রেখে allocation-কে প্রায় pointer-bump-এর মতো সস্তা বানায়, আর GIL-এর সুরক্ষায় আলাদা lock-ও লাগে না। বড় object (&gt; 512 B) এবং <code>PYTHONMALLOC=malloc</code> হলে সরাসরি libc।</p>
+  </div>
+
+  <div class="warn">
+    <p>Free-threaded build (3.13+ experimental <code>python3.13t</code>) এবং 3.13+ এর কিছু configuration-এ <b>mimalloc</b> ব্যবহার হয়, pymalloc নয়। "Python সবসময় pymalloc ব্যবহার করে" বললে সেটা CPython-এর default GIL build-এর জন্য সত্য — version বলে দেওয়াই নিরাপদ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Python কি garbage collected language? (হ্যাঁ — কিন্তু primary mechanism refcounting, GC secondary)</li>
+    <li>Java-র GC-র সাথে পার্থক্য? (Java: tracing GC, pause/compaction; CPython: deterministic refcount + cycle collector, কোনো compaction নেই)</li>
+    <li>Memory leak Python-এ কীভাবে হয়? (global cache/list বাড়তেই থাকে, cycle + <code>__del__</code>, C extension leak, unclosed resource)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q2 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Reference Counting কীভাবে কাজ করে? (<code>sys.getrefcount</code>, <code>id</code>, <code>del</code>)</h2>
+  <div class="say">
+    <p>CPython-এর প্রতিটি object-এর header-এ একটি <b>reference count</b> থাকে — কতগুলো জায়গা এই object-কে ধরে আছে। নতুন নাম/container/argument হলে count বাড়ে, নাম মুছলে বা scope শেষ হলে কমে। <b>০ হলেই সঙ্গে সঙ্গে</b> object ধ্বংস হয় ও memory ফেরত যায় — এটা deterministic (Java-র মতো "কখন GC হবে জানি না" নয়)।</p>
+  </div>
+
+  <h3>কী কী জিনিস refcount বাড়ায়?</h3>
+  <ul>
+    <li>Assignment: <code>y = x</code></li>
+    <li>Container-এ ঢোকানো: <code>lst.append(x)</code>, <code>d["k"] = x</code></li>
+    <li>Function argument হিসেবে পাঠানো (call চলাকালীন)</li>
+    <li>Closure বা stack frame-এর local variable</li>
+    <li><code>sys.getrefcount(x)</code> নিজেও argument হিসেবে <b>+1</b> করে — তাই ফলাফল সবসময় প্রত্যাশার চেয়ে ১ বেশি (বা তুলনামূলক হিসাব করুন)।</li>
+  </ul>
+
+<pre><code class="language-python" data-run>import sys
+x = []
+base = sys.getrefcount(x)          # absolute মান version-ভেদে বদলায়, তাই পার্থক্য দেখছি
+y = x
+print("y = x          → +", sys.getrefcount(x) - base)
+holder = [x]
+print("holder = [x]   → +", sys.getrefcount(x) - base)
+del y
+print("del y          → +", sys.getrefcount(x) - base)
+holder.clear()
+print("holder.clear() → +", sys.getrefcount(x) - base)
+
+# id(): CPython-এ object-এর memory address (lifetime-এর মধ্যে unique)
+a = [1, 2]
+b = a
+print("\nid(a) == id(b):", id(a) == id(b))
+print("hex(id(a))     :", hex(id(a)), "(মান প্রতি run-এ আলাদা)")</code></pre>
+
+  <h3>Object মরলে কী হয় — <code>__del__</code></h3>
+<pre><code class="language-python" data-run>class Res:
+    def __init__(self, name):
+        self.name = name
+        print(f"[create] {name}")
+    def __del__(self):
+        print(f"[freed ] {self.name}")
+
+r = Res("A")
+r2 = r
+del r
+print("del r করলাম — এখনও r2 ধরে আছে")
+del r2                       # এখানে refcount 0 → সঙ্গে সঙ্গে __del__
+print("শেষ লাইন")</code></pre>
+
+  <div class="why">
+    <p><b>Pros:</b> deterministic cleanup (file/socket object scope ছাড়লেই বন্ধ হয় — যদিও <code>with</code> ব্যবহার করাই সঠিক), কোনো long GC pause নেই, memory locality ভালো।
+    <br><b>Cons:</b> প্রতিটি assignment-এ increment/decrement-এর overhead (multi-thread-এ এটিই GIL-এর অন্যতম কারণ), <b>reference cycle ধরতে পারে না</b>, আর বড় object graph একসাথে মরলে recursive dealloc-এ "trashcan" লাগে।</p>
+  </div>
+
+  <div class="note">
+    <p><b>Immortal objects (3.12+, PEP 683):</b> <code>None</code>, <code>True</code>, small int, interned string ইত্যাদির refcount "অসীম" ধরা হয় — তাই <code>sys.getrefcount(None)</code> এখন একটা বিশাল সংখ্যা (<code>4294967295</code>-এর মতো) দেখায়। Refcount দিয়ে "কতজন None ব্যবহার করছে" গোনা এখন অর্থহীন; উদ্দেশ্য ছিল refcount write কমিয়ে copy-on-write (fork) ও multi-core scaling উন্নত করা।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>del x</code> object মুছে না — শুধু <b>নাম x</b> মুছে এবং refcount ১ কমায়। Object তখনই মরে যখন আর কেউ ধরে নেই। "<code>del</code> দিয়ে memory free করলাম" বলা ভুল ধারণা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>__del__</code> কি destructor? (Finalizer; কখন চলবে নিশ্চিত নয় (interpreter shutdown-এ বিশেষ করে) — resource cleanup-এ context manager/<code>weakref.finalize</code> ভালো)</li>
+    <li>CPython-এ <code>id()</code> কী ফেরত দেয়? (address; PyPy-তে সেটা না — implementation detail)</li>
+    <li>Refcount multi-thread-এ কীভাবে safe? (GIL; free-threaded build-এ atomic/biased refcounting)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q3 ================= -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Cyclic Garbage Collector, Generations, <code>gc</code> module ও <code>weakref</code></h2>
+  <div class="say">
+    <p>Refcount শুধু দিয়ে <b>reference cycle</b> (a → b → a) ধরা যায় না, কারণ cycle-এর ভেতরে প্রত্যেকের count ≥ 1 থাকে। এজন্য CPython-এ একটি <b>generational cyclic GC</b> আছে যা শুধু <b>container object</b> (list, dict, instance, ...) track করে। Object-গুলো তরুণ generation (0) থেকে শুরু করে বেঁচে গেলে পুরোনো generation (1, 2)-এ উঠে যায়; তরুণ generation ঘনঘন, পুরোনোগুলো বিরল scan হয় — কারণ "বেশিরভাগ object অল্প বয়সেই মরে" (generational hypothesis)।</p>
+  </div>
+
+  <h3>Cycle কীভাবে ধরা হয় (সংক্ষেপে)</h3>
+  <ol>
+    <li>GC-tracked সব container-এর জন্য <code>gc_refs = refcount</code> কপি করে।</li>
+    <li>প্রতিটি container-এর ভেতরের reference ধরে অন্য container-এর <code>gc_refs</code> থেকে ১ করে বিয়োগ করে — বাকি থাকে শুধু <i>বাইরে থেকে</i> আসা reference।</li>
+    <li>যার <code>gc_refs &gt; 0</code> সে "বাইরে থেকে reachable"; তার থেকে যা যা reach করা যায় সবই বাঁচে।</li>
+    <li>বাকিগুলো unreachable cycle → finalize করে মুছে ফেলা।</li>
+  </ol>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>ব্যাখ্যা</th></tr>
+    <tr><td><b>Threshold (classic: ৩.৭–৩.১৩)</b></td><td>default <code>(700, 10, 10)</code> — allocation − deallocation ৭০০ ছাড়ালে gen0 collect; gen0 ১০ বার হলে gen1; gen1 ১০ বার হলে gen2 (gen2-তে অতিরিক্ত শর্তও আছে: long-lived object-এর ২৫% বাড়তে হবে)।</td></tr>
+    <tr><td><b>3.14</b></td><td>Incremental GC: young + old দুই generation; পুরোনো generation কাজ ভেঙে ভেঙে করে pause কমায়। <code>get_threshold()</code>-এর মান/অর্থ বদলেছে। (Version বলে উত্তর দিন।)</td></tr>
+    <tr><td><b>কোন object?</b></td><td>শুধু যারা অন্য object ধরতে পারে। <code>int</code>, <code>str</code>, <code>float</code> track হয় না। শুধু atomic মান ধরা tuple/dict পরে untrack হতে পারে।</td></tr>
+    <tr><td><b><code>__del__</code> + cycle</b></td><td>Python 3.4+ (PEP 442) থেকে cycle-এর ভেতরের object-এর <code>__del__</code> থাকলেও GC collect করতে পারে। আগে <code>gc.garbage</code>-এ আটকে যেত।</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import gc, weakref
+
+class Node:
+    def __init__(self, name):
+        self.name = name
+        self.other = None
+
+print("thresholds :", gc.get_threshold(), "(version-ভেদে আলাদা)")
+
+# ---- ১) cycle ছাড়া: refcount-ই যথেষ্ট ----
+gc.disable()                        # দেখাতে চাই যে GC ছাড়াই মরে
+n = Node("solo")
+w = weakref.ref(n)                  # weak ref — object বাঁচিয়ে রাখে না
+del n
+print("cycle ছাড়া, del-এর পরে alive?  ", w() is not None)
+
+# ---- ২) cycle সহ: refcount ০ হয় না ----
+a, b = Node("a"), Node("b")
+a.other, b.other = b, a             # a ↔ b
+wa = weakref.ref(a)
+del a, b
+print("cycle সহ, del-এর পরে alive?     ", wa() is not None)
+found = gc.collect()                # manual collection
+print("gc.collect() কিছু পেল?          ", found > 0)
+print("collect-এর পরে alive?           ", wa() is not None)
+gc.enable()</code></pre>
+
+  <h3><code>weakref</code> — cycle ভাঙার সবচেয়ে ভালো উপায়</h3>
+  <p>Parent ↔ child সম্পর্কে child → parent link যদি <b>weak reference</b> হয় তাহলে cycle-ই তৈরি হয় না, ফলে GC-র উপর নির্ভর করতে হয় না। Cache/registry-তে (যেমন <code>WeakValueDictionary</code>) object আটকে না রেখে "থাকলে ভালো" ধরনের reference রাখাও এর কাজ।</p>
+<pre><code class="language-python" data-run>import weakref, gc
+
+class Parent:
+    def __init__(self): self.children = []
+class Child:
+    def __init__(self, parent):
+        self.parent = weakref.ref(parent)   # strong ref হলে cycle হতো
+        parent.children.append(self)
+
+p = Parent()
+c = Child(p)
+print("child.parent() is p :", c.parent() is p)
+del p                                       # কেউ আর strong ধরে নেই, refcount 0
+print("del p-এর পরে        :", c.parent())  # None — GC লাগেনি
+
+# WeakValueDictionary — cache যা memory আটকায় না
+class Big:
+    pass
+cache = weakref.WeakValueDictionary()
+obj = Big()
+cache["k"] = obj
+print("cache-এ আছে:", "k" in cache)
+del obj
+print("obj মরার পরে:", "k" in cache)</code></pre>
+
+  <h3>প্রোডাকশনে <code>gc</code> tuning</h3>
+  <ul>
+    <li><code>gc.freeze()</code> — pre-fork server (Gunicorn <code>--preload</code>)-এ startup-এর পরে সব object permanent generation-এ সরিয়ে ফেলে, যাতে child process-এ GC refcount/flag লিখে copy-on-write page নষ্ট না করে। Instagram-এর বিখ্যাত optimization।</li>
+    <li><code>gc.disable()</code> + manual <code>gc.collect()</code> — latency-sensitive loop-এ (cycle তৈরি হয় না নিশ্চিত থাকলে)।</li>
+    <li><code>gc.set_debug(gc.DEBUG_LEAK)</code>, <code>gc.get_objects()</code>, <code>gc.get_referrers(obj)</code> — leak খুঁজতে।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Python-এ memory leak হয় না কারণ GC আছে" — ভুল। Global dict/list/lru_cache অসীমভাবে বাড়লে, closure/traceback frame-এ বড় object ধরা থাকলে, বা C extension leak করলে memory বাড়তেই থাকে। GC শুধু <i>unreachable</i> object মুছে — reachable-কিন্তু-অপ্রয়োজনীয় object নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>gc.collect()</code> ডাকলে refcount-based মুক্তি কি আটকে যায়? (না, ও আলাদা path)</li>
+    <li>Strong vs weak reference কী? <code>weakref.ref</code> কোন কোন type-এ কাজ করে না? (<code>int</code>, <code>list</code>, <code>dict</code>, <code>tuple</code> — সরাসরি না; subclass করে বা <code>__weakref__</code> slot রেখে হয়)</li>
+    <li>Generational hypothesis কী?</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q4 ================= -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Python exit করার সময় সব memory কেন de-allocate হয় না?</h2>
+  <div class="say">
+    <p>Interpreter shutdown-এ Python best-effort cleanup করে, কিন্তু সবকিছু গ্যারান্টি দেয় না। কারণ: (১) <b>circular reference</b> ও module-এর <b>global namespace</b>-এ থাকা object-গুলোর finalization order অনির্দিষ্ট; (২) <b>C library/extension</b>-এর নিজস্ব allocation Python manager জানে না; (৩) <b>interned/cached/immortal object</b> (small int, interned string, singletons, type object, free list) interpreter-এর সাথে থেকে যায়; (৪) তাছাড়া OS process শেষ হলে সব memory কেড়ে নেয়, তাই পুরো heap যত্ন করে free করা অপ্রয়োজনীয় ও ধীর।</p>
+  </div>
+
+  <h3>Shutdown-এ আসলে কী ঘটে (সরলীকৃত)</h3>
+  <ol>
+    <li><code>atexit</code> handler চলে (reverse registration order)।</li>
+    <li><code>__main__</code> ও অন্যান্য module-এর global dict ধীরে ধীরে মোছা হয়; module object-এর name <code>None</code> করা হয় (পুরোনো Python-এ)। এই ধাপে আপনার <code>__del__</code> চললে global variable-গুলো <code>None</code> হয়ে যেতে পারে → অদ্ভুত error।</li>
+    <li>Final GC pass; যা পারা যায় free করা হয়।</li>
+    <li>যা বাকি (immortal, C-allocated, জটিল cycle) — process শেষ হলে OS reclaim করে।</li>
+  </ol>
+
+<pre><code class="language-python" data-run>import atexit
+
+class Logger:
+    def __del__(self):
+        # shutdown-এ এই print চলবে কি না, কখন চলবে — নিশ্চিত না
+        print("Logger.__del__ ডাকা হয়েছে")
+
+@atexit.register
+def bye():
+    print("atexit: এটা নিশ্চিতভাবে চলে (normal exit-এ)")
+
+keep = Logger()          # module global → exit পর্যন্ত বেঁচে থাকে
+print("main শেষ")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>কারণ</th><th>উদাহরণ</th></tr>
+    <tr><td>Global ও cycle</td><td>module-level object যারা পরস্পরকে ধরে আছে, finalization order নেই</td></tr>
+    <tr><td>C library allocation</td><td>NumPy buffer, OpenSSL context, database driver — তাদের নিজস্ব malloc; Python ধ্বংস না করলে leak/OS-এ ছেড়ে দেওয়া</td></tr>
+    <tr><td>Cache / interning</td><td>small int (−5..256), interned string, empty tuple, type object, <code>re</code> compile cache</td></tr>
+    <tr><td>Arena fragmentation</td><td>arena-র একটিমাত্র live object থাকলেও পুরো arena OS-কে ফেরত যায় না</td></tr>
+    <tr><td>Daemon thread / <code>os._exit()</code></td><td>কিছুই cleanup হয় না</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Interview-এ "Python সব free করে না তাই leak হয়" না বলে বলুন: <b>process-exit leak আর runtime leak আলাদা</b>। Exit-এর পরে OS সব ফেরত নেয়, তাই এটা কার্যত সমস্যা নয়। আসল সমস্যা long-running service-এ runtime memory growth — সেটা profile (<code>tracemalloc</code>, <code>objgraph</code>, <code>memray</code>) করে খুঁজতে হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Resource cleanup-এর জন্য <code>__del__</code> নয়, কী ব্যবহার করবেন? (context manager, <code>weakref.finalize</code>, <code>atexit</code>)</li>
+    <li>Long-running process-এ RSS কেন কমে না যদিও object মুছেছি? (arena/fragmentation; malloc-এর trim; <code>malloc_trim</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q5 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Interning ও Small Integer Cache — <code>id()</code> কেন মাঝে মাঝে সমান?</h2>
+  <div class="say">
+    <p>CPython কিছু immutable object আগে থেকে তৈরি করে রাখে বা কম্পাইলের সময় একই মানের object একবারই বানায়, যাতে memory ও comparison সাশ্রয় হয়: <b>small int (−5 থেকে 256)</b>, <b>identifier-এর মতো string</b> (compile-time interning), <code>None</code>/<code>True</code>/<code>False</code>, খালি tuple। এগুলো <i>implementation detail</i> — কোড-এ এর উপর নির্ভর করা চলবে না।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys
+
+# int() runtime-এ তৈরি করে, তাই compile-time constant folding মাঝে পড়ছে না
+a, b = int("256"), int("256")
+c, d = int("257"), int("257")
+print("256:", a is b, " | 257:", c is d, c == d)
+
+# string: runtime-এ বানানো string intern হয় না
+s1 = "".join(["py", "thon"])
+s2 = "".join(["py", "thon"])
+print("\nজোড়া লাগানো string-দুটি same object?", s1 is s2, "| মান সমান?", s1 == s2)
+
+# sys.intern() — জোর করে intern করা
+i1, i2 = sys.intern(s1), sys.intern(s2)
+print("sys.intern করার পরে same object? ", i1 is i2)
+
+# Singleton-গুলো সবসময় এক
+print("\nNone একটাই:", None is type(None)(), "| True is (1 == 1):", True is (1 == 1))</code></pre>
+
+  <h3>কেন কাজে লাগে</h3>
+  <ul>
+    <li><code>sys.intern(s)</code> — লক্ষ লক্ষ বারবার আসা string (যেমন dict key, field name) একটাই copy রাখে → memory কমে, আর <code>is</code>/hash lookup দ্রুত হয়। Parser/compiler-এর symbol table-এ প্রচলিত।</li>
+    <li>CPython নিজেই function name, attribute name, keyword argument name intern করে — তাই attribute lookup দ্রুত (pointer compare)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>REPL-এ <code>a = 1000; b = 1000; a is b</code> প্রতি লাইনে আলাদা compile হলে <code>False</code>, কিন্তু একই script/function-এর ভেতরে একই constant merge হয়ে <code>True</code> আসতে পারে! এই "অসঙ্গতি" দেখেই বোঝা যায় <code>is</code> দিয়ে মান তুলনা করা ভুল। Python 3.8+ এ literal-এর সাথে <code>is</code> লিখলে <code>SyntaxWarning</code>-ও দেয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>-5..256 কেন? (বহুল ব্যবহৃত ছোট সংখ্যা; build-time constant)</li>
+    <li>String interning আর Java string pool-এর পার্থক্য?</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q6 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Arguments Python-এ pass by value না pass by reference?</h2>
+  <div class="say">
+    <p>দুটোর কোনোটাই নয় — Python-এ হলো <b>pass by object reference</b> (বা <i>pass by assignment</i>, <i>call by sharing</i>)। Function call-এ parameter নামটি caller-এর <b>একই object-এর</b> নতুন একটি নাম হয়ে যায় (<code>param = arg</code> assignment-এর মতো)। তাই <b>mutate</b> করলে (list.append) caller দেখে; কিন্তু parameter-কে <b>rebind</b> করলে (<code>param = নতুন কিছু</code>) caller-এর variable বদলায় না।</p>
+  </div>
+
+  <div class="trap">
+    <p>Source note-এর "immutable-এর ক্ষেত্রে pass-by-value-এর মতো আচরণ, mutable-এ pass-by-reference-এর মতো" — এটি <b>উপরে উপরে ঠিক, কিন্তু ধারণাগতভাবে বিভ্রান্তিকর</b>। আসল পার্থক্য mutable/immutable <i>type</i>-এ নয়, <b>operation</b>-এ: <b>mutation</b> (object-এর ভেতরে বদল) বনাম <b>rebinding</b> (নামকে অন্য object-এ নিয়ে যাওয়া)। <code>lst += [1]</code> mutate করে, <code>lst = lst + [1]</code> rebind করে — একই type, ভিন্ন ফল!</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  subgraph Caller
+    X["x"]
+  end
+  subgraph Callee
+    P["param"]
+  end
+  O1[("list object<br/>[1, 2, 3]")]
+  X --> O1
+  P --> O1
+  P -. "param = [9, 9]<br/>(rebind)" .-> O2[("নতুন list<br/>[9, 9]")]
+  </pre>
+
+<pre><code class="language-python" data-run>def mutate(lst):
+    lst.append(99)            # একই object-এর ভেতরে বদল → caller দেখবে
+    print("  ভেতরে mutate-এর পরে:", lst, "id:", id(lst) % 10000)
+
+def rebind(lst):
+    lst = [0, 0, 0]           # নাম অন্য object-এ গেল → caller-এর কিছু হলো না
+    print("  ভেতরে rebind-এর পরে:", lst, "id:", id(lst) % 10000)
+
+def increment(n):
+    n += 1                    # int immutable → n নতুন int object-এর নাম হয়ে গেল
+    print("  ভেতরে n =", n)
+
+def plus_eq(lst):
+    lst += [7]                # list.__iadd__ = in-place → MUTATE
+
+def plus_new(lst):
+    lst = lst + [7]           # নতুন list → REBIND
+
+data = [1, 2, 3]
+print("শুরু:", data, "id:", id(data) % 10000)
+mutate(data);  print("caller:", data)
+rebind(data);  print("caller:", data)
+
+num = 10
+increment(num); print("caller num:", num)
+
+d1, d2 = [1], [1]
+plus_eq(d1); plus_new(d2)
+print("\n+= →", d1, "  | = x + [..] →", d2)</code></pre>
+
+  <h3>এক লাইনে মনে রাখার নিয়ম</h3>
+  <div class="tablewrap"><table>
+    <tr><th>ভাষা</th><th>মডেল</th><th>function-এর ভেতরে <code>param = new</code></th><th>function-এর ভেতরে object mutate</th></tr>
+    <tr><td>C (value)</td><td>copy পাঠায়</td><td>caller অপরিবর্তিত</td><td>(pointer না হলে) অপরিবর্তিত</td></tr>
+    <tr><td>C++ (reference <code>&amp;</code>)</td><td>alias</td><td><b>caller-ও বদলায়</b></td><td>caller বদলায়</td></tr>
+    <tr><td><b>Python</b></td><td>object reference-এর copy</td><td>caller অপরিবর্তিত</td><td>caller বদলায় (যদি mutable)</td></tr>
+    <tr><td>Java</td><td>reference-এর value (object-এর জন্য)</td><td>caller অপরিবর্তিত</td><td>caller বদলায়</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Python variable "বাক্স" নয়, <b>লেবেল/নাম</b>। <code>x = 5</code> মানে "৫ object-এ x নামের tag লাগাও"। Function call-এ নতুন stack frame-এর local namespace-এ parameter নাম তৈরি হয়, আর সেই নাম caller-এর object-টিকেই পয়েন্ট করে। Function <i>object</i>-এর ভেতরে বদল করলে সবাই দেখে (shared); কিন্তু <i>নাম</i> বদলালে শুধু local frame-এর নাম বদলায়।</p>
+  </div>
+
+  <div class="tip">
+    <p>Interview-এ ছোট উদাহরণ আঁকুন: "caller-এর <code>x</code> আর callee-র <code>lst</code> একই list-কে ধরে আছে (refcount ২)। <code>append</code> করলে list-টাই বদলায়। <code>lst = [...]</code> করলে শুধু callee-এর tag সরে যায়।" — সাথে diagram দেখালে ভালো।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Function যাতে caller-এর list বদলাতে না পারে সেজন্য কী করবেন? (copy পাঠান, tuple/frozenset ব্যবহার করুন, বা function নিজেই copy নিক)</li>
+    <li>"Python is pass by reference" বললে কী সমস্যা? (swap function লিখে দেখান যে কাজ করে না)</li>
+    <li>দুটি variable swap: <code>a, b = b, a</code> কীভাবে কাজ করে? (tuple pack/unpack — datastructures পেজ দেখুন)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q7 ================= -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Mutable Default Argument Trap — কেন <code>def f(x=[])</code> বিপজ্জনক?</h2>
+  <div class="say">
+    <p>Default value <b>function define হওয়ার সময় একবারই</b> evaluate হয় (<code>def</code> একটি executable statement), call-এর সময় নয়। তাই default হিসেবে <code>[]</code> বা <code>{}</code> দিলে সব call একই list-কে share করে — একটি call-এর mutation পরের call-এ দেখা যায়। সমাধান: default <code>None</code> রাখুন, ভেতরে নতুন তৈরি করুন।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def bad(item, bucket=[]):
+    bucket.append(item)
+    return bucket
+
+print(bad(1))
+print(bad(2))                       # [1, 2] !!
+print(bad.__defaults__)             # default object function-এ আটকে আছে
+
+def good(item, bucket=None):
+    if bucket is None:              # `if not bucket` নয়! খালি list পাঠালেও আমরা তাই-ই ব্যবহার করতে চাই
+        bucket = []
+    bucket.append(item)
+    return bucket
+
+print(good(1), good(2))
+
+# ব্যবহার-যোগ্য দিক: memoization cache (জেনেশুনে)
+def fib(n, _cache={0: 0, 1: 1}):
+    if n not in _cache:
+        _cache[n] = fib(n - 1) + fib(n - 2)
+    return _cache[n]
+print("fib(50) =", fib(50))
+
+# একই সমস্যা datetime default-এও:
+import time
+def log_bad(msg, ts=time.time()):   # import-এর সময়কার timestamp চিরকাল!
+    return ts
+t1 = log_bad("a"); time.sleep(0.01); t2 = log_bad("b")
+print("দুই call-এর ts সমান?", t1 == t2)</code></pre>
+
+  <div class="why">
+    <p><code>def</code> চললে function object তৈরি হয় এবং default value-গুলো তখনই evaluate হয়ে <code>func.__defaults__</code> tuple-এ জমা থাকে। প্রতিটি call-এ missing argument সেই stored object থেকেই bind হয়। তাই default object একটাই, সবার ভাগের। এটা ভাষার design (def-time evaluation যা কিছু optimization-ও সহজ করে); <code>None</code>-sentinel হলো idiom।</p>
+  </div>
+
+  <div class="tip">
+    <p>Sentinel হিসেবে <code>None</code> যদি valid input হয় (ব্যবহারকারী ইচ্ছা করে <code>None</code> পাঠাতে পারে), তাহলে নিজস্ব sentinel: <code>_MISSING = object()</code>; <code>def f(x=_MISSING)</code>। Linter (ruff <code>B006</code>, pylint <code>W0102</code>) এই ভুল ধরে — CI-তে চালান।</p>
+  </div>
+
+  <div class="trap">
+    <p>Dataclass-এ <code>items: list = []</code> সরাসরি <code>ValueError</code> দেয় (কারণ একই trap) — <code>field(default_factory=list)</code> ব্যবহার করুন। Class variable-এ <code>tags = []</code> সব instance share করে — এটা আরেক রূপ (functions-oop পেজে আছে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>None</code> ছাড়া আর কোন default safe? (সব immutable: int, str, tuple, frozenset, bool)</li>
+    <li>এই behaviour কীভাবে "feature" হিসেবে ব্যবহার হয়? (memo cache, static local state — যদিও <code>functools.lru_cache</code> ভালো)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q8 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>is</code> আর <code>==</code> operator-এর পার্থক্য কী?</h2>
+  <div class="say">
+    <p><code>==</code> <b>মান (equality)</b> তুলনা করে — <code>__eq__</code> ডাকে। <code>is</code> <b>পরিচয় (identity)</b> তুলনা করে — দুটি নাম <i>একই object</i>-কে পয়েন্ট করছে কি না, অর্থাৎ <code>id(a) == id(b)</code>। <code>is</code>-কে overload করা যায় না, আর এটি <code>__eq__</code> ডাকে না — তাই দ্রুত।</p>
+  </div>
+
+<pre><code class="language-python" data-run>list1 = [1, 2, 3]
+list2 = [1, 2, 3]
+list3 = list1
+
+print("list1 == list2 :", list1 == list2)   # True  — মান এক
+print("list1 is list2 :", list1 is list2)   # False — আলাদা object
+print("list1 is list3 :", list1 is list3)   # True  — একই object
+print("ids            :", id(list1) == id(list3), id(list1) == id(list2))
+
+# মান বদলালে কে কে প্রভাবিত?
+list1.append(4)
+print("\nlist3 (alias)  :", list3)            # [1, 2, 3, 4]
+print("list2 (copy)   :", list2)              # [1, 2, 3]
+
+# is None — কেন এটাই সঠিক
+class AlwaysEqual:
+    def __eq__(self, other):
+        return True
+obj = AlwaysEqual()
+print("\nobj == None :", obj == None)         # True — __eq__ ঠকানো যায়
+print("obj is None :", obj is None)           # False — identity ঠকানো যায় না
+
+# NaN: এক object হয়েও == নয়
+nan = float("nan")
+print("\nnan is nan :", nan is nan, "| nan == nan :", nan == nan)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>==</code></th><th><code>is</code></th></tr>
+    <tr><td>কী তুলনা</td><td>মান (value equality)</td><td>পরিচয় (same object)</td></tr>
+    <tr><td>Overload</td><td><code>__eq__</code> দিয়ে হয়</td><td>হয় না</td></tr>
+    <tr><td>Speed</td><td>type-নির্ভর (O(n) হতে পারে — list/str)</td><td>O(1) pointer compare</td></tr>
+    <tr><td>কখন ব্যবহার</td><td>সংখ্যা, string, collection তুলনা</td><td><code>is None</code>, <code>is True</code>, sentinel, singleton</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Source note-এর অন্য জায়গায় লেখা আছে "<code>is</code> returns true when both operands are true" — এটা <b>সম্পূর্ণ ভুল</b>। <code>is</code> truthiness দেখে না; দুই operand <i>একই object</i> হলে True। <code>[] is []</code> → False (দুটি আলাদা empty list), অথচ দুটোই falsy।</p>
+  </div>
+
+  <div class="warn">
+    <p><code>x is 5</code>, <code>s is "abc"</code> কখনো লিখবেন না — ফল CPython/version/context-নির্ভর (small-int cache, interning)। Python 3.8+ <code>SyntaxWarning: "is" with a literal</code> দেয়। সঠিক: <code>x == 5</code>। আর <code>== None</code> নয়, <code>is None</code> (PEP 8)। Numpy array-তেও <code>arr == None</code> elementwise হয়ে বিভ্রান্তি।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>is not</code> বনাম <code>not ... is</code>? (<code>a is not b</code> একটা operator; দুটো সমতুল্য কিন্তু প্রথমটি পাঠযোগ্য)</li>
+    <li><code>True == 1</code> এবং <code>True is 1</code>? (<code>True</code>, <code>False</code> এবং <code>1 is True</code> False)</li>
+    <li>কাস্টম class-এ <code>__eq__</code> লিখলে <code>__hash__</code> কেন লাগে? (datastructures পেজ)</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q9 ================= -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Shallow Copy বনাম Deep Copy (list-এর ক্ষেত্রে)</h2>
+  <div class="say">
+    <p><b>Assignment (<code>b = a</code>)</b> কোনো copy-ই নয় — একই object-এ দ্বিতীয় নাম। <b>Shallow copy</b> (<code>a[:]</code>, <code>a.copy()</code>, <code>list(a)</code>, <code>copy.copy(a)</code>) শুধু <i>বাইরের container</i> নতুন বানায়; ভেতরের element-গুলো <b>একই object-এর reference</b> থাকে। <b>Deep copy</b> (<code>copy.deepcopy(a)</code>) recursively সব nested object-এর আলাদা copy বানায়। Flat list-এ (int, str) shallow-ই যথেষ্ট; nested mutable-এ (list of list) shallow-এ এক পাশের বদল অন্য পাশে দেখা যায়।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  subgraph S["Shallow copy: b = a.copy()"]
+    a1["a"] --> A1["outer#1<br/>[ref, ref]"]
+    b1["b"] --> B1["outer#2<br/>[ref, ref]"]
+    A1 --> I1["inner [1,2]"]
+    A1 --> I2["inner [3,4]"]
+    B1 --> I1
+    B1 --> I2
+  end
+  </pre>
+  <pre class="mermaid">
+flowchart LR
+  subgraph D["Deep copy: b = deepcopy(a)"]
+    a2["a"] --> A2["outer#1"]
+    b2["b"] --> B2["outer#2"]
+    A2 --> J1["inner [1,2]"]
+    A2 --> J2["inner [3,4]"]
+    B2 --> K1["inner' [1,2]"]
+    B2 --> K2["inner' [3,4]"]
+  end
+  </pre>
+
+<pre><code class="language-python" data-run>import copy
+
+a = [[1, 2], [3, 4]]
+
+alias   = a                 # কোনো copy নয়
+shallow = a[:]              # = a.copy() = list(a) = copy.copy(a)
+deep    = copy.deepcopy(a)
+
+print("outer id আলাদা?   alias:", alias is not a,
+      "| shallow:", shallow is not a, "| deep:", deep is not a)
+print("inner id একই?     shallow:", shallow[0] is a[0], "| deep:", deep[0] is a[0])
+
+a[0].append(99)             # ভেতরের list mutate
+print("\na[0].append(99) এর পর")
+print("  a      :", a)
+print("  alias  :", alias)
+print("  shallow:", shallow, "  ← inner share হয়েছে!")
+print("  deep   :", deep,    "  ← স্বাধীন")
+
+a.append([5, 6])            # বাইরের list-এ বদল
+print("\na.append([5,6]) এর পর")
+print("  shallow:", shallow, "  ← outer আলাদা, তাই নতুন element নেই")
+
+# একটি জনপ্রিয় ভুল: [[0]*3]*3
+grid_bad  = [[0] * 3] * 3                    # একই row ৩ বার
+grid_good = [[0] * 3 for _ in range(3)]      # ৩টি আলাদা row
+grid_bad[0][0] = 1
+grid_good[0][0] = 1
+print("\nbad :", grid_bad)
+print("good:", grid_good)</code></pre>
+
+  <div class="widget" id="cpw">
+    <p><b>Reference Graph Explorer:</b> <code>a = [[1, 2], [3, 4]]</code> থেকে শুরু। প্রথমে ধাপ ১-এ copy ধরন বেছে নিন, তারপর ধাপ ২-এ একটি mutation চালিয়ে দেখুন কোন কোন object ভাগাভাগি হচ্ছে (একই <code>#id</code> মানে একই object)।</p>
+    <div class="row"><b>ধাপ ১:</b>
+      <button id="cpwAssign">b = a</button>
+      <button id="cpwShallow" class="primary">b = a.copy()</button>
+      <button id="cpwDeep">b = deepcopy(a)</button>
+    </div>
+    <div class="row"><b>ধাপ ২:</b>
+      <button id="cpwM1">b.append([5,6])</button>
+      <button id="cpwM2">b[0].append(99)</button>
+      <button id="cpwM3">b[0] = [7]</button>
+      <button id="cpwReset">Reset</button>
+    </div>
+    <div class="stage" id="cpwStage"></div>
+    <div class="log" id="cpwLog">একটি copy ধরন বেছে নিন…</div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>পদ্ধতি</th><th>ধরন</th><th>নোট</th></tr>
+    <tr><td><code>b = a</code></td><td>alias</td><td>কোনো copy নেই</td></tr>
+    <tr><td><code>a[:]</code>, <code>a.copy()</code>, <code>list(a)</code>, <code>copy.copy(a)</code></td><td>shallow</td><td>O(n); element-গুলো share</td></tr>
+    <tr><td><code>copy.deepcopy(a)</code></td><td>deep</td><td>recursive; <code>memo</code> dict দিয়ে cycle ও shared reference সঠিকভাবে সামলায়</td></tr>
+    <tr><td><code>[x[:] for x in a]</code></td><td>"দুই স্তর" copy</td><td>list-of-list-এ deepcopy-র সস্তা বিকল্প</td></tr>
+    <tr><td><code>json.loads(json.dumps(a))</code></td><td>deep-ish hack</td><td>শুধু JSON-সামঞ্জস্য type; ধীর — avoid</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>deepcopy</code> একটি <code>memo</code> dict রাখে (<code>id(obj) → copy</code>), তাই cycle (<code>a.append(a)</code>) থাকলেও infinite loop হয় না এবং একই inner object দুবার থাকলে copy-তেও এক object-ই থাকে। Custom class-এ <code>__copy__</code>/<code>__deepcopy__</code> বা <code>__reduce__</code> দিয়ে আচরণ বদলানো যায়। Tuple-এর shallow copy <code>tuple(t)</code> নতুন object-ই দেয় না (immutable, তাই একই object ফেরত) — <code>t[:] is t</code> → True।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Shallow copy করলে ভেতরের list-ও আলাদা হয়ে যায়" — ভুল। আর "deep copy সবসময় ভালো" — ও ভুল: ধীর, বেশি memory, এবং file handle/lock/socket-এর মতো object copy হয় না (error)। Immutable-only data-তে (str, int, tuple of ints) deepcopy-র দরকারই নেই। <code>dict.copy()</code>, <code>set.copy()</code> ও shallow।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dict-of-lists copy করে একটা list-এ append করলে কী হবে?</li>
+    <li>Dataclass/Pydantic model copy: <code>dataclasses.replace</code>, <code>model_copy(deep=True)</code>?</li>
+    <li>কখন deep copy-র বদলে immutable structure (tuple, frozenset, persistent data) বেছে নেবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q10 ================= -->
+<section class="qa" data-level="senior">
+  <h2>Mutability: কোনগুলো mutable, কেন গুরুত্বপূর্ণ, আর hashability-র সাথে সম্পর্ক কী?</h2>
+  <div class="say">
+    <p><b>Immutable:</b> <code>int</code>, <code>float</code>, <code>bool</code>, <code>str</code>, <code>bytes</code>, <code>tuple</code>, <code>frozenset</code>, <code>None</code>। <b>Mutable:</b> <code>list</code>, <code>dict</code>, <code>set</code>, <code>bytearray</code>, user-defined class instance (default)। Immutable object-এর "বদল" আসলে নতুন object তৈরি; তাই তারা safe key, safe default, safe shared state।</p>
+  </div>
+
+<pre><code class="language-python" data-run>s = "abc"
+print("আগে id:", id(s) % 10000)
+s += "d"                       # নতুন str, নাম s সেদিকে গেল
+print("পরে id:", id(s) % 10000, "(বদলেছে)")
+
+lst = [1, 2]
+print("\nlist আগে id:", id(lst) % 10000)
+lst += [3]                     # in-place __iadd__
+print("list পরে id:", id(lst) % 10000, "(একই)")
+
+t = (1, 2)
+t2 = t
+t += (3,)                      # tuple immutable → নতুন tuple
+print("\nt:", t, "| t2:", t2)
+
+# immutable কিন্তু ভেতরে mutable
+box = ([1], 2)
+box[0].append(100)             # OK — tuple বদলায়নি, ভেতরের list বদলেছে
+print("box:", box)
+try:
+    box[0] += [5]              # += : আগে list mutate হয়, তারপর tuple-এ assign ব্যর্থ!
+except TypeError as e:
+    print("TypeError:", e)
+print("তবুও list বদলে গেছে:", box)</code></pre>
+
+  <div class="tip">
+    <p>Immutability মানে "ভেতরের reference গুলো বদলানো যাবে না", "ভেতরের object-ও বদলানো যাবে না" — তা নয়। Hashable হতে হলে <i>পুরো</i> structure হ্যাশযোগ্য হতে হবে: <code>hash(([1],))</code> → <code>TypeError</code>। বিস্তারিত data structures পেজে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>String concat loop-এ <code>s += x</code> কেন ধীর? (বারবার নতুন str; <code>"".join(parts)</code> ব্যবহার করুন — যদিও CPython কিছু ক্ষেত্রে in-place optimize করে)</li>
+    <li>Immutable object thread-safe কেন বলা হয়?</li>
+  </ul></div>
+</section>
+
+<!-- ================= Q11 ================= -->
+<section class="qa" data-level="senior">
+  <h2>Memory leak ও growth ডিবাগ করবেন কীভাবে? (<code>tracemalloc</code>, <code>objgraph</code>, <code>__slots__</code>)</h2>
+  <div class="say">
+    <p>প্রথমে <b>মাপুন</b> (RSS বাড়ছে, নাকি Python heap?), তারপর <code>tracemalloc</code> snapshot তুলনা করে কোন লাইন থেকে allocation বাড়ছে খুঁজুন, <code>gc.get_objects()</code>/<code>objgraph</code> দিয়ে কোন type-এর count বাড়ছে দেখুন, আর <code>gc.get_referrers</code> দিয়ে কে ধরে রেখেছে তা বের করুন। প্রায়ই দোষী: unbounded cache/global list, listener/callback registry, cycle with <code>__del__</code> বা C-extension।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import tracemalloc, sys
+
+registry = []                          # "leak": কেউ কখনো পরিষ্কার করে না
+def handle_request(i):
+    registry.append("payload-" + str(i) * 50)
+
+tracemalloc.start()
+snap1 = tracemalloc.take_snapshot()
+for i in range(5000):
+    handle_request(i)
+snap2 = tracemalloc.take_snapshot()
+
+top = snap2.compare_to(snap1, "lineno")[0]
+print("সবচেয়ে বড় বৃদ্ধি →", top.size_diff // 1024, "KiB")
+print("কোথা থেকে        → লাইন", top.traceback[0].lineno, "(handle_request-এর ভেতরের append)")
+tracemalloc.stop()
+
+# __slots__: per-instance __dict__ বাদ দিয়ে memory কমানো
+class Plain:
+    def __init__(self, x, y): self.x, self.y = x, y
+class Slotted:
+    __slots__ = ("x", "y")
+    def __init__(self, x, y): self.x, self.y = x, y
+
+p, s = Plain(1, 2), Slotted(1, 2)
+print("\nPlain   :", sys.getsizeof(p) + sys.getsizeof(p.__dict__), "bytes (object + __dict__)")
+print("Slotted :", sys.getsizeof(s), "bytes")</code></pre>
+
+  <ul>
+    <li><b>Memory কমানোর কৌশল:</b> generator/iterator দিয়ে lazy processing, <code>__slots__</code>, <code>array</code>/<code>numpy</code>, chunked read, <code>weakref</code> cache, <code>lru_cache(maxsize=…)</code>, interning, <code>del</code> + scope ছোট রাখা।</li>
+    <li><b>Tools:</b> <code>tracemalloc</code> (stdlib), <code>memray</code>, <code>objgraph</code>, <code>pympler</code>, <code>guppy3/heapy</code>, <code>py-spy</code> (CPU)।</li>
+  </ul>
+
+  <div class="widget" id="rcw">
+    <p><b>Reference Count Simulator:</b> একটি object-কে নাম/container দিয়ে ধরুন, ছাড়ুন, আর cycle বানিয়ে দেখুন কেন refcount-only memory ফেরত দিতে পারে না।</p>
+    <div class="row">
+      <button id="rcwY">y = x (+1)</button>
+      <button id="rcwL">lst.append(x) (+1)</button>
+      <button id="rcwDelY">del y (−1)</button>
+      <button id="rcwDelL">lst.clear() (−1)</button>
+      <button id="rcwDelX">del x (−1)</button>
+      <button id="rcwCycle">obj.self = obj (cycle)</button>
+      <button id="rcwGc" class="primary">gc.collect()</button>
+      <button id="rcwReset">Reset</button>
+    </div>
+    <div class="stage" id="rcwStage"></div>
+    <div class="log" id="rcwLog">…</div>
+  </div>
+
+  <div class="follow"><ul>
+    <li>RSS বাড়ছে কিন্তু <code>tracemalloc</code> ফ্ল্যাট — কারণ কী? (C extension/ native allocation, fragmentation)</li>
+    <li>কোনো web service-এ request-per-request memory বাড়ে — আপনার প্রথম তিনটি ধাপ?</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) নিচের code-এর output কী?</p>
+<pre><code class="language-python">def f(lst):
+    lst = lst + [1]
+def g(lst):
+    lst += [1]
+a, b = [], []
+f(a); g(b)
+print(a, b)</code></pre>
+  <ul>
+    <li><code>[1] [1]</code></li>
+    <li data-correct><code>[] [1]</code></li>
+    <li><code>[] []</code></li>
+    <li><code>[1] []</code></li>
+  </ul>
+  <div class="explain"><code>lst + [1]</code> নতুন list বানিয়ে local নামে rebind করে — caller-এর <code>a</code> অপরিবর্তিত। <code>lst += [1]</code> list-এর <code>__iadd__</code> চালায়, যা in-place extend করে — <code>b</code> বদলায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>def add(x, acc=[]): acc.append(x); return acc</code> — <code>add(1)</code>, তারপর <code>add(2)</code> ডাকলে দ্বিতীয় call কী ফেরত দেয়?</p>
+  <ul>
+    <li><code>[2]</code></li>
+    <li data-correct><code>[1, 2]</code></li>
+    <li><code>None</code></li>
+    <li><code>TypeError</code></li>
+  </ul>
+  <div class="explain">Default list একবারই তৈরি হয় (def-time) এবং <code>__defaults__</code>-এ থাকে; সব call একই list share করে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>a = [[0]] * 3; a[0].append(1); print(a)</code> কী ছাপে?</p>
+  <ul>
+    <li><code>[[0, 1], [0], [0]]</code></li>
+    <li data-correct><code>[[0, 1], [0, 1], [0, 1]]</code></li>
+    <li><code>[[0], [0], [0]]</code></li>
+    <li><code>[[1], [1], [1]]</code></li>
+  </ul>
+  <div class="explain"><code>*</code> একই inner list-এর তিনটি reference বানায় (shallow repeat)। একটি mutate করলে তিনটিতেই দেখা যায়। সঠিক: <code>[[0] for _ in range(3)]</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) একটি দীর্ঘ-চলমান service-এ <code>Parent ↔ Child</code> দুই দিকেই strong reference আছে এবং <code>gc.disable()</code> করা হয়েছে। <code>del</code> করার পরেও memory কেন ফেরত আসে না?</p>
+  <ul>
+    <li>Python <code>del</code> কিছুই করে না</li>
+    <li data-correct>Cycle-এর কারণে refcount কখনো ০ হয় না, আর cyclic GC বন্ধ</li>
+    <li>pymalloc arena কখনো free হয় না</li>
+    <li>Child object immutable বলে</li>
+  </ul>
+  <div class="explain">Refcounting cycle ধরতে পারে না। GC বন্ধ থাকলে (এবং manual <code>gc.collect()</code> না দিলে) cycle জমতে থাকে। সমাধান: <code>weakref</code> দিয়ে এক দিক weak করা বা GC চালু/মাঝে মাঝে collect।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>if x == None</code> না লিখে <code>if x is None</code> লেখার সবচেয়ে শক্ত কারণ কোনটি?</p>
+  <ul>
+    <li><code>is</code> সবসময় বেশি মেমোরি সাশ্রয়ী</li>
+    <li data-correct><code>__eq__</code> overload করা class বা numpy array <code>== None</code>-এর ফল বদলে দিতে পারে; <code>is</code> পারে না</li>
+    <li><code>==</code> None-এর সাথে কাজই করে না</li>
+    <li>PEP 8 শুধু stylistic পছন্দ, কোনো পার্থক্য নেই</li>
+  </ul>
+  <div class="explain"><code>None</code> singleton, তাই identity check নির্ভরযোগ্য ও দ্রুত। <code>==</code> user-defined <code>__eq__</code> দ্বারা প্রভাবিত।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>import copy; a = [[1], [2]]; b = copy.copy(a); b[0] = [9]; b[1].append(8)</code> — এরপর <code>a</code> কী?</p>
+  <ul>
+    <li><code>[[1], [2]]</code></li>
+    <li><code>[[9], [2, 8]]</code></li>
+    <li data-correct><code>[[1], [2, 8]]</code></li>
+    <li><code>[[9], [2]]</code></li>
+  </ul>
+  <div class="explain"><code>b[0] = [9]</code> শুধু b-এর outer list-এর slot বদলায় (rebind) — <code>a</code> প্রভাবিত নয়। <code>b[1].append(8)</code> shared inner list mutate করে — <code>a</code>-তেও দেখা যায়।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Python-এর memory manager-এর প্রধান দুটি কৌশল?</div><div class="b">Reference counting (তাৎক্ষণিক, deterministic) + cyclic generational GC (cycle-এর জন্য)। ছোট object-এর জন্য pymalloc (arena → pool → block)।</div></div>
+  <div class="fcard"><div class="f">pymalloc কত byte পর্যন্ত handle করে?</div><div class="b">৫১২ byte পর্যন্ত। তার চেয়ে বড় object সরাসরি C <code>malloc</code>।</div></div>
+  <div class="fcard"><div class="f"><code>sys.getrefcount(x)</code> সবসময় ১ বেশি দেখায় কেন?</div><div class="b">Argument হিসেবে পাঠানোর সময় একটি temporary reference তৈরি হয়। (3.12+ এ immortal object-এর count বিশাল সংখ্যা।)</div></div>
+  <div class="fcard"><div class="f">Cycle কীভাবে ভাঙে বা এড়ানো যায়?</div><div class="b"><code>weakref</code> ব্যবহার করে, explicit close/clear করে, বা cyclic GC (<code>gc.collect()</code>)-এর উপর ছেড়ে দিয়ে।</div></div>
+  <div class="fcard"><div class="f">Python কী pass করে function-এ?</div><div class="b">Object reference (pass by assignment / call by sharing)। Mutation caller দেখে, rebinding দেখে না।</div></div>
+  <div class="fcard"><div class="f">Mutable default argument কেন বিপজ্জনক?</div><div class="b">Default একবারই def-time-এ evaluate হয়, সব call share করে। সমাধান: <code>None</code> sentinel + ভেতরে নতুন বানানো।</div></div>
+  <div class="fcard"><div class="f"><code>is</code> vs <code>==</code>?</div><div class="b"><code>is</code> → একই object (identity, <code>id</code> সমান)। <code>==</code> → মান সমান (<code>__eq__</code>)। <code>None</code> চেক-এ <code>is None</code>।</div></div>
+  <div class="fcard"><div class="f">Small int cache-এর পরিসর?</div><div class="b">−5 থেকে 256 (CPython implementation detail)। এর উপর নির্ভর করবেন না।</div></div>
+  <div class="fcard"><div class="f">Shallow vs deep copy?</div><div class="b">Shallow: শুধু outer container নতুন, element share। Deep: recursively সব nested object copy (<code>copy.deepcopy</code>, memo দিয়ে cycle-safe)।</div></div>
+  <div class="fcard"><div class="f"><code>[[0]]*3</code> সমস্যা কী?</div><div class="b">একই inner list ৩ বার reference হয়। <code>[[0] for _ in range(3)]</code> ব্যবহার করুন।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Variable = object-এর নাম/tag। Object heap-এ। <code>=</code> কখনো copy করে না।</li>
+  <li>CPython memory: private heap → pymalloc (≤512 B: arena/pool/block) + বড় object <code>malloc</code>।</li>
+  <li>Refcount ০ → সঙ্গে সঙ্গে free। Cycle → cyclic generational GC (<code>gc</code> module)। 3.12+ immortal object; 3.14 incremental GC।</li>
+  <li><code>weakref</code> cycle ভাঙে, cache-এ ব্যবহার্য। <code>gc.freeze()</code> pre-fork server-এর জন্য।</li>
+  <li>Exit-এ সব free না হওয়ার কারণ: cycle/global order, C-library memory, interned/cached object। OS শেষে সব reclaim করে।</li>
+  <li>Argument passing = pass by object reference। Mutate দেখা যায়, rebind দেখা যায় না। <code>+=</code> list-এ mutate, <code>x = x + ..</code> rebind।</li>
+  <li><code>def f(x=[])</code> ভুল → <code>None</code> sentinel। Dataclass-এ <code>default_factory</code>।</li>
+  <li><code>is</code> = identity, <code>==</code> = equality। <code>is None</code> সঠিক; literal-এর সাথে <code>is</code> নয়।</li>
+  <li>Copy: assignment ≠ copy; <code>a[:]</code>/<code>.copy()</code> = shallow; <code>deepcopy</code> = recursive; <code>[[0]]*n</code> trap।</li>
+  <li>Debug: <code>tracemalloc</code> snapshot diff, <code>gc.get_referrers</code>, <code>objgraph</code>, <code>memray</code>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ============ Widget 1: reference graph explorer ============ */
+  var stage=document.getElementById("cpwStage"), logEl=document.getElementById("cpwLog");
+  var S;
+  function fresh(){
+    S={objs:{O1:["I1","I2"]}, inner:{I1:[1,2], I2:[3,4]}, a:"O1", b:null, nid:3, no:2, msg:""};
+  }
+  function arrStr(a){return "["+a.join(", ")+"]";}
+  function listHtml(label, oid){
+    if(!oid) return '<div style="margin:6px 0"><b style="font-family:var(--mono)">'+label+'</b> → <span style="color:var(--ink-3)">(এখনও নেই)</span></div>';
+    var kids=S.objs[oid].map(function(i){
+      if(S.inner[i]) return '<span class="pill b" title="inner list">#'+i+' '+arrStr(S.inner[i])+'</span>';
+      return '<span class="pill y">'+i+'</span>';
+    }).join(" ");
+    return '<div style="margin:8px 0"><b style="font-family:var(--mono)">'+label+'</b> → <span class="pill g">outer #'+oid+'</span> ⟶ '+kids+'</div>';
+  }
+  function draw(){
+    var h=listHtml("a",S.a)+listHtml("b",S.b);
+    if(S.b){
+      h+='<div style="margin-top:10px;font-size:14px">'
+        +'<span class="pill '+(S.a===S.b?'g':'r')+'">a is b → '+(S.a===S.b)+'</span> '
+        +'<span class="pill '+(S.objs[S.a].length===S.objs[S.b].length && S.objs[S.a].every(function(x,i){var y=S.objs[S.b][i];return JSON.stringify(S.inner[x]||x)===JSON.stringify(S.inner[y]||y)})?'g':'r')+'">a == b → '
+        +(S.objs[S.a].length===S.objs[S.b].length && S.objs[S.a].every(function(x,i){var y=S.objs[S.b][i];return JSON.stringify(S.inner[x]||x)===JSON.stringify(S.inner[y]||y)}))+'</span> '
+        +'<span class="pill '+(S.objs[S.a][0]===S.objs[S.b][0]?'y':'b')+'">a[0] is b[0] → '+(S.objs[S.a][0]===S.objs[S.b][0])+'</span></div>';
+    }
+    stage.innerHTML=h;
+    logEl.textContent=S.msg||"একটি copy ধরন বেছে নিন…";
+  }
+  function need(){ if(!S.b){S.msg="আগে ধাপ ১: copy ধরন বেছে নিন।"; draw(); return false;} return true; }
+  document.getElementById("cpwAssign").onclick=function(){
+    fresh(); S.b=S.a; S.msg="b = a → কোনো copy নেই। a আর b একই outer object (#O1)।"; draw();
+  };
+  document.getElementById("cpwShallow").onclick=function(){
+    fresh(); S.objs.O2=S.objs.O1.slice(); S.b="O2"; S.msg="shallow copy → outer নতুন (#O2), কিন্তু ভেতরের I1, I2 একই object।"; draw();
+  };
+  document.getElementById("cpwDeep").onclick=function(){
+    fresh(); S.inner.I3=S.inner.I1.slice(); S.inner.I4=S.inner.I2.slice(); S.objs.O2=["I3","I4"]; S.b="O2";
+    S.msg="deepcopy → outer এবং প্রতিটি inner আলাদা (#O2, #I3, #I4)।"; draw();
+  };
+  document.getElementById("cpwM1").onclick=function(){
+    if(!need()) return;
+    var nk="N"+(S.nid++); S.inner[nk]=[5,6]; S.objs[S.b].push(nk);
+    S.msg="b.append([5,6]) → b-এর outer list-এ নতুন element। "+(S.a===S.b?"a আর b একই object, তাই a-তেও দেখা যাচ্ছে।":"a-র outer আলাদা, তাই a অপরিবর্তিত।"); draw();
+  };
+  document.getElementById("cpwM2").onclick=function(){
+    if(!need()) return;
+    var i=S.objs[S.b][0]; S.inner[i].push(99);
+    S.msg="b[0].append(99) → inner list #"+i+" mutate হলো। "+(S.objs[S.a][0]===S.objs[S.b][0]?"a[0] ও একই inner object, তাই a-তেও 99 দেখা যাচ্ছে।":"a[0] ভিন্ন inner object, a অপরিবর্তিত (deep copy-র সুবিধা)।"); draw();
+  };
+  document.getElementById("cpwM3").onclick=function(){
+    if(!need()) return;
+    var nk="N"+(S.nid++); S.inner[nk]=[7]; S.objs[S.b][0]=nk;
+    S.msg="b[0] = [7] → b-এর slot 0 এখন নতুন inner list। এটা rebind — "+(S.a===S.b?"কিন্তু a আর b একই outer, তাই a-তেও বদলেছে!":"shallow হলেও a অপরিবর্তিত, কারণ শুধু b-এর outer-এর slot বদলেছে।"); draw();
+  };
+  document.getElementById("cpwReset").onclick=function(){fresh(); draw();};
+  fresh(); draw();
+
+  /* ============ Widget 2: refcount simulator ============ */
+  var R, rs=document.getElementById("rcwStage"), rl=document.getElementById("rcwLog");
+  function rfresh(){R={x:true,y:false,lst:false,cyc:false,freed:false,msg:"x = Obj() → object তৈরি, refcount = 1"};}
+  function count(){return (R.x?1:0)+(R.y?1:0)+(R.lst?1:0)+(R.cyc?1:0);}
+  function rdraw(){
+    var c=count();
+    var holders=[];
+    if(R.x) holders.push('<span class="pill b">x</span>');
+    if(R.y) holders.push('<span class="pill b">y</span>');
+    if(R.lst) holders.push('<span class="pill b">lst[0]</span>');
+    if(R.cyc) holders.push('<span class="pill y">obj.self</span>');
+    var st = R.freed ? '<span class="pill r">FREED — memory ফেরত গেছে</span>'
+           : (c===0 ? '<span class="pill y">refcount = 0 হলে freed হতো</span>'
+           : (!R.x&&!R.y&&!R.lst&&R.cyc ? '<span class="pill y">unreachable cycle — GC-র অপেক্ষায় (refcount = '+c+')</span>'
+           : '<span class="pill g">alive</span>'));
+    rs.innerHTML='<div style="margin:6px 0"><b>Object:</b> '+(R.freed?'—':'Obj #1')+' &nbsp; <b>refcount = <span style="font-size:20px">'+(R.freed?0:c)+'</span></b> &nbsp; '+st+'</div>'
+      +'<div style="margin:6px 0"><b>Holders:</b> '+(holders.join(" ")||'<span style="color:var(--ink-3)">কেউ না</span>')+'</div>';
+    rl.textContent=R.msg;
+  }
+  function check(){
+    if(!R.freed && count()===0){R.freed=true;R.msg+="\nrefcount ০ → সঙ্গে সঙ্গে dealloc (__del__ চলল)।";}
+  }
+  function act(k,v,msg){
+    if(R.freed){R.msg="object আগেই freed। Reset চাপুন।";rdraw();return;}
+    if(k==="y"&&v&&!R.x){R.msg="x আর নেই, y = x করা যাবে না (NameError)।";rdraw();return;}
+    if(k==="lst"&&v&&!R.x){R.msg="x আর নেই, append করার কিছু নেই।";rdraw();return;}
+    if(R[k]===v){R.msg="কোনো পরিবর্তন নেই ("+k+" ইতিমধ্যে এই অবস্থায়)।";rdraw();return;}
+    R[k]=v;R.msg=msg;check();rdraw();
+  }
+  document.getElementById("rcwY").onclick=function(){act("y",true,"y = x → refcount +1");};
+  document.getElementById("rcwL").onclick=function(){act("lst",true,"lst.append(x) → container-ও ধরল, refcount +1");};
+  document.getElementById("rcwDelY").onclick=function(){act("y",false,"del y → নাম মুছল, refcount −1");};
+  document.getElementById("rcwDelL").onclick=function(){act("lst",false,"lst.clear() → refcount −1");};
+  document.getElementById("rcwDelX").onclick=function(){act("x",false,"del x → নাম মুছল, refcount −1");};
+  document.getElementById("rcwCycle").onclick=function(){act("cyc",true,"obj.self = obj → নিজেই নিজেকে ধরল। এখন সব নাম মুছলেও refcount ≥ 1 থাকবে!");};
+  document.getElementById("rcwGc").onclick=function(){
+    if(R.freed){R.msg="আগেই freed।";rdraw();return;}
+    if(!R.x&&!R.y&&!R.lst&&R.cyc){R.freed=true;R.cyc=false;R.msg="gc.collect() → বাইরে থেকে কেউ reachable নয়, cycle ধরা পড়ল ও মুছে গেল।";}
+    else R.msg="gc.collect() → object এখনও reachable (x/y/lst ধরে আছে), কিছু করার নেই।";
+    rdraw();
+  };
+  document.getElementById("rcwReset").onclick=function(){rfresh();rdraw();};
+  rfresh();rdraw();
+})();
+</script>
+</body>
+</html>

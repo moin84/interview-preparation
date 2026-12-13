@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Python Interview Notebook — Mid → Senior</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="index">
+<main id="content">
+
+<section class="hero">
+  <span class="kicker">Python · Backend · Database — Mid → Senior</span>
+  <h1>Python Interview Notebook</h1>
+  <p class="lead">টপিক ধরে ধরে সাজানো, interview-friendly একটি personal notebook। ভাষা সহজ বাংলা, কিন্তু সব technical term English-এ। প্রতিটি টপিকে আছে ৩০ সেকেন্ডের উত্তর, গভীর ব্যাখ্যা, diagram, চালানো যায় এমন code, interactive widget, trap question আর quiz।</p>
+  <div class="stat-row">
+    <div class="stat"><b id="sTopics">–</b><span>টপিক পেজ</span></div>
+    <div class="stat"><b id="sQ">–</b><span>Interview প্রশ্ন (Q&amp;A card)</span></div>
+    <div class="stat"><b id="sDone">0</b><span>আপনি Mastered করেছেন</span></div>
+  </div>
+  <div class="row" style="display:flex;gap:10px;flex-wrap:wrap">
+    <a class="btn primary" id="startBtn" href="py-execution.html" style="text-decoration:none;color:#fff;padding:9px 20px">📘 শুরু করুন</a>
+    <a class="btn" href="#plan" style="text-decoration:none;padding:9px 20px">🗓 Study Plan</a>
+    <a class="btn" href="#how" style="text-decoration:none;padding:9px 20px">🧭 কীভাবে ব্যবহার করবেন</a>
+  </div>
+</section>
+
+<div id="tracks"></div>
+
+<h2 id="how" style="margin-top:48px">🧭 কীভাবে এই Notebook ব্যবহার করবেন</h2>
+<div class="grid">
+  <div class="tcard" style="cursor:default"><b>🎤 "Interview-এ এভাবে বলুন" বক্স</b><span>প্রতিটি প্রশ্নের শুরুতে ৩০ সেকেন্ডের মুখে-বলার-মতো উত্তর। আগে এটা মুখস্থ নয়, <i>নিজের ভাষায়</i> বলার অভ্যাস করুন।</span></div>
+  <div class="tcard" style="cursor:default"><b>🪤 Trap ও 🔁 Follow-up</b><span>Interviewer আসলে কোথায় ফাঁদ পাতে আর পরের প্রশ্ন কী হবে — সেটা আগেই জেনে নিন।</span></div>
+  <div class="tcard" style="cursor:default"><b>▶ Runnable Code</b><span>Python (Pyodide) ও SQL (SQLite) browser-এই চলে। Edit করুন, <kbd>Ctrl+Enter</kbd> চাপুন, output দেখুন। প্রথমবার load হতে একটু সময় লাগে, internet লাগবে।</span></div>
+  <div class="tcard" style="cursor:default"><b>🎛 Interactive Widgets</b><span>GIL, join, isolation level, CAP, B-Tree — কঠিন ধারণা নিজে হাতে চালিয়ে বুঝুন।</span></div>
+  <div class="tcard" style="cursor:default"><b>✔ Mastered Tracking</b><span>প্রতিটি প্রশ্নে "Mastered" tick দিন — progress আপনার browser-এই save থাকে।</span></div>
+  <div class="tcard" style="cursor:default"><b>🔎 Search</b><span><kbd>/</kbd> চেপে যেকোনো প্রশ্ন বা শব্দ খুঁজুন। 🌙 বাটনে dark mode।</span></div>
+</div>
+
+<h2 id="plan" style="margin-top:48px">🗓 ১৪ দিনের Study Plan</h2>
+<div class="tablewrap"><table>
+  <tr><th style="width:110px">দিন</th><th>কী পড়বেন</th><th>লক্ষ্য</th></tr>
+  <tr><td><b>১–২</b></td><td>Python Basic: Execution, Memory, Data Structures</td><td>mutable/immutable, hash table, pass-by-object-reference নিজের ভাষায় বোঝানো</td></tr>
+  <tr><td><b>৩</b></td><td>Functions, OOP basics, Core Quick-fire</td><td>সব gotcha প্রশ্ন predict করে বলা</td></tr>
+  <tr><td><b>৪–৫</b></td><td>Concurrency (GIL, threads, asyncio), Iterators/Generators</td><td>I/O-bound vs CPU-bound সিদ্ধান্ত নেওয়া</td></tr>
+  <tr><td><b>৬</b></td><td>Decorators ও Context Managers</td><td>whiteboard-এ retry/timer decorator লেখা</td></tr>
+  <tr><td><b>৭</b></td><td>Advanced OOP, Metaprogramming</td><td>MRO, metaclass, descriptor ব্যাখ্যা করা</td></tr>
+  <tr><td><b>৮</b></td><td>Stdlib DS, Profiling, Testing</td><td>"slow code কীভাবে debug করবেন" এর senior উত্তর</td></tr>
+  <tr><td><b>৯</b></td><td>Django/FastAPI: Server, WSGI/ASGI, Scaling, Security</td><td>request lifecycle ও production deployment আঁকা</td></tr>
+  <tr><td><b>১০–১১</b></td><td>Database: Fundamentals, SQL, Design</td><td>second-highest salary ৫ উপায়ে, normalization উদাহরণসহ</td></tr>
+  <tr><td><b>১২</b></td><td>Indexing, Query Optimization, Transactions</td><td>EXPLAIN পড়া, isolation level anomaly বোঝানো</td></tr>
+  <tr><td><b>১৩</b></td><td>NoSQL, CAP, Sharding, Replication, DB Ops</td><td>trade-off নিয়ে কথা বলা</td></tr>
+  <tr><td><b>১৪</b></td><td>সব Quiz ও Flashcard পুনরায়; "Mastered" না-দেওয়া প্রশ্ন ঝালিয়ে নেওয়া</td><td>mock interview — কাউকে দিয়ে প্রশ্ন করান</td></tr>
+</table></div>
+
+<h2 id="strategy" style="margin-top:48px">🎯 Senior Interview-এ উত্তর দেওয়ার কৌশল</h2>
+<ul class="checklist">
+  <li><b>Definition → Why → Trade-off → Example:</b> শুধু "কী" নয়; "কেন দরকার", "কোথায় সমস্যা", "আমি production-এ কী করেছি" — এই ক্রমে বলুন।</li>
+  <li><b>Measure, don't guess:</b> performance প্রশ্নে সবসময় আগে profile/EXPLAIN-এর কথা বলুন।</li>
+  <li><b>"It depends" বলে থামবেন না:</b> কীসের উপর depend করে সেটা বলুন এবং একটি default recommendation দিন।</li>
+  <li><b>Limitation স্বীকার করুন:</b> যেমন "GIL আছে, তবে I/O-তে release হয়, আর CPU-bound হলে multiprocessing।"</li>
+  <li><b>উদাহরণ নিজের কাজ থেকে দিন:</b> Django N+1 query, Celery task, Redis cache, deadlock retry — এগুলো ঘটনা হিসেবে বলতে পারলে বিশ্বাসযোগ্যতা বাড়ে।</li>
+  <li><b>না জানলে:</b> "আমি নিশ্চিত নই, তবে আমার ধারণা এভাবে কাজ করে… এবং যাচাই করতে আমি X করব" — এটা bluff-এর চেয়ে ভালো।</li>
+</ul>
+
+<div class="note"><p>এই notebook পড়ার সময় যেসব জায়গায় আপনার source notes-এ ভুল বা সরলীকরণ ছিল (যেমন <code>pip</code>-এর full form, <code>is</code> operator, GIL ও "cooperative multitasking", name mangling-এর উদ্দেশ্য), সেগুলো <b>🪤 Trap</b> বক্সে চিহ্নিত করে ঠিক করা হয়েছে।</p></div>
+
+</main>
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var NB=window.NB, tracks=document.getElementById("tracks"), n=0, q=0, d=0;
+  function get(k,def){try{var v=localStorage.getItem(k);return v==null?def:JSON.parse(v);}catch(e){return def;}}
+  var prog=get("nb-progress",{});
+  NB.tracks.forEach(function(t){
+    var h='<h2 class="track-title" id="t-'+t.id+'"><span class="dot" style="background:'+t.color+'"></span>'+t.name+'</h2><p style="color:var(--ink-2);margin-top:0">'+t.desc+'</p><div class="grid">';
+    t.pages.forEach(function(p){
+      n++; var tot=get("nb-total-"+p.slug,0), dn=Object.keys(prog[p.slug]||{}).filter(function(k){return prog[p.slug][k]}).length;
+      q+=tot; d+=Math.min(dn,tot);
+      h+='<a class="tcard" href="'+p.slug+'.html" style="border-top:3px solid '+t.color+'"><b>'+p.title+'</b><span>'+p.desc+'</span>'+(tot?'<i class="prog">'+Math.min(dn,tot)+'/'+tot+'</i>':'')+'</a>';
+    });
+    tracks.insertAdjacentHTML("beforeend",h+"</div>");
+  });
+  document.getElementById("sTopics").textContent=n;
+  document.getElementById("sQ").textContent=window.NB_TOTAL_Q||q||"…";
+  document.getElementById("sDone").textContent=d;
+  // total questions known site-wide from the build index (counts qa entries)
+  var s=document.createElement("script");s.src="assets/search-index.js";s.onload=function(){
+    var c=(window.NB_INDEX||[]).filter(function(i){return i.t===1}).length; if(c)document.getElementById("sQ").textContent=c;
+  };document.head.appendChild(s);
+})();
+</script>
+</body>
+</html>

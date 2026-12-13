@@ -1,0 +1,1086 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Decorators ও Context Managers — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-decorators-cm">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Metaprogramming-lite</span>
+  <h1>Decorators ও Context Managers</h1>
+  <p class="lead">Decorator আর context manager — দুটোই Python-এর "cross-cutting concern" (logging, retry, auth, caching, resource cleanup) সামলানোর মূল হাতিয়ার। Senior interview-তে শুধু syntax না, <code>functools.wraps</code> কেন, stacking order, <code>__exit__</code>-এর exception suppression, আর decorator-এ async function ভাঙার trap জিজ্ঞেস করা হয়।</p>
+  <div class="meta-row"><span>⏱ ~৫০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১১টি প্রশ্ন + ২টি Widget + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> <code>@deco</code> শুধু <code>f = deco(f)</code>-এর syntactic sugar — একটি <b>closure</b> যা মূল function-কে ঘিরে একটি wrapper বানায়। <code>with</code> শুধু <code>__enter__</code>/<code>__exit__</code> protocol-এর সুবিধাজনক রূপ — <code>try/finally</code>-এর বিকল্প। দুটোর মূলেই <b>function ও object first-class</b> হওয়া।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  F["function / first-class object"] --> C["Closure<br/>(নিজের scope মনে রাখে)"]
+  C --> D["Decorator<br/>f = deco(f)"]
+  D --> DW["functools.wraps<br/>(metadata রক্ষা)"]
+  D --> DA["Decorator factory<br/>@deco(args)"]
+  D --> CD["Class decorator /<br/>class-based decorator"]
+  F --> CM["Context manager<br/>__enter__ / __exit__"]
+  CM --> CL["contextlib<br/>(@contextmanager, ExitStack,<br/>suppress, closing)"]
+  CM --> AC["async with<br/>(__aenter__ / __aexit__)"]
+</pre>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Closure কী? (Decorator-এর prerequisite)</h2>
+  <div class="say">
+    <p><b>Closure</b> হলো এমন একটি inner function যে তার <b>enclosing function-এর variable মনে রাখে</b> — enclosing function ফিরে যাওয়ার (return করার) পরেও। Python-এ এই "মনে রাখা variable"-গুলো <b>free variable</b>, যারা <b>cell object</b>-এ থাকে এবং <code>func.__closure__</code>-এ দেখা যায়। Decorator-এ wrapper function-টি closure — সে মূল <code>func</code>-কে মনে রাখে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def make_counter():
+    count = 0                      # enclosing scope-এর variable
+    def inc():
+        nonlocal count             # না দিলে count += 1 নতুন local ধরে UnboundLocalError
+        count += 1
+        return count
+    return inc
+
+c1, c2 = make_counter(), make_counter()
+print(c1(), c1(), c1())            # 1 2 3
+print(c2())                        # 1  — প্রতিটি closure-এর নিজস্ব cell
+print(c1.__code__.co_freevars)     # ('count',)
+print(c1.__closure__[0].cell_contents)   # 3</code></pre>
+
+  <h3>Late-binding trap (Interview-এর classic)</h3>
+<pre><code class="language-python" data-run>funcs = [lambda: i for i in range(3)]
+print([f() for f in funcs])        # [2, 2, 2] — i-এর *মান* নয়, variable (cell) ধরা হয়েছে
+
+funcs = [lambda i=i: i for i in range(3)]   # default argument → সংজ্ঞার সময়ই bind
+print([f() for f in funcs])        # [0, 1, 2]
+
+from functools import partial
+funcs = [partial(lambda i: i, i) for i in range(3)]   # বিকল্প
+print([f() for f in funcs])        # [0, 1, 2]</code></pre>
+
+  <div class="why">
+    <p>Python scope নিয়ম <b>LEGB</b> (Local → Enclosing → Global → Built-in)। Inner function কোনো নাম enclosing scope-এ পেলে compiler সেটাকে "cell variable" বানায়। Closure variable-এর <i>মান</i> না, <i>cell (reference)</i> ধরে — তাই loop শেষে সবার cell একই last মান দেখায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>global</code> আর <code>nonlocal</code>-এর পার্থক্য?</li>
+    <li>Closure দিয়ে কি class-এর মতো state রাখা যায়? (হ্যাঁ — ছোট ক্ষেত্রে; বেশি হলে class ভালো)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Decorator কী এবং from scratch কীভাবে কাজ করে?</h2>
+  <div class="say">
+    <p>Decorator হলো একটি <b>callable যা একটি function নেয় এবং (সাধারণত wrapper function হিসেবে) নতুন একটি callable ফেরত দেয়</b> — মূল function-এর code না ছুঁয়ে তার আগে/পরে behaviour যোগ করে। <code>@deco</code> লেখা মানে ঠিক <code>func = deco(func)</code>, এবং এটা <b>definition-এর সময়</b> (import-time) একবার চলে, প্রতি call-এ না।</p>
+  </div>
+
+<pre><code class="language-python" data-run>def shout(func):                       # decorator: function নেয়
+    def wrapper(*args, **kwargs):      # closure: func মনে রাখে
+        print(f"→ calling {func.__name__}")
+        result = func(*args, **kwargs)  # মূল function চালায়
+        print(f"← {func.__name__} returned {result!r}")
+        return result                  # মূল return value ফেরত দিতে ভুলবেন না!
+    return wrapper
+
+@shout                                 # ঠিক: greet = shout(greet)
+def greet(name):
+    return f"hi {name}"
+
+print(greet("Rafi"))
+
+# desugared রূপ:
+def add(a, b): return a + b
+add = shout(add)
+print(add(2, 3))
+print(greet.__name__)                  # 'wrapper' ← সমস্যা! পরের প্রশ্ন দেখুন</code></pre>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant Caller
+  participant W as wrapper (closure)
+  participant F as original func
+  Note over W: import-time: greet = shout(greet)
+  Caller->>W: greet("Rafi")
+  W->>W: before logic
+  W->>F: func("Rafi")
+  F-->>W: result
+  W->>W: after logic
+  W-->>Caller: result
+  </pre>
+
+  <h3>Decorator কখন চলে?</h3>
+<pre><code class="language-python" data-run>def deco(f):
+    print("deco চলল (definition সময়)")
+    return f
+
+print("১) function define করছি")
+@deco
+def hello():
+    print("hello চলল (call সময়)")
+print("২) define শেষ")
+hello()
+hello()</code></pre>
+
+  <div class="why">
+    <p>এজন্যই decorator দিয়ে <b>registry</b> (Flask <code>@app.route</code>, pytest fixtures, Click commands) বানানো সম্ভব — import হওয়ার সময় function register হয়ে যায়। উল্টো দিকে import-time side effect থাকায় decorator-এর ভেতরে ভারী কাজ (network, DB) করা উচিত না।</p>
+  </div>
+
+  <div class="trap">
+    <p>Wrapper-এ <code>return func(...)</code> ভুলে গেলে decorated function সবসময় <code>None</code> দেয়। আর <code>*args, **kwargs</code> ছাড়া wrapper লিখলে (<code>def wrapper(x)</code>) অন্য signature-এর function-এ ভাঙে। Generic decorator-এ সবসময় <code>(*args, **kwargs)</code> পাস-থ্রু।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>@</code> syntax কখন এলো? (2.4; class decorator 2.6; 3.9-এ যেকোনো expression: <code>@buttons[0].clicked.connect</code>)</li>
+    <li>Decorator কি শুধু function-এই লাগে? (না — class, method, যেকোনো callable)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>functools.wraps</code> কেন লাগে? না দিলে কী ভাঙে?</h2>
+  <div class="say">
+    <p>Decorator মূল function-কে <code>wrapper</code> দিয়ে বদলে দেয়, ফলে <code>__name__</code>, <code>__doc__</code>, <code>__module__</code>, <code>__annotations__</code>, <code>__wrapped__</code> সব wrapper-এর হয়ে যায়। <code>@functools.wraps(func)</code> মূল function-এর এই metadata wrapper-এ কপি করে এবং <code>__wrapped__</code> attribute বসায়। না দিলে debugging, documentation, introspection, pickling, আর framework (Flask endpoint name, pytest, FastAPI signature inspection) ভাঙতে পারে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import functools, inspect
+
+def bad(func):
+    def wrapper(*a, **k):
+        return func(*a, **k)
+    return wrapper
+
+def good(func):
+    @functools.wraps(func)             # ← এই এক লাইন
+    def wrapper(*a, **k):
+        return func(*a, **k)
+    return wrapper
+
+@bad
+def f1(x: int, y: int = 2) -> int:
+    """f1-এর docstring"""
+    return x + y
+
+@good
+def f2(x: int, y: int = 2) -> int:
+    """f2-এর docstring"""
+    return x + y
+
+print("bad :", f1.__name__, "|", f1.__doc__, "|", inspect.signature(f1))
+print("good:", f2.__name__, "|", f2.__doc__, "|", inspect.signature(f2))
+print("good.__wrapped__ →", f2.__wrapped__)       # মূল function; unwrap করা যায়
+print(f2.__wrapped__(1, 2))                        # decorator এড়িয়ে সরাসরি call (testing-এ কাজে)
+
+# Flask-এর মতো যেখানে endpoint নাম __name__ থেকে আসে: দুটো view-এ 'wrapper' নাম → conflict</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Attribute</th><th><code>wraps</code> ছাড়া</th><th><code>wraps</code> সহ</th></tr>
+    <tr><td><code>__name__</code>, <code>__qualname__</code></td><td><code>wrapper</code></td><td>মূল নাম</td></tr>
+    <tr><td><code>__doc__</code></td><td><code>None</code></td><td>মূল docstring</td></tr>
+    <tr><td><code>inspect.signature</code></td><td><code>(*a, **k)</code></td><td>মূল signature (<code>__wrapped__</code> follow করে)</td></tr>
+    <tr><td><code>__wrapped__</code></td><td>নেই</td><td>মূল function</td></tr>
+    <tr><td>Stack trace / logging নাম</td><td>বিভ্রান্তিকর</td><td>পরিষ্কার</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><code>wraps</code> <i>signature object</i> ঠিক রাখে (introspection-এ), কিন্তু wrapper সত্যিই <code>*args, **kwargs</code> নেয় — তাই static type checker (mypy) decorated function-এর type হারায়। Typed decorator-এ <code>ParamSpec</code> (3.10) ও <code>TypeVar</code> ব্যবহার করুন: <code>def deco(f: Callable[P, R]) -&gt; Callable[P, R]</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>functools.wraps</code> নিজেও কি decorator? (হ্যাঁ — <code>partial(update_wrapper, wrapped=func)</code>-এর মতো)</li>
+    <li>Class-based decorator-এ <code>wraps</code> কীভাবে? (<code>functools.update_wrapper(self, func)</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Arguments-সহ decorator, class-based decorator, class decorating</h2>
+  <div class="say">
+    <p><code>@retry(times=3)</code> মানে প্রথমে <code>retry(times=3)</code> চলে এবং একটি <b>decorator ফেরত দেয়</b> (decorator factory), তারপর সেটা function-কে wrap করে — অর্থাৎ <b>তিন স্তর</b>: factory → decorator → wrapper। <b>Class-based decorator</b>-এ <code>__init__</code>-এ function ধরা হয়, <code>__call__</code> wrapper-এর কাজ করে — state রাখা সহজ (call count)। <b>Class decorator</b> একটি class নিয়ে (সাধারণত modify করে) ফেরত দেয় — যেমন <code>@dataclass</code>।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import functools
+
+# ---- ১) তিন-স্তরের decorator factory ----
+def repeat(times):                       # স্তর ১: argument নেয়
+    def decorator(func):                 # স্তর ২: function নেয়
+        @functools.wraps(func)
+        def wrapper(*a, **k):            # স্তর ৩: আসল call
+            for _ in range(times):
+                r = func(*a, **k)
+            return r
+        return wrapper
+    return decorator
+
+@repeat(times=2)                         # = hello = repeat(2)(hello)
+def hello(): print("hello")
+hello()
+
+# ---- ২) @deco এবং @deco(arg) দুইভাবেই চলে — optional-args pattern ----
+def tag(_func=None, *, name="log"):
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*a, **k):
+            print(f"[{name}] {func.__name__}")
+            return func(*a, **k)
+        return wrapper
+    return decorator if _func is None else decorator(_func)
+
+@tag                       # বন্ধনী ছাড়া
+def a(): pass
+@tag(name="audit")         # arguments সহ
+def b(): pass
+a(); b()
+
+# ---- ৩) class-based decorator (stateful) ----
+class CountCalls:
+    def __init__(self, func):
+        functools.update_wrapper(self, func)   # wraps-এর class সংস্করণ
+        self.func, self.calls = func, 0
+    def __call__(self, *a, **k):
+        self.calls += 1
+        return self.func(*a, **k)
+
+@CountCalls
+def ping(): return "pong"
+ping(); ping(); ping()
+print(ping.__name__, "calls =", ping.calls)
+
+# ---- ৪) class-কে decorate করা ----
+def add_repr(cls):
+    cls.__repr__ = lambda self: f"{cls.__name__}({self.__dict__})"
+    return cls
+
+@add_repr
+class Point:
+    def __init__(self, x, y): self.x, self.y = x, y
+print(Point(1, 2))</code></pre>
+
+  <div class="trap">
+    <p><b>Class-based decorator-কে <i>method</i>-এ লাগালে ভাঙে:</b> <code>CountCalls</code> instance একটি descriptor না (<code>__get__</code> নেই), তাই <code>self</code> bound হয় না — method call-এ <code>self</code> পৌঁছায় না। সমাধান: <code>__get__</code> implement করা (<code>types.MethodType(self, obj)</code>), অথবা function-based decorator ব্যবহার করা (function-এর <code>__get__</code> আছে, তাই method-এ ঠিক কাজ করে)। এই কারণে method-এ function decorator পছন্দনীয়।</p>
+  </div>
+
+  <div class="why">
+    <p>Optional-args pattern কাজ করে কারণ <code>@tag</code>-তে <code>tag(func)</code> ডাকা হয় (<code>_func</code> = func), আর <code>@tag(name=…)</code>-তে <code>tag(name=…)</code> ডাকা হয় (<code>_func</code> = None)। Keyword-only <code>*</code> দিয়ে বাধ্য করা হয় যাতে কেউ ভুল করে <code>@tag("audit")</code> না লেখে (তাহলে "audit" string-কেই function ভাবত)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Decorator class-এর instance state thread-safe কি? (না — <code>self.calls += 1</code> race; Lock লাগবে)</li>
+    <li>Metaclass vs class decorator কখন কোনটা? (<a href="py-oop-advanced.html">Advanced OOP পেজ</a> দেখুন — সাধারণত class decorator বা <code>__init_subclass__</code> সহজ)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Decorator stacking — একাধিক decorator-এর order</h2>
+  <div class="say">
+    <p><code>@A @B @C def f()</code> মানে <code>f = A(B(C(f)))</code> — <b>নিচেরটা আগে apply হয় (সবচেয়ে ভেতরে), উপরেরটা সবচেয়ে বাইরে</b>। কিন্তু <b>call করার সময়</b> বাইরের (উপরের) wrapper আগে চলে, ভেতরের মূল function সবার শেষে, এবং "after" অংশ উল্টো ক্রমে (নিচ থেকে উপরে)। মনে রাখার সূত্র: apply = bottom-up, execute (before) = top-down, (after) = bottom-up।</p>
+  </div>
+
+  <div class="widget" id="dsw">
+    <p><b>Decorator Stack Visualizer:</b> তীর বোতামে decorator-এর order বদলান; দেখুন কোন ক্রমে wrap হয় এবং call-এ কোন ক্রমে before/after চলে। (<code>@cache</code>-কে <code>@auth</code>-এর উপরে/নিচে রাখলে কী ফারাক হয় — এটাই real-world পার্থক্য!)</p>
+    <div class="row" id="dsList" style="flex-direction:column;align-items:flex-start;gap:6px"></div>
+    <div class="stage">
+      <div><b>Desugared:</b> <code id="dsExpr"></code></div>
+      <div style="margin-top:8px"><b>Definition সময় (bottom → top apply):</b><div id="dsDef" style="font:13px/1.8 var(--mono)"></div></div>
+      <div style="margin-top:8px"><b>greet() call করলে trace:</b><div id="dsCall" style="font:13px/1.8 var(--mono)"></div></div>
+    </div>
+  </div>
+
+<pre><code class="language-python" data-run>import functools
+
+def deco(tag):
+    def d(f):
+        print(f"apply {tag}")
+        @functools.wraps(f)
+        def w(*a, **k):
+            print(f"  {tag}: before")
+            r = f(*a, **k)
+            print(f"  {tag}: after")
+            return r
+        return w
+    return d
+
+@deco("A")       # সবচেয়ে বাইরে
+@deco("B")
+@deco("C")       # সবচেয়ে ভেতরে
+def greet():
+    print("  greet body")
+
+print("--- call ---")
+greet()</code></pre>
+
+  <div class="tip">
+    <p>Real-world order: <code>@app.route</code> (registry) সবসময় <b>সবার উপরে</b>, নইলে unwrapped function register হবে। <code>@login_required</code> <code>@cache</code>-এর <i>উপরে</i> রাখলে auth আগে চেক হয় (cache hit-এও); উল্টো হলে cached response auth ছাড়াই যেতে পারে — security bug।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Flask-এ <code>@app.route</code> ও <code>@login_required</code>-এর order ভুল হলে কী হয়?</li>
+    <li>একটি <code>@timer</code> ও <code>@retry</code> একসাথে — timer উপরে নাকি নিচে? (উপরে = সব retry সহ মোট সময়; নিচে = প্রতি attempt-এর সময়)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>functools-এর বিল্ট-ইন: <code>lru_cache</code>, <code>cache</code>, <code>partial</code>, <code>singledispatch</code>, <code>cached_property</code></h2>
+  <div class="say">
+    <p><code>@lru_cache(maxsize=N)</code>/<code>@cache</code> (3.9, unbounded) function result memoize করে — argument <b>hashable</b> হতে হবে। <code>partial</code> কিছু argument আগে ঠিক করে নতুন callable বানায়। <code>singledispatch</code> প্রথম argument-এর type অনুযায়ী function overload। <code>cached_property</code> (3.8) প্রথম access-এ গণনা করে instance-এর <code>__dict__</code>-এ রেখে দেয়। <code>total_ordering</code> <code>__eq__</code> + একটি comparison থেকে বাকিগুলো বানায়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from functools import lru_cache, cache, partial, singledispatch, cached_property
+
+@lru_cache(maxsize=None)
+def fib(n):
+    return n if n &lt; 2 else fib(n - 1) + fib(n - 2)
+
+print(fib(30))
+print(fib.cache_info())        # hits/misses/maxsize/currsize
+fib.cache_clear()
+
+# partial
+def power(base, exp): return base ** exp
+square = partial(power, exp=2)
+print(square(7))
+
+# singledispatch — type অনুযায়ী আচরণ
+@singledispatch
+def describe(x):
+    return f"object: {x!r}"
+@describe.register
+def _(x: int):
+    return f"int: {x}"
+@describe.register
+def _(x: list):
+    return f"list of {len(x)}"
+print(describe(5), "|", describe([1, 2]), "|", describe("s"))
+
+# cached_property — একবারই হিসাব
+class Report:
+    def __init__(self, data): self.data = data
+    @cached_property
+    def total(self):
+        print("  (ভারী হিসাব চলছে)")
+        return sum(self.data)
+r = Report([1, 2, 3])
+print(r.total); print(r.total)     # দ্বিতীয়বার হিসাব হয় না</code></pre>
+
+  <div class="trap">
+    <p><b><code>lru_cache</code>-এর বড় ফাঁদ:</b> (১) <b>Instance method-এ</b> লাগালে <code>self</code>-ও cache key হয় → instance cache-এ আটকে থাকে → <b>memory leak</b> (object কখনো GC হয় না)। (২) Mutable/unhashable argument (list, dict) → <code>TypeError</code>। (৩) Result mutable হলে caller বদলালে cache-ও বদলে যায়। (৪) Time-sensitive/impure function-এ stale data। (৫) Multi-process-এ cache আলাদা। বিকল্প: per-instance cache, <code>cached_property</code>, বা Redis/TTL cache (<code>cachetools</code>)।</p>
+  </div>
+
+  <div class="why">
+    <p><code>lru_cache</code> C-তে লেখা, thread-safe (internal lock), কিন্তু function নিজে দুইবার চলতে পারে (দুই thread একসাথে miss করলে)। <code>cached_property</code> একটি <b>non-data descriptor</b>: প্রথম access-এ <code>__get__</code> চলে ও instance <code>__dict__</code>-এ একই নামে মান বসায়; পরেরবার instance dict সরাসরি জেতে (non-data descriptor-এর চেয়ে instance attribute অগ্রাধিকার পায়) — তাই এরপর আর function চলে না। (3.12-এর আগে এটায় একটি lock ছিল, এখন নেই।)</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>cache_info()</code> কী দেখায়? (hits, misses, maxsize, currsize)</li>
+    <li>Async function-এ <code>lru_cache</code> দিলে কী হয়? (coroutine <i>object</i> cache হয়, যেটা একবার await করা যায় — ভুল আচরণ; <code>async-lru</code>/<code>aiocache</code> ব্যবহার)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Real-world decorator: timing, retry (backoff), auth, rate limit, registry — async-সহ</h2>
+  <div class="say">
+    <p>Production-এ সবচেয়ে বেশি যা লিখতে হয়: <b>timing/logging</b>, <b>retry with exponential backoff</b>, <b>auth/permission</b>, <b>rate limit/throttle</b>, <b>memoize/cache</b>, <b>registry/plugin</b>, <b>deprecation warning</b>। প্রতিটির জন্য মূল নিয়ম: <code>wraps</code> দিন, <code>*args/**kwargs</code> pass-through, exception সঠিকভাবে propagate করুন, আর <b>async function হলে wrapper-ও async</b> হতে হবে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import functools, time, random
+
+# ---- ১) timer ----
+def timer(func):
+    @functools.wraps(func)
+    def wrapper(*a, **k):
+        t0 = time.perf_counter()
+        try:
+            return func(*a, **k)
+        finally:                               # exception হলেও সময় log
+            dt = (time.perf_counter() - t0) * 1000
+            print(f"[timer] {func.__name__} took {'≥' if dt &gt;= 20 else '&lt;'}20ms")
+    return wrapper
+
+# ---- ২) retry with exponential backoff + jitter ----
+def retry(times=3, exceptions=(Exception,), base=0.01):
+    def deco(func):
+        @functools.wraps(func)
+        def wrapper(*a, **k):
+            for attempt in range(1, times + 1):
+                try:
+                    return func(*a, **k)
+                except exceptions as e:
+                    if attempt == times:
+                        raise                          # শেষ চেষ্টায় আবার raise
+                    delay = base * (2 ** (attempt - 1)) + random.uniform(0, base)
+                    print(f"  attempt {attempt} failed ({e}); retry after backoff")
+                    time.sleep(delay)
+        return wrapper
+    return deco
+
+calls = {"n": 0}
+@retry(times=3, exceptions=(ConnectionError,))
+@timer
+def flaky():
+    calls["n"] += 1
+    time.sleep(0.02)
+    if calls["n"] &lt; 3:
+        raise ConnectionError("network down")
+    return "OK"
+print(flaky())
+
+# ---- ৩) auth / permission ----
+def require_role(role):
+    def deco(func):
+        @functools.wraps(func)
+        def wrapper(user, *a, **k):
+            if role not in user.get("roles", ()):
+                raise PermissionError(f"{user['name']} needs '{role}'")
+            return func(user, *a, **k)
+        return wrapper
+    return deco
+
+@require_role("admin")
+def delete_user(user, target): return f"{user['name']} deleted {target}"
+print(delete_user({"name": "root", "roles": ["admin"]}, "bob"))
+try:
+    delete_user({"name": "eve", "roles": []}, "bob")
+except PermissionError as e:
+    print("blocked:", e)
+
+# ---- ৪) rate limit (sliding window) ----
+def rate_limit(max_calls, period):
+    def deco(func):
+        stamps = []
+        @functools.wraps(func)
+        def wrapper(*a, **k):
+            now = time.monotonic()
+            while stamps and now - stamps[0] &gt; period:
+                stamps.pop(0)
+            if len(stamps) &gt;= max_calls:
+                raise RuntimeError("rate limit exceeded")
+            stamps.append(now)
+            return func(*a, **k)
+        return wrapper
+    return deco
+
+@rate_limit(max_calls=3, period=60)
+def api(): return "ok"
+res = []
+for _ in range(5):
+    try: res.append(api())
+    except RuntimeError as e: res.append(str(e))
+print(res)
+
+# ---- ৫) registry (plugin) ----
+HANDLERS = {}
+def register(name):
+    def deco(func):
+        HANDLERS[name] = func       # wrap না করে সরাসরি function ফেরত দেয়
+        return func
+    return deco
+
+@register("csv")
+def handle_csv(d): return f"csv:{d}"
+@register("json")
+def handle_json(d): return f"json:{d}"
+print(sorted(HANDLERS), HANDLERS["json"]("x"))</code></pre>
+
+  <h3>Async function decorate করা — গুরুত্বপূর্ণ trap</h3>
+<pre><code class="language-python" data-run>import asyncio, functools, inspect
+
+def naive_timer(func):                       # ❌ sync wrapper
+    @functools.wraps(func)
+    def wrapper(*a, **k):
+        result = func(*a, **k)               # coroutine object পায়, চালায় না!
+        print("  naive: 'শেষ' print হলো, অথচ কাজ হয়নি; result =", type(result).__name__)
+        return result
+    return wrapper
+
+def async_timer(func):                       # ✅ async-aware
+    @functools.wraps(func)
+    async def wrapper(*a, **k):
+        print("  async_timer: শুরু")
+        result = await func(*a, **k)         # await করে মান নিচ্ছে
+        print("  async_timer: শেষ, result =", result)
+        return result
+    return wrapper
+
+@naive_timer
+async def job1(): await asyncio.sleep(0); return 1
+@async_timer
+async def job2(): await asyncio.sleep(0); return 2
+
+async def main():
+    c = job1()                               # coroutine ঠিকই ফেরত আসে, কিন্তু timing ভুল
+    print(await c)
+    await job2()
+    print(inspect.iscoroutinefunction(job2))   # wraps সহ async wrapper → True
+
+await main()    # script-এ: asyncio.run(main())</code></pre>
+
+  <div class="warn">
+    <p>Sync wrapper দিয়ে <code>async def</code> decorate করলে <code>inspect.iscoroutinefunction(decorated)</code> <b>False</b> হয় (FastAPI/Starlette সেটাকে sync endpoint ভেবে threadpool-এ পাঠায়) এবং timing/exception handling ভুল হয়। Sync ও async দুটোই support করতে <code>inspect.iscoroutinefunction(func)</code> দেখে দুই ধরনের wrapper বানান। Retry decorator-এ async হলে <code>time.sleep</code> নয়, <code>await asyncio.sleep</code> — নইলে event loop আটকাবে।</p>
+  </div>
+
+  <div class="tip">
+    <p>Retry-এর senior details: (১) শুধু <b>transient</b> error retry (timeout, 503) — 400/validation না; (২) <b>exponential backoff + jitter</b> (thundering herd এড়াতে); (৩) <b>idempotent</b> operation-এ retry — payment-এ idempotency key ছাড়া নয়; (৪) সর্বোচ্চ attempt ও total deadline; (৫) production-এ <code>tenacity</code> library। Rate limit-এ multi-process হলে Redis (token bucket)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Thread-safe rate limiter কীভাবে করবেন? (Lock বা <code>collections.deque</code> + lock)</li>
+    <li>Decorator-এ state রাখার তিন উপায়? (closure/nonlocal, function attribute, class-based)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2>Method decorator: <code>@property</code>, <code>@staticmethod</code>, <code>@classmethod</code> — descriptor দিয়ে ভেতরের কাজ</h2>
+  <div class="say">
+    <p>এই তিনটি built-in আসলে <b>descriptor</b> — যে object-এর class-এ <code>__get__</code> (এবং ঐচ্ছিক <code>__set__</code>/<code>__delete__</code>) আছে। Class attribute-এ descriptor থাকলে instance-এর attribute access তার <code>__get__</code>-কে ডাকে। Plain function-ও descriptor — এজন্যই <code>obj.method()</code>-এ <code>self</code> স্বয়ংক্রিয়ভাবে bound হয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>class MyProperty:                     # @property-এর সরল সংস্করণ
+    def __init__(self, fget=None, fset=None):
+        self.fget, self.fset = fget, fset
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self                # Class.attr → descriptor নিজেই
+        return self.fget(obj)
+    def __set__(self, obj, value):     # __set__ থাকায় data descriptor
+        if self.fset is None:
+            raise AttributeError("read-only")
+        self.fset(obj, value)
+    def setter(self, fset):
+        return MyProperty(self.fget, fset)
+
+class Temp:
+    def __init__(self): self._c = 0
+    @MyProperty
+    def celsius(self): return self._c
+    @celsius.setter
+    def celsius(self, v):
+        if v &lt; -273.15: raise ValueError("below absolute zero")
+        self._c = v
+
+t = Temp(); t.celsius = 25
+print(t.celsius)
+try: t.celsius = -300
+except ValueError as e: print("ValueError:", e)
+
+# staticmethod / classmethod / function — bound হওয়া দেখুন
+class K:
+    def inst(self): pass
+    @classmethod
+    def cm(cls): return cls.__name__
+    @staticmethod
+    def sm(): return "no self/cls"
+
+print(K.inst, "|", K().inst)          # function vs bound method
+print(K.cm(), K().cm(), K.sm())
+print(type(K.__dict__["cm"]).__name__, type(K.__dict__["sm"]).__name__)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Descriptor</th><th>যা পায়</th><th>ব্যবহার</th></tr>
+    <tr><td>Instance method</td><td><code>self</code> (instance)</td><td>instance state</td></tr>
+    <tr><td><code>@classmethod</code></td><td><code>cls</code></td><td>Alternative constructor (<code>from_json</code>), factory; subclass-aware</td></tr>
+    <tr><td><code>@staticmethod</code></td><td>কিছুই না</td><td>Namespace-এর জন্য utility; class/instance state লাগে না</td></tr>
+    <tr><td><code>@property</code></td><td><code>self</code> (attribute-এর মতো access)</td><td>validation, computed attribute, backward-compatible API</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>Lookup order:</b> data descriptor (<code>__set__</code> আছে, যেমন property) → instance <code>__dict__</code> → non-data descriptor (function, <code>cached_property</code>, classmethod)। এই নিয়মে property instance attribute-কে ছাপিয়ে যায়, কিন্তু <code>cached_property</code> নিজের মান instance dict-এ রেখে নিজেই পথ ছেড়ে দেয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Property না <code>__getattr__</code> — কখন কোনটা?</li>
+    <li>Decorator দিয়ে classmethod + property একসাথে? (3.9-এ এসেছিল, 3.11-এ deprecated, 3.13-এ সরানো — ব্যবহার করবেন না)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Context manager ও <code>with</code> statement — <code>__enter__</code>/<code>__exit__</code> এবং exception suppression</h2>
+  <div class="say">
+    <p><code>with</code> statement এমন একটি object ব্যবহার করে যার <code>__enter__()</code> ও <code>__exit__(exc_type, exc, tb)</code> আছে। Block-এ ঢোকার আগে <code>__enter__</code> (তার return value <code>as</code>-এ যায়), বের হওয়ার সময় — স্বাভাবিকভাবে বা exception-এ — <b>সবসময়</b> <code>__exit__</code> চলে (<code>try/finally</code>-এর মতো কিন্তু পুনর্ব্যবহারযোগ্য)। <code>__exit__</code> <b>truthy (True) ফেরত দিলে exception দমন (suppress)</b> হয়; falsy (<code>None</code>/<code>False</code>) হলে exception আবার propagate করে।</p>
+  </div>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant C as Caller code
+  participant M as Context Manager
+  C->>M: __enter__()
+  M-->>C: value (as x)
+  C->>C: with-block body
+  alt body সফল
+    C->>M: __exit__(None, None, None)
+  else body-তে exception
+    C->>M: __exit__(exc_type, exc, tb)
+    alt return True
+      M-->>C: exception দমন, with-এর পরের code চলে
+    else return False/None
+      M-->>C: exception re-raise
+    end
+  end
+  </pre>
+
+  <h3><code>with</code>-এর desugaring (সরল রূপ)</h3>
+<pre><code class="language-python">with EXPR as x:
+    BODY
+
+# ≈
+mgr = EXPR
+x = type(mgr).__enter__(mgr)
+try:
+    BODY
+except BaseException as e:
+    if not type(mgr).__exit__(mgr, type(e), e, e.__traceback__):
+        raise                         # falsy হলে আবার raise
+else:
+    type(mgr).__exit__(mgr, None, None, None)</code></pre>
+
+<pre><code class="language-python" data-run>class Managed:
+    def __init__(self, name, suppress=False):
+        self.name, self.suppress = name, suppress
+    def __enter__(self):
+        print(f"  enter {self.name}")
+        return self                          # as-এ এটাই পাবেন
+    def __exit__(self, exc_type, exc, tb):
+        print(f"  exit  {self.name} | exc = {exc_type.__name__ if exc_type else None}")
+        return self.suppress                 # True → দমন
+
+print("১) স্বাভাবিক:")
+with Managed("A") as m:
+    print("  body")
+
+print("২) exception propagate:")
+try:
+    with Managed("B"):
+        raise ValueError("oops")
+except ValueError as e:
+    print("  caller-এ ধরা পড়ল:", e)
+
+print("৩) __exit__ True → suppress:")
+with Managed("C", suppress=True):
+    raise ValueError("চাপা পড়বে")
+print("  with-এর পরের code চলছে")
+
+print("৪) একাধিক manager (LIFO exit):")
+with Managed("X"), Managed("Y"):
+    print("  body")</code></pre>
+
+  <div class="widget" id="cmw">
+    <p><b>with-flow Stepper:</b> তিনটি scenario বেছে ধাপে ধাপে দেখুন।</p>
+    <div class="row">
+      <label>Scenario: <select id="cmScn">
+        <option value="ok">১) body সফল</option>
+        <option value="err">২) exception, __exit__ → None (propagate)</option>
+        <option value="sup">৩) exception, __exit__ → True (suppress)</option>
+      </select></label>
+      <button class="primary" id="cmNext">Next ▶</button>
+      <button id="cmReset">Reset</button>
+    </div>
+    <div class="stage" id="cmStage" style="font:14px/2 var(--mono)"></div>
+    <div class="log" id="cmLog">Next চাপুন…</div>
+  </div>
+
+  <div class="trap">
+    <p>(১) <code>__exit__</code>-এ ভুল করে <code>return True</code> (বা suppress flag) থাকলে <b>সব exception নীরবে গিলে ফেলবে</b> — KeyboardInterrupt-ও (<code>BaseException</code>)! Suppress করবেন কেবল নির্দিষ্ট exception-এ। (২) <code>__exit__</code>-এর ভেতরে exception উঠলে সেটা মূল exception-কে <code>__context__</code>-এ রেখে প্রতিস্থাপন করে। (৩) <code>__enter__</code> fail করলে <code>__exit__</code> <b>চলে না</b> — তাই <code>__enter__</code>-এর ভেতরে partial setup-এর cleanup নিজে করুন। (৪) <code>with open(...)</code>-এর পরেও variable বেঁচে থাকে, শুধু file বন্ধ। (৫) <code>with a, b:</code> = nested <code>with a: with b:</code>; Python 3.10+ parenthesized form: <code>with (open(a) as f, open(b) as g):</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>with</code> আর <code>try/finally</code> — কোনটা কখন? (পুনর্ব্যবহারযোগ্য cleanup → with; এক-জায়গায় → try/finally)</li>
+    <li>Context manager কি reentrant/reusable? (class-ভিত্তিকটি নির্ভর করে; <code>@contextmanager</code>-এরটি একবার-ব্যবহারযোগ্য; <code>threading.RLock</code> reentrant)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>contextlib</code>: <code>@contextmanager</code>, <code>ExitStack</code>, <code>suppress</code>, <code>closing</code>, <code>redirect_stdout</code> এবং <code>async with</code></h2>
+  <div class="say">
+    <p><code>@contextmanager</code> generator function-কে context manager বানায়: <code>yield</code>-এর আগে = <code>__enter__</code>, <code>yield</code>-এর মান = <code>as</code> value, <code>yield</code>-এর পরে = <code>__exit__</code>। Exception হলে সেটা <code>yield</code>-এর জায়গায় raise হয় — তাই <b>অবশ্যই <code>try/finally</code></b> লিখতে হয়। <code>ExitStack</code> runtime-এ গতিশীলভাবে অনেক manager stack করে। <code>async with</code> I/O-সহ setup/teardown-এর জন্য (<code>__aenter__</code>/<code>__aexit__</code> অথবা <code>@asynccontextmanager</code>)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from contextlib import (contextmanager, ExitStack, suppress, closing,
+                        redirect_stdout, nullcontext)
+import io, time
+
+@contextmanager
+def timer(label):
+    t0 = time.perf_counter()
+    try:
+        yield                              # with-block এখানে চলে
+    finally:                               # exception হলেও চলে
+        print(f"{label}: ≈{round((time.perf_counter() - t0) * 10) / 10}s")
+
+with timer("sleep"):
+    time.sleep(0.1)
+
+@contextmanager
+def opened(name):
+    print("open", name)
+    try:
+        yield name.upper()                 # as-এর মান
+    finally:
+        print("close", name)
+
+# ExitStack — runtime-এ সংখ্যা অজানা
+names = ["a", "b", "c"]
+with ExitStack() as stack:
+    handles = [stack.enter_context(opened(n)) for n in names]
+    stack.callback(print, "callback: সবার শেষে (LIFO-র প্রথমে)")
+    print("handles =", handles)
+# বের হওয়ার সময় উল্টো ক্রমে: callback, close c, close b, close a
+
+# suppress — try/except/pass-এর বিকল্প
+import os
+with suppress(FileNotFoundError):
+    os.remove("/no/such/file")
+print("suppress: crash হয়নি")
+
+# redirect_stdout — print ধরা (test-এ কাজে)
+buf = io.StringIO()
+with redirect_stdout(buf):
+    print("hidden")
+print("captured:", repr(buf.getvalue()))
+
+# closing — close() আছে কিন্তু context manager না এমন object-এর জন্য
+class Conn:
+    def close(self): print("Conn.close()")
+with closing(Conn()):
+    pass
+
+# nullcontext — conditional with
+lock = None
+with (lock or nullcontext()):
+    print("lock ছাড়াই চলছে")</code></pre>
+
+  <h3>Exception-কে <code>@contextmanager</code>-এ সঠিক handle করা</h3>
+<pre><code class="language-python" data-run>from contextlib import contextmanager
+
+@contextmanager
+def broken():
+    print("setup")
+    yield                      # ← try/finally নেই!
+    print("cleanup (exception হলে চলবে না!)")
+
+try:
+    with broken():
+        raise RuntimeError("fail")
+except RuntimeError:
+    print("→ cleanup print হয়নি — try/finally ছাড়া বিপদ")
+
+@contextmanager
+def swallow_value_error():
+    try:
+        yield
+    except ValueError as e:     # exception এখানে re-raise হয়; handle করলে suppress
+        print("  ValueError handled:", e)
+        # raise না করলে exception দমন
+
+with swallow_value_error():
+    raise ValueError("চাপা")
+print("চলছে")</code></pre>
+
+  <h3>Async context manager</h3>
+<pre><code class="language-python" data-run>import asyncio
+from contextlib import asynccontextmanager
+
+class AsyncResource:
+    async def __aenter__(self):
+        print("  connect (await)")
+        await asyncio.sleep(0)
+        return self
+    async def __aexit__(self, exc_type, exc, tb):
+        print("  disconnect (await)")
+        await asyncio.sleep(0)
+        return False
+
+@asynccontextmanager
+async def pool():
+    print("  pool open")
+    try:
+        yield "pool-handle"
+    finally:
+        print("  pool close")
+
+async def main():
+    async with AsyncResource() as r:
+        print("  body")
+    async with pool() as p:
+        print("  got", p)
+
+await main()        # script-এ: asyncio.run(main())</code></pre>
+
+  <div class="why">
+    <p><code>@contextmanager</code> ভেতরে <code>_GeneratorContextManager</code> class ব্যবহার করে: <code>__enter__</code> <code>next(gen)</code> ডাকে; <code>__exit__</code> normal হলে আবার <code>next(gen)</code> (আশা করে StopIteration), exception হলে <code>gen.throw(exc)</code>। তাই generator-এর <code>yield</code> exactly একবার হতে হবে; দুইবার yield করলে <code>RuntimeError: generator didn't stop</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>ExitStack</code> কখন লাগে? (dynamic সংখ্যক resource, conditional manager, partial-failure-তে rollback)</li>
+    <li><code>with</code> block-এ <code>return</code>/<code>break</code> করলে <code>__exit__</code> চলে? (হ্যাঁ)</li>
+    <li>Thread-safe? <code>threading.Lock</code> কি context manager? (হ্যাঁ: <code>with lock:</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2>Real-world context manager: DB transaction, lock, temp directory, timer</h2>
+  <div class="say">
+    <p>Context manager-এর আসল মূল্য <b>"acquire → use → guaranteed release"</b> pattern-এ: DB transaction (commit/rollback), lock, file/socket, temporary state (env var, cwd, decimal precision), test mock। Cleanup যেখানে ভুলে গেলে resource leak বা inconsistent state — সেখানেই context manager।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from contextlib import contextmanager
+import tempfile, os, threading
+
+# ---- ১) "DB transaction" (fake DB, একই logic যেকোনো driver-এ) ----
+class FakeDB:
+    def __init__(self): self.rows, self._pending = [], []
+    def insert(self, r): self._pending.append(r)
+    def commit(self):   self.rows += self._pending; self._pending = []; print("  COMMIT")
+    def rollback(self): self._pending = [];                               print("  ROLLBACK")
+
+@contextmanager
+def transaction(db):
+    try:
+        yield db
+    except Exception:
+        db.rollback()
+        raise                        # caller-কে জানাতে re-raise
+    else:
+        db.commit()                  # কোনো error না হলে
+
+db = FakeDB()
+with transaction(db) as t:
+    t.insert("alice"); t.insert("bob")
+try:
+    with transaction(db) as t:
+        t.insert("carol")
+        raise RuntimeError("payment failed")
+except RuntimeError:
+    pass
+print("rows =", db.rows)             # ['alice', 'bob'] — carol rollback
+
+# ---- ২) lock ----
+lock = threading.Lock()
+with lock:                           # acquire/release স্বয়ংক্রিয়, exception হলেও
+    print("critical section, locked =", lock.locked())
+print("after, locked =", lock.locked())
+
+# ---- ৩) temp directory (স্বয়ংক্রিয় মোছা) ----
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "x.txt")
+    open(p, "w").write("hi")
+    print("exists inside:", os.path.exists(p))
+print("exists after :", os.path.exists(p))
+
+# ---- ৪) অস্থায়ী environment পরিবর্তন ----
+@contextmanager
+def env(**kv):
+    old = {k: os.environ.get(k) for k in kv}
+    os.environ.update(kv)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+
+with env(MODE="test"):
+    print("inside:", os.environ["MODE"])
+print("after :", os.environ.get("MODE"))</code></pre>
+
+  <pre><code class="language-python">
+# Django/SQLAlchemy/psycopg-এ বাস্তব রূপ (static)
+from django.db import transaction
+with transaction.atomic():           # exception হলে rollback, নাহলে commit
+    order.save(); stock.decrement()
+
+# sqlite3.Connection নিজেই transaction context manager (close করে না!)
+with sqlite3.connect("app.db") as conn:
+    conn.execute("INSERT ...")       # সফল → commit; exception → rollback
+# ⚠️ এখানে conn এখনো open — আলাদাভাবে close() বা contextlib.closing
+</code></pre>
+
+  <div class="warn">
+    <p><code>with sqlite3.connect(...) as conn</code> connection <b>close করে না</b> — শুধু transaction commit/rollback করে। এটা Python interview-এর পরিচিত ফাঁদ। বন্ধ করতে <code>with closing(sqlite3.connect(...)) as conn:</code> বা আলাদা <code>conn.close()</code>।</p>
+  </div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>@A</code> <code>@B</code> <code>def f(): ...</code> — <code>f()</code> call করলে "before" print-এর ক্রম কী (A ও B প্রত্যেকে before/after print করে)?</p>
+  <ul>
+    <li>B before → A before → f → B after → A after</li>
+    <li data-correct>A before → B before → f → B after → A after</li>
+    <li>A before → B before → f → A after → B after</li>
+    <li>f → A → B</li>
+  </ul>
+  <div class="explain"><code>f = A(B(f))</code>। A বাইরের wrapper — আগে ঢোকে, শেষে বের হয়। Apply হয় bottom-up (B আগে), কিন্তু call top-down, return bottom-up।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>@functools.wraps</code> ছাড়া decorate করলে Flask-এ দুটি আলাদা view function-এ একই decorator লাগালে কী হতে পারে?</p>
+  <ul>
+    <li>কিছুই না</li>
+    <li data-correct>দুটোরই <code>__name__</code> <code>wrapper</code> হয়, Flask endpoint নাম collision → <code>AssertionError: View function mapping is overwriting an existing endpoint</code></li>
+    <li>Decorator চলবে না</li>
+    <li>দুটো একই function হয়ে যাবে</li>
+  </ul>
+  <div class="explain">Flask <code>func.__name__</code> থেকে endpoint বানায়। <code>wraps</code> মূল নাম বজায় রাখে; এটাই প্রতিটি decorator-এ বাধ্যতামূলক অভ্যাস।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) নিচের <code>__exit__</code> থাকলে কী ঘটে?<br><code>def __exit__(self, *a): return True</code><br><code>with M(): raise KeyboardInterrupt</code></p>
+  <ul>
+    <li>KeyboardInterrupt propagate করে</li>
+    <li data-correct>KeyboardInterrupt-ও চাপা পড়ে যায় — <code>__exit__</code> যেকোনো (BaseException সহ) exception suppress করে</li>
+    <li>SyntaxError</li>
+    <li>শুধু Exception subclass চাপা পড়ে</li>
+  </ul>
+  <div class="explain">তাই suppress করলে নির্দিষ্ট exception type চেক করুন: <code>return issubclass(exc_type, ValueError)</code> (বা <code>contextlib.suppress(ValueError)</code>)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>@lru_cache</code> একটি class-এর instance method-এ লাগানো হলো। সবচেয়ে বড় production ঝুঁকি কোনটা?</p>
+  <ul>
+    <li>Method আর call করা যাবে না</li>
+    <li data-correct><code>self</code> cache key-এর অংশ হওয়ায় instance cache-এ আটকে থাকে → memory leak; আর instance <code>__hash__</code>/<code>__eq__</code> প্রভাব ফেলে</li>
+    <li>Cache কখনো hit করে না</li>
+    <li>Thread-safe না</li>
+  </ul>
+  <div class="explain">Class-level cache instance-গুলোকে strong reference ধরে রাখে। বিকল্প: <code>cached_property</code>, per-instance dict cache, <code>weakref</code>, বা staticmethod/free function-এ cache।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>@contextmanager</code> function-এ <code>yield</code>-এর পরে cleanup code আছে কিন্তু <code>try/finally</code> নেই। with-block-এ exception হলে কী হয়?</p>
+  <ul>
+    <li>Cleanup চলে, তারপর exception propagate</li>
+    <li data-correct>Exception <code>yield</code>-এর জায়গায় raise হয়, তাই cleanup লাইন <b>চলেই না</b> — resource leak</li>
+    <li>Cleanup চলে এবং exception দমন হয়</li>
+    <li>RuntimeError</li>
+  </ul>
+  <div class="explain">Generator-এ <code>gen.throw(exc)</code> yield-এর স্থানে exception তোলে; পরের statement skip হয়। তাই <code>try: yield finally: cleanup</code> লিখতে হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>@retry</code> নামে sync wrapper দিয়ে একটি <code>async def</code> function decorate করলে কোনটা সত্য?</p>
+  <ul>
+    <li>সব ঠিকঠাক চলবে</li>
+    <li data-correct>Wrapper coroutine object ফেরত দেয় কিন্তু exception <code>await</code>-এর সময় ঘটে, wrapper-এর <code>try/except</code> তা ধরতে পারে না; retry কাজ করে না</li>
+    <li>Python automatically async বানাবে</li>
+    <li>শুধু Python 3.11-এ ব্যর্থ</li>
+  </ul>
+  <div class="explain">Sync wrapper-এর <code>func()</code> শুধু coroutine তৈরি করে, চালায় না; exception পরে caller await করলে ঘটে। Async function-এর জন্য <code>async def wrapper</code> + <code>await func()</code>।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f"><code>@deco</code> desugar?</div><div class="b"><code>func = deco(func)</code> — definition (import) সময়ে একবার।</div></div>
+  <div class="fcard"><div class="f">Closure কী?</div><div class="b">Inner function যে enclosing scope-এর variable (cell) মনে রাখে; <code>__closure__</code>, <code>nonlocal</code>।</div></div>
+  <div class="fcard"><div class="f"><code>wraps</code> কী করে?</div><div class="b"><code>__name__/__doc__/__module__/__annotations__</code> কপি করে + <code>__wrapped__</code> বসায়।</div></div>
+  <div class="fcard"><div class="f"><code>@deco(arg)</code> কত স্তর?</div><div class="b">তিন: factory(arg) → decorator(func) → wrapper(*a, **k)।</div></div>
+  <div class="fcard"><div class="f">Stacking order?</div><div class="b"><code>@A @B f</code> = <code>A(B(f))</code>; apply bottom-up, call top-down।</div></div>
+  <div class="fcard"><div class="f"><code>__exit__</code> True দিলে?</div><div class="b">Exception suppress হয়; falsy হলে re-raise।</div></div>
+  <div class="fcard"><div class="f"><code>@contextmanager</code> rule?</div><div class="b"><code>yield</code> একবার; cleanup <code>try/finally</code>-তে; yield-এর আগে = enter, পরে = exit।</div></div>
+  <div class="fcard"><div class="f"><code>ExitStack</code> কেন?</div><div class="b">Runtime-এ অজানা সংখ্যক context manager/callback LIFO-তে cleanup।</div></div>
+  <div class="fcard"><div class="f"><code>lru_cache</code> trap?</div><div class="b">Hashable args লাগে; method-এ self ধরে রাখে (leak); mutable result; async-এ ভুল।</div></div>
+  <div class="fcard"><div class="f"><code>property</code> আসলে কী?</div><div class="b">Data descriptor (<code>__get__/__set__</code>); instance <code>__dict__</code>-এর উপরে অগ্রাধিকার পায়।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Decorator = callable-in, callable-out; <code>@d</code> ≡ <code>f = d(f)</code>; import-time-এ চলে।</li>
+  <li>সবসময় <code>@functools.wraps(func)</code>, <code>*args, **kwargs</code>, <code>return</code> করুন; typed হলে <code>ParamSpec</code>।</li>
+  <li>Arguments → তিন স্তর; optional-args pattern: <code>_func=None, *, kw</code>।</li>
+  <li>Stack: <code>A(B(C(f)))</code>; registry (<code>@route</code>) উপরে, <code>@auth</code> <code>@cache</code>-এর উপরে।</li>
+  <li><code>functools</code>: <code>lru_cache/cache</code>, <code>partial</code>, <code>singledispatch</code>, <code>cached_property</code>, <code>total_ordering</code>।</li>
+  <li>Async function-এ async wrapper; <code>inspect.iscoroutinefunction</code> দিয়ে dual support।</li>
+  <li>Context manager: <code>__enter__/__exit__(exc_type, exc, tb)</code>; True = suppress; <code>__enter__</code> fail হলে <code>__exit__</code> চলে না।</li>
+  <li><code>@contextmanager</code>: <code>try: yield finally: cleanup</code>; <code>ExitStack</code>, <code>suppress</code>, <code>closing</code>, <code>redirect_stdout</code>, <code>nullcontext</code>।</li>
+  <li><code>async with</code> → <code>__aenter__/__aexit__</code> বা <code>@asynccontextmanager</code>।</li>
+  <li><code>sqlite3</code> <code>with conn</code> = commit/rollback, close <b>না</b>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- Decorator stack visualizer ---------- */
+  var names=["@log","@auth","@cache"];
+  var elList=document.getElementById("dsList"), elExpr=document.getElementById("dsExpr"), elDef=document.getElementById("dsDef"), elCall=document.getElementById("dsCall");
+  function move(i,d){var j=i+d; if(j<0||j>=names.length) return; var t=names[i]; names[i]=names[j]; names[j]=t; draw();}
+  function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;");}
+  function draw(){
+    elList.innerHTML="";
+    names.forEach(function(n,i){
+      var row=document.createElement("div"); row.className="row";
+      row.innerHTML='<span class="pill b" style="min-width:90px;text-align:center">'+n+'</span>';
+      var up=document.createElement("button"); up.textContent="▲"; up.onclick=function(){move(i,-1)};
+      var dn=document.createElement("button"); dn.textContent="▼"; dn.onclick=function(){move(i,1)};
+      row.appendChild(up); row.appendChild(dn);
+      if(i===0){var s=document.createElement("span");s.style.color="var(--ink-3)";s.textContent="← সবচেয়ে বাইরে";row.appendChild(s);}
+      if(i===names.length-1){var s2=document.createElement("span");s2.style.color="var(--ink-3)";s2.textContent="← সবচেয়ে ভেতরে (মূল function-এর সবচেয়ে কাছে)";row.appendChild(s2);}
+      elList.appendChild(row);
+    });
+    var bare=names.map(function(n){return n.slice(1)});
+    var expr="greet = "; bare.forEach(function(b){expr+=b+"("}); expr+="greet"; bare.forEach(function(){expr+=")"});
+    elExpr.textContent=expr;
+    var def=[]; for(var i=names.length-1;i>=0;i--) def.push((names.length-i)+". "+names[i].slice(1)+" apply হলো → greet এখন "+names[i].slice(1)+"-এর wrapper");
+    elDef.innerHTML=def.map(esc).join("<br>");
+    var call=[], k;
+    for(k=0;k<names.length;k++) call.push(names[k].slice(1)+": before");
+    call.push("  ★ greet body চলল");
+    for(k=names.length-1;k>=0;k--) call.push(names[k].slice(1)+": after");
+    var note="";
+    var iAuth=names.indexOf("@auth"), iCache=names.indexOf("@cache");
+    if(iAuth>=0&&iCache>=0){
+      note = iAuth<iCache ? "<br><span class='pill g'>ভালো</span> auth বাইরে: cache hit হলেও আগে permission চেক হয়।" : "<br><span class='pill r'>ঝুঁকি</span> cache বাইরে: cache hit হলে auth-এ পৌঁছানোই হয় না — অনুমতিহীন user cached response পেতে পারে!";
+    }
+    elCall.innerHTML=call.map(esc).join("<br>")+note;
+  }
+  draw();
+
+  /* ---------- with-flow stepper ---------- */
+  var scn=document.getElementById("cmScn"), stage=document.getElementById("cmStage"), logEl=document.getElementById("cmLog");
+  var plans={
+    ok:[
+      ["mgr = Manager()","with-এর expression evaluate"],
+      ["value = mgr.__enter__()","setup চলে; return value 'as x'-এ যায়"],
+      ["BODY চলছে","with-block-এর ভেতরের code"],
+      ["BODY শেষ — error নেই","স্বাভাবিক সমাপ্তি"],
+      ["mgr.__exit__(None, None, None)","cleanup — তিনটি argument None"],
+      ["with-এর পরের code","স্বাভাবিকভাবে চলে ✔"]
+    ],
+    err:[
+      ["mgr = Manager()","with-এর expression evaluate"],
+      ["value = mgr.__enter__()","setup চলে"],
+      ["BODY চলছে","…"],
+      ["BODY-তে raise ValueError ✖","স্বাভাবিক flow থেমে গেল"],
+      ["mgr.__exit__(ValueError, exc, tb)","cleanup এখনও চলে (finally-র মতো)"],
+      ["__exit__ ফেরত দিল None (falsy)","→ exception দমন হলো না"],
+      ["ValueError caller-এ propagate","with-এর পরের code চলে না ✖"]
+    ],
+    sup:[
+      ["mgr = Manager()","with-এর expression evaluate"],
+      ["value = mgr.__enter__()","setup চলে"],
+      ["BODY চলছে","…"],
+      ["BODY-তে raise ValueError ✖","স্বাভাবিক flow থেমে গেল"],
+      ["mgr.__exit__(ValueError, exc, tb)","cleanup চলে"],
+      ["__exit__ ফেরত দিল True (truthy)","→ exception SUPPRESS হলো ⚠"],
+      ["with-এর পরের code চলে","error হয়নি এমনভাবে এগোয় ✔ (সতর্ক!)"]
+    ]
+  };
+  var idx=-1;
+  function drawCm(){
+    var p=plans[scn.value];
+    stage.innerHTML=p.map(function(s,i){
+      var st=i===idx?'background:var(--accent-soft);color:var(--accent);font-weight:700;border-radius:6px':(i<idx?'color:var(--ink-2)':'color:var(--ink-3)');
+      return '<div style="padding:0 10px;'+st+'">'+(i<=idx?'✓ ':'· ')+s[0].replace(/&/g,"&amp;").replace(/</g,"&lt;")+'</div>';
+    }).join("");
+    logEl.textContent=idx<0?"Next চাপুন…":p[idx][1];
+  }
+  document.getElementById("cmNext").onclick=function(){ var p=plans[scn.value]; if(idx<p.length-1) idx++; drawCm(); };
+  document.getElementById("cmReset").onclick=function(){idx=-1;drawCm();};
+  scn.onchange=function(){idx=-1;drawCm();};
+  drawCm();
+})();
+</script>
+</body>
+</html>

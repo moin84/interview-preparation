@@ -1,0 +1,1482 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Security, Backup, ETL ও Cloud — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-ops">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · Operations, Security ও Data Platform</span>
+  <h1>Security, Backup, ETL, Cloud ও Big Data</h1>
+  <p class="lead">Senior interview শুধু "query লিখতে পারেন কি না" দেখে না — "রাত ৩টায় production database নষ্ট হলে কী করবেন?", "SQL injection কীভাবে ঠেকান?", "on-prem থেকে cloud-এ downtime ছাড়া কীভাবে যাবেন?" — এই প্রশ্নগুলোই আসল পরীক্ষা। এই পেজে stored procedure ও trigger, security, backup ও PITR, ETL ও data warehouse, cloud, big data আর production-এ schema change/debugging — সব একসাথে, তিনটি widget সহ।</p>
+  <div class="meta-row"><span>⏱ ~৯০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১৬টি প্রশ্ন + ৩টি Widget + Runnable SQL + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Production database-কে ঘিরে থাকা স্তরগুলো। প্রতিটি স্তরের জন্য আলাদা প্রশ্ন নিচে — interview-তে "database ভালো রাখতে আপনি কী কী করেন?" শুনলে এই ম্যাপ ধরে উত্তর দিন।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  APP["Application<br/>(parameterized query, least privilege)"] --> DB[("Production DB")]
+  DB --> SEC["Security<br/>TLS, RBAC, RLS, encryption, audit"]
+  DB --> BK["Backup ও Recovery<br/>full + WAL/PITR, RPO/RTO"]
+  DB --> HA["Replication / HA<br/>(replica ≠ backup)"]
+  DB --> OBS["Monitoring ও Debugging<br/>slow log, locks, connections"]
+  DB --> CHG["Safe schema change<br/>expand/contract"]
+  DB -->|"CDC / ETL"| DW[("Warehouse / Lake<br/>star schema, analytics")]
+  DB -.->|"migrate"| CLOUD["Cloud DB<br/>(RDS, Aurora, Spanner ...)"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Stored Procedure কী? Function-এর সাথে পার্থক্য, সুবিধা-অসুবিধা</h2>
+  <div class="say">
+    <p><b>Stored procedure</b> হলো database-এর ভেতরে সংরক্ষিত, নামযুক্ত, precompiled SQL/procedural code (PL/pgSQL, T-SQL, PL/SQL, MySQL routine) যা <code>CALL/EXEC</code> দিয়ে চালানো হয়। <b>Function</b> সাধারণত একটি মান ফেরত দেয় এবং <code>SELECT</code>-এর ভেতরে ব্যবহার করা যায়। Procedure-এ transaction নিয়ন্ত্রণ ও side effect (DML) স্বাভাবিক; function সাধারণত pure/computation-ধাঁচ।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>Stored Procedure</th><th>Function (UDF)</th></tr>
+    <tr><td>Return</td><td>ঐচ্ছিক (OUT parameter, result set, status)</td><td>বাধ্যতামূলক (scalar বা table)</td></tr>
+    <tr><td>কীভাবে চালায়</td><td><code>CALL proc(...)</code> / <code>EXEC</code></td><td><code>SELECT func(col) FROM t</code> — expression-এর ভেতরে</td></tr>
+    <tr><td>DML/side effect</td><td>হ্যাঁ (INSERT/UPDATE/DELETE)</td><td>SQL Server UDF-এ table modify নিষিদ্ধ; PostgreSQL function পারে (VOLATILE) কিন্তু দায়িত্বশীলভাবে</td></tr>
+    <tr><td>Transaction control</td><td>COMMIT/ROLLBACK ভেতরে সম্ভব (PostgreSQL 11+ procedure, MySQL, SQL Server)</td><td>সাধারণত নয় (PostgreSQL function transaction-এর অংশ, নিজে COMMIT করতে পারে না)</td></tr>
+    <tr><td>Exception handling</td><td>TRY/CATCH, EXCEPTION block পূর্ণ</td><td>সীমিত (SQL Server UDF-এ TRY/CATCH নেই)</td></tr>
+    <tr><td>Optimizer-এ ভূমিকা</td><td>Execution plan cache হয়</td><td>Scalar UDF row-by-row চললে ধীর (SQL Server 2019+ inlining কিছু সামলায়)</td></tr>
+    <tr><td>Use case</td><td>Business workflow, batch, admin কাজ</td><td>Formatting, calculation, reusable expression</td></tr>
+  </table></div>
+
+  <div class="tabs">
+    <div data-tab="PostgreSQL">
+<pre><code class="language-sql">-- PostgreSQL 11+ : PROCEDURE (transaction control সম্ভব)
+CREATE OR REPLACE PROCEDURE transfer(p_from INT, p_to INT, p_amt NUMERIC)
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE accounts SET balance = balance - p_amt WHERE id = p_from AND balance >= p_amt;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'insufficient funds for account %', p_from USING ERRCODE = 'P0001';
+  END IF;
+  UPDATE accounts SET balance = balance + p_amt WHERE id = p_to;
+  COMMIT;          -- procedure-এর ভেতরে commit (function-এ নয়)
+END $$;
+CALL transfer(1, 2, 500);
+
+-- FUNCTION: SELECT-এ ব্যবহারযোগ্য
+CREATE FUNCTION order_total(p_order INT) RETURNS NUMERIC
+LANGUAGE sql STABLE AS $$ SELECT COALESCE(SUM(qty*unit_price),0) FROM order_items WHERE order_id = p_order $$;
+SELECT id, order_total(id) FROM orders;</code></pre>
+    </div>
+    <div data-tab="MySQL">
+<pre><code class="language-sql">DELIMITER //
+CREATE PROCEDURE transfer(IN p_from INT, IN p_to INT, IN p_amt DECIMAL(12,2))
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;                 -- error উপরে পাঠাও
+  END;
+  START TRANSACTION;
+  UPDATE accounts SET balance = balance - p_amt WHERE id = p_from AND balance >= p_amt;
+  IF ROW_COUNT() = 0 THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'insufficient funds';
+  END IF;
+  UPDATE accounts SET balance = balance + p_amt WHERE id = p_to;
+  COMMIT;
+END //
+DELIMITER ;
+CALL transfer(1, 2, 500);
+
+CREATE FUNCTION order_total(p_order INT) RETURNS DECIMAL(12,2) DETERMINISTIC READS SQL DATA
+  RETURN (SELECT IFNULL(SUM(qty*unit_price),0) FROM order_items WHERE order_id = p_order);</code></pre>
+    </div>
+    <div data-tab="SQL Server">
+<pre><code class="language-sql">CREATE OR ALTER PROCEDURE dbo.transfer @from INT, @to INT, @amt DECIMAL(12,2)
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;               -- runtime error হলে transaction স্বয়ংক্রিয় rollback
+  BEGIN TRY
+    BEGIN TRAN;
+      UPDATE dbo.accounts SET balance = balance - @amt WHERE id = @from AND balance >= @amt;
+      IF @@ROWCOUNT = 0 THROW 50001, 'insufficient funds', 1;
+      UPDATE dbo.accounts SET balance = balance + @amt WHERE id = @to;
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;                         -- মূল error আবার ছুড়ে দাও
+  END CATCH
+END;
+EXEC dbo.transfer 1, 2, 500;</code></pre>
+    </div>
+  </div>
+
+  <h3>সুবিধা বনাম অসুবিধা</h3>
+  <div class="tablewrap"><table>
+    <tr><th>সুবিধা</th><th>অসুবিধা</th></tr>
+    <tr><td>Network round-trip কমে (অনেক statement এক call-এ), data-র কাছে logic</td><td><b>Version control/CI/CD ও test কঠিন</b> (code DB-তে লুকিয়ে)</td></tr>
+    <tr><td>Plan reuse, parameterized → SQL injection-এ নিরাপদ (dynamic SQL ছাড়া)</td><td>Vendor lock-in (PL/SQL, T-SQL, PL/pgSQL আলাদা) — portability নেই</td></tr>
+    <tr><td>Permission: table-এ সরাসরি নয়, শুধু procedure-এ EXECUTE (encapsulation)</td><td>Business logic দুই জায়গায় (app + DB); debugging/observability দুর্বল</td></tr>
+    <tr><td>Centralized logic: একাধিক app একই নিয়ম</td><td>Scale-out কঠিন: DB CPU-তে logic, DB scale করা ব্যয়বহুল</td></tr>
+    <tr><td>Batch/ETL কাজে দ্রুত</td><td>Team-এর skill/ownership বিভক্ত; deployment migration জটিল</td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p>আধুনিক Python/Django টিমে মত: business logic application-এ (testable, versioned), stored procedure কেবল যেখানে স্পষ্ট লাভ — ভারী batch, data-কাছাকাছি aggregation, legacy ও কঠোর permission নিয়ন্ত্রণ। "কখনোই না" বা "সবসময়" — দুটোই জুনিয়র উত্তর।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Procedure থেকে Django-তে কীভাবে call? (<code>cursor.callproc</code>/<code>cursor.execute("CALL ...")</code>)</li>
+    <li>Procedure-এর ভেতরে dynamic SQL-এ injection ঝুঁকি? (<code>EXECUTE</code> + string concat = ঝুঁকি; <code>format(%I,%L)</code>/<code>USING</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Stored procedure-এ exception handling ও debugging</h2>
+  <div class="say">
+    <p>Procedure-এ error ধরার কাঠামো engine-ভেদে: <b>SQL Server</b> <code>TRY…CATCH</code> + <code>THROW</code>, <code>XACT_ABORT ON</code>; <b>PostgreSQL</b> <code>BEGIN … EXCEPTION WHEN … THEN</code> (প্রতিটি EXCEPTION block একটি subtransaction/savepoint — খরচ আছে); <b>MySQL</b> <code>DECLARE … HANDLER</code> + <code>SIGNAL/RESIGNAL</code>; <b>Oracle</b> <code>EXCEPTION WHEN … THEN</code>। মূল নীতি: <b>ধরলে সামলাও বা rollback করে আবার ছুড়ে দাও — চুপচাপ গিলে ফেলো না</b>; আর error-এর context log করো।</p>
+  </div>
+
+<pre><code class="language-sql">-- PostgreSQL: নির্দিষ্ট error ধরা, বাকি propagate
+CREATE OR REPLACE FUNCTION add_user(p_email TEXT) RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE v_id BIGINT;
+BEGIN
+  INSERT INTO users(email) VALUES (p_email) RETURNING id INTO v_id;
+  RETURN v_id;
+EXCEPTION
+  WHEN unique_violation THEN                    -- 23505
+    RAISE NOTICE 'email % আগে থেকেই আছে', p_email;
+    SELECT id INTO v_id FROM users WHERE email = p_email;
+    RETURN v_id;                                -- idempotent আচরণ
+  WHEN OTHERS THEN
+    RAISE;                                      -- বাকি error আগের মতোই উপরে
+END $$;
+
+-- বিস্তারিত তথ্য: GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT, det = PG_EXCEPTION_DETAIL, ctx = PG_EXCEPTION_CONTEXT;</code></pre>
+
+  <h3>Error propagation ও transaction</h3>
+  <ul>
+    <li><b>Propagation:</b> procedure error ছুড়ে দিলে caller (অন্য procedure বা application) তা পায়। Python-এ <code>psycopg.errors.UniqueViolation</code>, <code>pyodbc.Error</code> exception হিসেবে আসে — এটি অ্যাপ-স্তরে map করুন (409 Conflict, 400…)।</li>
+    <li><b>Transaction-এর ভেতরে:</b> error হলে PostgreSQL-এ পুরো transaction "aborted" (savepoint ছাড়া); SQL Server-এ <code>XACT_ABORT OFF</code> হলে কিছু error-এ transaction জীবিত থাকে (আংশিক commit-এর বিপদ) — তাই <code>XACT_ABORT ON</code>।</li>
+    <li><b>Procedure নিজেই COMMIT করলে</b> caller-এর বড় transaction ভেঙে যায় — নকশা সতর্কতা।</li>
+    <li><b>Error log table:</b> কাজ rollback হলেও error log টিকিয়ে রাখতে আলাদা autonomous transaction (Oracle <code>PRAGMA AUTONOMOUS_TRANSACTION</code>) বা app-স্তরে log।</li>
+  </ul>
+
+  <h3>ভুল procedure কীভাবে debug করবেন (পদ্ধতি)</h3>
+  <ol>
+    <li><b>Reproduce:</b> একই input ও data-অবস্থায় অ্যাপ বাদ দিয়ে সরাসরি <code>CALL</code> করুন (test DB-তে)।</li>
+    <li><b>ছোট করুন:</b> procedure-কে ভেঙে পৃথক statement চালিয়ে মধ্যবর্তী result দেখুন।</li>
+    <li><b>লগিং:</b> <code>RAISE NOTICE</code> (PG), <code>SELECT 'debug', @var</code>/debug table (MySQL), <code>PRINT</code> (SQL Server), <code>DBMS_OUTPUT</code> (Oracle)।</li>
+    <li><b>Error details:</b> <code>GET DIAGNOSTICS</code>, <code>ERROR_LINE()/ERROR_MESSAGE()</code>, <code>SHOW ERRORS</code>, <code>SHOW WARNINGS</code>।</li>
+    <li><b>Debugger:</b> SSMS debugger, PL/SQL Developer, pgAdmin/DBeaver plpgsql debugger (extension), JetBrains DataGrip।</li>
+    <li><b>Plan ও performance:</b> ভেতরের query-র <code>EXPLAIN</code>; <code>auto_explain.log_nested_statements</code> (PG), SQL Server profiler/Extended Events; <code>pg_stat_user_functions</code>।</li>
+    <li><b>Data ও permission যাচাই:</b> NULL handling, transaction isolation/lock, definer vs invoker (<code>SECURITY DEFINER</code>) permission সমস্যা।</li>
+    <li><b>Test:</b> pgTAP/tSQLt ইউনিট test; প্রতিটি bug-এর জন্য regression test।</li>
+  </ol>
+
+  <div class="trap">
+    <p>সবচেয়ে সাধারণ ভুল: <code>WHEN OTHERS THEN NULL</code> (সব error গিলে ফেলা) — silent data corruption-এর রেসিপি। আর PostgreSQL-এ প্রতিটি loop iteration-এ EXCEPTION block দিলে subtransaction overflow ও ধীরতা (subxid cache > 64 হলে বড় slowdown)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>SECURITY DEFINER</code> কী বিপদ? (search_path hijack — <code>SET search_path</code> দিন)</li>
+    <li>Procedure-এর deployment কীভাবে version control করেন? (migration tool: Flyway/Liquibase/Alembic/Django RunSQL)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Trigger কী? কখন ব্যবহার করবেন, কখন নয়?</h2>
+  <div class="say">
+    <p><b>Trigger</b> হলো এমন সংরক্ষিত code যা কোনো table-এ <code>INSERT/UPDATE/DELETE</code> ঘটলে <b>স্বয়ংক্রিয়ভাবে</b> চলে। সময়: <code>BEFORE</code> (validate/modify হওয়ার আগে), <code>AFTER</code>, <code>INSTEAD OF</code> (view-এ)। স্তর: <b>row-level</b> (প্রতি row) বা <b>statement-level</b>। ভেতরে <code>OLD</code> ও <code>NEW</code> row পাওয়া যায়। ব্যবহার: <b>audit trail, derived/summary data sync, জটিল integrity rule, soft-delete/history</b>।</p>
+  </div>
+
+  <h3>Runnable — Audit ও validation trigger (SQLite)</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE salary_audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  emp_id INT, old_salary INT, new_salary INT, changed_by TEXT);
+
+-- AFTER trigger: বেতন বদলালেই audit row
+CREATE TRIGGER trg_salary_audit AFTER UPDATE OF salary ON employees
+WHEN OLD.salary &lt;&gt; NEW.salary
+BEGIN
+  INSERT INTO salary_audit(emp_id, old_salary, new_salary, changed_by)
+  VALUES (OLD.id, OLD.salary, NEW.salary, 'app');
+END;
+
+-- BEFORE trigger: অযৌক্তিক বেতন-কাটা আটকাও
+CREATE TRIGGER trg_no_pay_cut BEFORE UPDATE OF salary ON employees
+WHEN NEW.salary &lt; OLD.salary * 0.5
+BEGIN
+  SELECT RAISE(ABORT, 'salary cannot drop by more than 50%');
+END;
+
+UPDATE employees SET salary = salary + 5000 WHERE id = 2;     -- audit-এ ঢুকবে
+UPDATE employees SET salary = salary WHERE id = 1;            -- মান একই → WHEN মেলে না, audit নেই
+SELECT * FROM salary_audit;</code></pre>
+  <p>নিজে চেষ্টা করুন: শেষে <code>UPDATE employees SET salary = 100 WHERE id = 1;</code> যোগ করুন — <code>RAISE(ABORT)</code> পুরো statement বাতিল করবে।</p>
+
+<pre><code class="language-sql">-- PostgreSQL syntax (trigger function + trigger)
+CREATE FUNCTION audit_salary() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.salary IS DISTINCT FROM OLD.salary THEN
+    INSERT INTO salary_audit(emp_id, old_salary, new_salary, changed_at)
+    VALUES (OLD.id, OLD.salary, NEW.salary, now());
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER trg_salary_audit AFTER UPDATE ON employees
+FOR EACH ROW EXECUTE FUNCTION audit_salary();
+
+-- MySQL: CREATE TRIGGER ... AFTER UPDATE ON employees FOR EACH ROW BEGIN ... END
+-- SQL Server: CREATE TRIGGER ... ON employees AFTER UPDATE AS ... FROM inserted i JOIN deleted d (inserted/deleted pseudo-table, statement-level!)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>কখন ব্যবহার করবেন ✅</th><th>কখন নয় ❌</th></tr>
+    <tr><td>সব পথ (app, admin script, migration) থেকে আসা পরিবর্তনের <b>audit</b></td><td>জটিল business workflow (email পাঠানো, HTTP call, payment) — লুকানো ও ব্যর্থ হলে পুরো transaction ভাঙে</td></tr>
+    <tr><td>Constraint দিয়ে প্রকাশ করা যায় না এমন integrity নিয়ম</td><td>যা <code>CHECK/FK/UNIQUE/DEFAULT/generated column</code> দিয়ে করা যায়</td></tr>
+    <tr><td>History/temporal table, soft delete</td><td>Bulk load/ETL-এ — প্রতি row-এ trigger বিশাল ধীর (disable বা বিকল্প)</td></tr>
+    <tr><td>Denormalized summary সিঙ্ক (ছোট scale)</td><td>উচ্চ write-throughput table — latency ও lock বাড়ে; cascade/recursive trigger বিপদ</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p><b>Trigger-এর ঝুঁকি:</b> <i>অদৃশ্য</i> — developer জানে না <code>UPDATE</code>-এ পেছনে কী ঘটছে; debugging ও testing কঠিন; ORM <code>bulk_update</code> ও migration-এ অপ্রত্যাশিত আচরণ; trigger-এ trigger → cascade/infinite loop; replication/CDC-তে duplicate effect; performance (প্রতি row)। Django-র <code>post_save</code> signal আর DB trigger এক নয় — signal শুধু ORM <code>.save()</code>-এ চলে, raw SQL/bulk-এ চলে না; DB trigger সব পথে চলে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Statement-level বনাম row-level trigger? (PG <code>FOR EACH STATEMENT</code> + transition table)</li>
+    <li>Audit-এর বিকল্প? (<code>pgaudit</code>, CDC/Debezium, temporal table, application-level event)</li>
+    <li>Trigger ও transaction — trigger ব্যর্থ হলে মূল statement-এর কী হয়? (rollback)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Database কীভাবে নিরাপদ রাখবেন? RBAC, Least Privilege, Row-Level Security</h2>
+  <div class="say">
+    <p>Defense in depth — স্তরে স্তরে: <b>(১) Authentication</b> (শক্ত password/SCRAM, certificate, IAM/SSO), <b>(২) Authorization</b> (least privilege, RBAC), <b>(৩) Network isolation</b> (private subnet, firewall, no public DB), <b>(৪) Encryption</b> (in transit ও at rest), <b>(৫) Application-level</b> (parameterized query), <b>(৬) Auditing/monitoring</b>, <b>(৭) Patching, backup security, secrets management</b>। কোনো একক উপায় যথেষ্ট নয়।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  U["User / App"] -->|"TLS + auth"| FW["Firewall / VPC<br/>(private subnet)"]
+  FW --> DB[("Database")]
+  DB --> R["Roles + GRANT<br/>(least privilege)"]
+  DB --> RLS["Row-Level Security"]
+  DB --> ENC["Encryption at rest<br/>(disk / TDE / column)"]
+  DB --> AUD["Audit log"]
+  </pre>
+
+  <h3>Least privilege ও RBAC</h3>
+  <ul>
+    <li>প্রতিটি অ্যাপ/সার্ভিসের <b>আলাদা DB user</b>; <code>postgres</code>/<code>root</code>/<code>sa</code> কখনো application-এ নয়।</li>
+    <li>App user-কে শুধু দরকারি <code>SELECT/INSERT/UPDATE</code> — <code>DROP/ALTER/CREATE</code> নয়। Migration user আলাদা (schema-owner), runtime user ছোট ক্ষমতার।</li>
+    <li>User-কে সরাসরি permission নয় — <b>role</b>-এ permission, user-কে role দিন (RBAC): <code>read_only</code>, <code>app_rw</code>, <code>analyst</code>, <code>dba</code>।</li>
+    <li>ডিফল্ট account বন্ধ/পাসওয়ার্ড বদল; <code>PUBLIC</code> থেকে privilege প্রত্যাহার; নিয়মিত privilege review।</li>
+  </ul>
+
+<pre><code class="language-sql">-- PostgreSQL RBAC
+CREATE ROLE app_ro NOLOGIN;
+CREATE ROLE app_rw NOLOGIN;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO app_ro, app_rw;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_ro;
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO app_rw;          -- DELETE নেই!
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_ro;     -- ভবিষ্যৎ table-এর জন্য
+
+CREATE ROLE web_service LOGIN PASSWORD '...' IN ROLE app_rw;                    -- password secret manager থেকে
+CREATE ROLE analyst_bob LOGIN IN ROLE app_ro;
+
+-- প্রত্যাহার
+REVOKE app_rw FROM web_service;
+REVOKE INSERT, UPDATE ON orders FROM web_service;
+
+-- MySQL 8
+CREATE ROLE 'report_reader';
+GRANT SELECT ON shop.* TO 'report_reader';
+CREATE USER 'bob'@'10.0.%' IDENTIFIED BY '...' REQUIRE SSL;
+GRANT 'report_reader' TO 'bob'@'10.0.%';
+SET DEFAULT ROLE 'report_reader' TO 'bob'@'10.0.%';</code></pre>
+
+  <h3>PostgreSQL Row-Level Security (multi-tenant)</h3>
+<pre><code class="language-sql">ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;          -- table owner-ও বাদ যাবে না
+
+CREATE POLICY tenant_isolation ON orders
+  USING (tenant_id = current_setting('app.tenant_id')::int)          -- SELECT/UPDATE/DELETE কোন row দেখা যাবে
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::int);    -- INSERT/UPDATE-এ নতুন row-র শর্ত
+
+-- প্রতি request-এ (connection/transaction শুরুতে)
+SET LOCAL app.tenant_id = '42';
+SELECT * FROM orders;        -- কেবল tenant 42-এর row; WHERE ভুলে গেলেও leak নেই</code></pre>
+
+  <div class="tip">
+    <p>RLS multi-tenant SaaS-এ "WHERE tenant_id = ?" ভুলে যাওয়ার বিপর্যয় থেকে বাঁচায় — DB নিজে enforce করে। সতর্কতা: connection pool-এ <code>SET LOCAL</code> (transaction-scope) ব্যবহার করুন, session-level <code>SET</code> নয় (নইলে tenant leak); superuser/<code>BYPASSRLS</code> role policy এড়ায়; performance policy-expression-এর index প্রয়োজন।</p>
+  </div>
+
+  <h3>অন্যান্য স্তর</h3>
+  <ul>
+    <li><b>Authentication:</b> PostgreSQL SCRAM-SHA-256 (MD5 নয়), MySQL <code>caching_sha2_password</code>, certificate (mTLS), cloud IAM auth (RDS IAM token), LDAP/Kerberos/SSO; MFA admin-এ।</li>
+    <li><b>Network:</b> DB কখনো public internet-এ নয়; private subnet/VPC, security group শুধু app server; <code>pg_hba.conf</code> সংকীর্ণ; admin প্রবেশ bastion/SSM/VPN দিয়ে।</li>
+    <li><b>Audit:</b> <code>pgaudit</code>, MySQL audit plugin, SQL Server Audit; কে কখন কী পড়ল/বদলাল; log অপরিবর্তনীয় জায়গায় পাঠান।</li>
+    <li><b>Secrets:</b> কোড/repo/Docker image-এ password নয় → AWS Secrets Manager, HashiCorp Vault, Kubernetes secret (encrypted); rotation; short-lived credential।</li>
+    <li><b>Patching ও hardening:</b> সংস্করণ হালনাগাদ, অপ্রয়োজনীয় extension/feature বন্ধ, <code>statement_timeout</code>।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Application-এ root user দিয়ে connect করি, সহজ" — একটি SQL injection তখন <code>DROP DATABASE</code>/ফাইল পড়া/OS command (<code>xp_cmdshell</code>, <code>COPY ... PROGRAM</code>) পর্যন্ত গড়াতে পারে। Least privilege injection-এর ক্ষতির পরিধি ছোট করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Column-level permission (<code>GRANT SELECT (name, email) ON users</code>) কখন?</li>
+    <li>View দিয়ে সংবেদনশীল column লুকানো (<code>security_barrier</code>)?</li>
+    <li>DBA-র ক্ষমতা কীভাবে সীমিত করবেন? (separation of duties, JIT access, audit)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>SQL Injection কী? কীভাবে প্রতিরোধ করবেন?</h2>
+  <div class="say">
+    <p><b>SQL injection</b> হলো user-input-কে SQL string-এ সরাসরি জুড়ে দেওয়ার ফলে আক্রমণকারীর লেখা অংশ <i>data</i> না থেকে <i>SQL code</i> হিসেবে execute হওয়া। প্রতিরোধের মূল উপায়: <b>Parameterized query / prepared statement</b> — SQL-এর কাঠামো ও value আলাদা পাঠানো হয়, তাই input কখনো code হতে পারে না। সহায়ক: least privilege, input validation (allowlist), ORM-এর নিরাপদ API, error message লুকানো, WAF (শুধু অতিরিক্ত স্তর — প্রধান সমাধান নয়)।</p>
+  </div>
+
+  <h3>আক্রমণ কীভাবে কাজ করে</h3>
+<pre><code class="language-python"># ❌ ভুল: string concat / f-string / % formatting
+username = request.GET["u"]; password = request.GET["p"]
+sql = f"SELECT * FROM users WHERE username = '{username}' AND password = '{password}'"
+cursor.execute(sql)
+
+# আক্রমণকারী username-এ দিল:  admin'--
+# চূড়ান্ত SQL:  SELECT * FROM users WHERE username = 'admin'--' AND password = ''
+#                                                          ^^^^ বাকি অংশ comment — password চেক উধাও!
+# অথবা:  ' OR '1'='1   →  WHERE username = '' OR '1'='1' ...  (সব row)</code></pre>
+
+  <h3>SQL runner-এ নিজে দেখুন</h3>
+  <p>নিচে (১) ঠিক সেই "concatenated" SQL-টি হাতে লিখে চালানো হলো যেটা injection-এর ফলে তৈরি হত; (২) আর যা করে parameter binding — পুরো input-কে একটি literal string হিসেবে ধরা (quote escape হয়ে)।</p>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, password TEXT, role TEXT);
+INSERT INTO users VALUES (1,'admin','s3cret','admin'),(2,'anika','pass1','user'),(3,'bashir','pw2','user');
+
+-- ১) ❌ Vulnerable: input = ' OR '1'='1  (দুই field-এই)  → concatenation-এর ফল:
+SELECT id, username, role FROM users
+WHERE username = '' OR '1'='1' AND password = '' OR '1'='1';
+-- সব row ফেরত! login bypass।
+
+-- ২) ❌ input = admin'--  (password যা-ই হোক):
+SELECT id, username, role FROM users WHERE username = 'admin'--' AND password = 'wrong';
+;  -- (উপরের -- পুরো বাকি অংশ comment করে দেয়, তাই statement শেষ করতে আলাদা ; লাগছে)
+
+-- ৩) ✅ Parameterized: পুরো input একটি literal value (' → '' হয়ে) — কোনো row মেলে না:
+SELECT id, username, role FROM users
+WHERE username = ''' OR ''1''=''1' AND password = ''' OR ''1''=''1';</code></pre>
+
+  <h3>Parameterized query — Python-এ সঠিক পদ্ধতি</h3>
+<pre><code class="language-python"># sqlite3 (placeholder ?)
+cur.execute("SELECT id, role FROM users WHERE username = ? AND password_hash = ?", (username, pw_hash))
+
+# psycopg 3 / psycopg2 (placeholder %s — Python % formatting নয়!)
+cur.execute("SELECT id, role FROM users WHERE email = %s", (email,))      # tuple, f-string নয়
+cur.execute("SELECT * FROM t WHERE id = ANY(%s)", ([1, 2, 3],))           # list → array parameter
+
+# Django ORM — স্বয়ংক্রিয় parameterization
+User.objects.filter(username=username)
+User.objects.raw("SELECT * FROM auth_user WHERE username = %s", [username])
+with connection.cursor() as c:
+    c.execute("SELECT ... WHERE name = %s", [name])
+
+# SQLAlchemy
+from sqlalchemy import text
+conn.execute(text("SELECT * FROM users WHERE username = :u"), {"u": username})
+session.scalars(select(User).where(User.username == username))
+
+# Identifier (table/column নাম) bind করা যায় না — allowlist বা psycopg.sql.Identifier
+from psycopg import sql
+ALLOWED = {"created_at", "price", "name"}
+col = sort_by if sort_by in ALLOWED else "created_at"
+query = sql.SQL("SELECT * FROM products ORDER BY {}").format(sql.Identifier(col))</code></pre>
+
+  <div class="widget" id="sqliw">
+    <p><b>SQL Injection Playground (JS simulation):</b> একই input-কে (ক) string concat ও (খ) parameterized query-তে পাঠালে কী SQL তৈরি হয় ও কয়টি row ফেরে দেখুন। Users: admin / anika / bashir (demo-তে plain password; বাস্তবে hash!)। পাশের payload button চেপে দেখুন।</p>
+    <div class="row">
+      <label>Scenario <select id="siSc"><option value="login">Login form (string field)</option><option value="id">User lookup by id (numeric field)</option></select></label>
+    </div>
+    <div class="row" id="siFields">
+      <label>username <input type="text" id="siU" value="anika" style="width:200px"></label>
+      <label>password <input type="text" id="siP" value="pass1" style="width:160px"></label>
+    </div>
+    <div class="row">
+      <button id="siB1">' OR '1'='1 (দুই field)</button>
+      <button id="siB2">admin'-- </button>
+      <button id="siB3">' OR 1=1 --</button>
+      <button id="siB4">x'; DROP TABLE users; --</button>
+      <button id="siB5">1 OR 1=1 (id)</button>
+      <button id="siB6">সাধারণ input</button>
+    </div>
+    <div class="stage" id="siOut"></div>
+  </div>
+
+  <div class="warn">
+    <p><b>ORM জাদু নয়:</b> Django <code>.extra()</code>, <code>RawSQL</code>, <code>.raw(f"...")</code>, <code>cursor.execute(f"…")</code>, <code>order_by(user_input)</code> (column নাম), SQLAlchemy <code>text(f"...")</code> — সবই ঝুঁকিপূর্ণ। Stored procedure-এর ভেতরে dynamic SQL string concat করলেও injection। LIKE-র <code>%</code>/<code>_</code> wildcard escape না করলে data leak/DoS। <b>Second-order injection:</b> প্রথমে "নিরাপদে" সংরক্ষিত data পরে অন্য query-তে concat হয়ে বিস্ফোরণ।</p>
+  </div>
+
+  <div class="why">
+    <p>কেন parameterization কাজ করে? Driver/DB-র extended protocol-এ প্রথমে SQL <i>টেমপ্লেট</i> parse ও plan হয় (<code>$1, $2</code> placeholder সহ), পরে value আলাদা বার্তায় যায় — value-কে আর parse করা হয় না, তাই quote/comment/keyword কিছুই code-এ রূপান্তরিত হয় না। এটা "escaping"-এর চেয়ে মৌলিকভাবে নিরাপদ। (কিছু driver client-side interpolation করে — যেমন MySQL-এর কিছু client; তখনও driver নিজে সঠিক escape করে, কিন্তু server-side prepare সবচেয়ে শক্ত।)</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>প্রতিরোধ স্তর</th><th>কেন</th></tr>
+    <tr><td>Parameterized query/ORM (প্রধান)</td><td>Code ও data আলাদা</td></tr>
+    <tr><td>Allowlist (sort column, table নাম, enum)</td><td>Identifier bind করা যায় না</td></tr>
+    <tr><td>Least privilege DB user</td><td>ক্ষতির পরিধি কমে</td></tr>
+    <tr><td>Input validation (type/length/format)</td><td>দ্বিতীয় স্তর; একা যথেষ্ট নয়</td></tr>
+    <tr><td>Generic error message, বিস্তারিত log সার্ভারে</td><td>Error-based injection ঠেকায়</td></tr>
+    <tr><td>WAF, SAST (<code>bandit</code>, <code>semgrep</code>), code review, DAST (sqlmap নিজের সিস্টেমে test)</td><td>অতিরিক্ত নিরাপত্তা-জাল</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"Quote escape করি, তাই নিরাপদ" বা "শুধু <code>'</code> filter করি" — bypass-যোগ্য (encoding, numeric context, comment, second-order)। আর numeric field-এ quote লাগেই না: <code>WHERE id = 1 OR 1=1</code>। একমাত্র নির্ভরযোগ্য উত্তর — parameter binding।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Blind SQL injection (boolean/time-based) কী?</li>
+    <li>Prepared statement কি সবসময় injection ঠেকায়? (value-র জন্য হ্যাঁ; identifier/ORDER BY-র জন্য নয়)</li>
+    <li>NoSQL injection আছে? (MongoDB operator injection <code>{"$ne": null}</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Encryption (in transit / at rest), Password hashing ও Sensitive data handling</h2>
+  <div class="say">
+    <p><b>In transit:</b> client↔DB ও replica↔primary সব TLS (<code>sslmode=verify-full</code>), certificate যাচাই। <b>At rest:</b> disk/volume encryption (LUKS, EBS/KMS), <b>TDE</b> (SQL Server/Oracle/MySQL Enterprise/Percona — file-level), <b>column-level/field encryption</b> (pgcrypto বা app-স্তরে envelope encryption), এবং <b>encrypted backup</b>। Key-গুলো <b>KMS/HSM</b>-এ, rotation সহ। <b>Password কখনো encrypt নয়, hash</b> — argon2id/bcrypt/scrypt (salt সহ, ধীর)। PII: minimization, masking, tokenization, access audit, retention।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>স্তর</th><th>কী রক্ষা করে</th><th>কী রক্ষা করে না</th></tr>
+    <tr><td>TLS (transit)</td><td>Network sniff/MITM</td><td>DB-তে ঢুকে পড়া আক্রমণকারী</td></tr>
+    <tr><td>Disk/TDE (at rest)</td><td>Disk/backup চুরি, ফেলে দেওয়া হার্ডডিস্ক</td><td>চালু DB-তে SQL access (decrypt করা অবস্থায় পাওয়া যায়), SQL injection</td></tr>
+    <tr><td>Column/app-level encryption</td><td>DBA/আক্রমণকারী চালু DB থেকেও plaintext পায় না</td><td>Search/index/sort কঠিন (deterministic encryption বা blind index দরকার)</td></tr>
+    <tr><td>Hashing (password)</td><td>Leak হলেও আসল password উদ্ধার কঠিন</td><td>দুর্বল/সাধারণ password brute-force</td></tr>
+  </table></div>
+
+<pre><code class="language-python"># password: reversible encryption নয়, hash — Django ডিফল্ট PBKDF2; Argon2 সুপারিশযোগ্য
+# settings.py
+PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",       # pip install argon2-cffi
+    "django.contrib.auth.hashers.PBKDF2PasswordHasher",       # পুরনো hash verify (পরে upgrade হবে)
+]
+# raw
+from argon2 import PasswordHasher
+ph = PasswordHasher()
+h = ph.hash("my-password")        # salt অন্তর্ভুক্ত, memory-hard
+ph.verify(h, "my-password")       # mismatch → exception
+
+# PostgreSQL sslmode — client-এ
+# postgresql://app@db.internal/shop?sslmode=verify-full&sslrootcert=/etc/ssl/rds-ca.pem</code></pre>
+
+  <h3>Sensitive data (PII) handling — best practices</h3>
+  <ul>
+    <li><b>Data minimization:</b> যা দরকার নেই তা সংগ্রহই করবেন না; কার্ডের CVV কখনো রাখবেন না (PCI-DSS)।</li>
+    <li><b>Classification:</b> কোন column PII/PHI/financial — tag করুন।</li>
+    <li><b>Encrypt ও tokenize:</b> কার্ড নম্বর → payment provider token; NID/phone-এর জন্য field-level encryption; deterministic/blind index (HMAC) দিয়ে lookup।</li>
+    <li><b>Masking:</b> non-prod environment-এ production data সরাসরি নয় — anonymize/mask (<code>postgresql_anonymizer</code>, SQL Server Dynamic Data Masking, synthetic data)।</li>
+    <li><b>Access:</b> least privilege, RLS, column grant, view; সংবেদনশীল table আলাদা schema/DB; access audit।</li>
+    <li><b>Logs:</b> query log/application log-এ PII নয় (parameter log মাস্ক করুন)।</li>
+    <li><b>Retention ও erasure:</b> GDPR "right to be forgotten"; soft delete যথেষ্ট নয়; backup-এ কীভাবে — crypto-shredding (key মুছে ফেলা)।</li>
+    <li><b>Backup ও replica</b>-ও একই স্তরের encryption ও access নিয়ন্ত্রণ।</li>
+    <li><b>Key management:</b> KMS (AWS KMS, GCP KMS, Azure Key Vault, Vault), envelope encryption, rotation, key ও data আলাদা জায়গায়।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Password AES দিয়ে encrypt করে রেখেছি" — ভুল: key leak হলে সব password উদ্ধার। Hash হবে slow, salted, one-way। আর "TDE চালু আছে, তাই data নিরাপদ" — TDE শুধু disk চুরির বিরুদ্ধে; SQL access/injection/DBA-র বিরুদ্ধে নয়। MD5/SHA-1/plain SHA-256 password-এর জন্য অনুপযুক্ত (দ্রুত = brute-force সহজ)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Envelope encryption কী? (data key দিয়ে data, master key (KMS) দিয়ে data key)</li>
+    <li>Pepper ও salt-এর পার্থক্য?</li>
+    <li>Production data দিয়ে dev environment বানানোর নিরাপদ উপায়?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Backup-এর ধরন: Full, Incremental, Differential, Logical, Physical, Snapshot</h2>
+  <div class="say">
+    <p><b>Full</b> = সম্পূর্ণ copy; <b>Incremental</b> = শেষ backup (যেকোনো ধরনের) থেকে বদলানো অংশ; <b>Differential</b> = শেষ <i>full</i> থেকে বদলানো অংশ। <b>Logical</b> backup SQL/data export (<code>pg_dump</code>, <code>mysqldump</code>) — portable কিন্তু ধীর ও বড় DB-তে restore অনেক সময়; <b>Physical</b> backup data file-এর কপি (<code>pg_basebackup</code>, XtraBackup, RMAN) — দ্রুত, PITR-যোগ্য, একই version/architecture; <b>Snapshot</b> storage/cloud level (EBS, LVM, ZFS) — প্রায়-তাৎক্ষণিক। সাথে <b>continuous archiving</b> (WAL/binlog) — PITR-এর ভিত্তি।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>ধরন</th><th>কী নেয়</th><th>Restore</th><th>সুবিধা / অসুবিধা</th></tr>
+    <tr><td><b>Full</b></td><td>সব</td><td>এক ধাপ</td><td>সহজ, দ্রুত restore; বড় ও ধীর, বেশি storage</td></tr>
+    <tr><td><b>Incremental</b></td><td>শেষ backup-এর পর যা বদলেছে</td><td>Full + সব incremental পরপর</td><td>ছোট, দ্রুত নেওয়া; restore chain জটিল/ধীর, একটি ভাঙলে বাকি অকেজো</td></tr>
+    <tr><td><b>Differential</b></td><td>শেষ full-এর পর যা বদলেছে</td><td>Full + সর্বশেষ differential</td><td>Restore সহজ (২টি); দিন যত গড়ায় size বাড়ে</td></tr>
+    <tr><td><b>Logical</b></td><td>SQL/data export</td><td><code>psql</code>/<code>pg_restore</code> — rebuild, index পুনর্নির্মাণ</td><td>Portable (version/OS ভেদে), selective table; বড় DB-তে ঘণ্টার পর ঘণ্টা; PITR নয়</td></tr>
+    <tr><td><b>Physical</b></td><td>Data file/blocks</td><td>ফাইল কপি + recovery</td><td>দ্রুত, PITR সম্ভব; version/arch-নির্ভর, selective কঠিন</td></tr>
+    <tr><td><b>Snapshot</b></td><td>Volume-স্তর point-in-time</td><td>Volume restore</td><td>তাৎক্ষণিক; consistency নিশ্চিত করতে হয় (pg_backup_start/fsfreeze বা crash-consistent), একই cloud/region-নির্ভর</td></tr>
+    <tr><td><b>WAL/binlog archive</b></td><td>প্রতিটি পরিবর্তন লগ</td><td>Base backup + log replay</td><td>PITR, RPO মিনিট/সেকেন্ড; ব্যবস্থাপনা দরকার</td></tr>
+  </table></div>
+
+<pre><code class="language-bash"># PostgreSQL logical
+pg_dump -Fc -d shop -f shop.dump                 # custom format, parallel restore সম্ভব
+pg_restore -d shop_new -j 4 shop.dump
+pg_dumpall --globals-only > roles.sql            # role/tablespace আলাদা
+
+# PostgreSQL physical (+ WAL archiving)
+pg_basebackup -h primary -D /backup/base -Ft -z -P --wal-method=stream
+# postgresql.conf:  archive_mode=on
+#                   archive_command='test ! -f /archive/%f &amp;&amp; cp %p /archive/%f'   # বাস্তবে pgBackRest/WAL-G ব্যবহার করুন
+
+# MySQL
+mysqldump --single-transaction --routines --triggers shop &gt; shop.sql     # InnoDB-তে lock ছাড়া consistent
+xtrabackup --backup --target-dir=/backup/full                                # physical
+# Incremental: xtrabackup --backup --incremental-basedir=/backup/full --target-dir=/backup/inc1</code></pre>
+
+  <div class="tip">
+    <p>বাস্তবে tool: <b>pgBackRest</b>, <b>WAL-G</b>, <b>Barman</b> (PostgreSQL); <b>XtraBackup</b>, MySQL Enterprise Backup; cloud: RDS automated backup + snapshot + PITR। হাতে <code>cp</code> + cron-এর চেয়ে এগুলো ভালো — retention, compression, encryption, verify বিল্ট-ইন।</p>
+  </div>
+
+  <div class="trap">
+    <p>"mysqldump/pg_dump চালাচ্ছি তাই backup আছে" — বড় DB-তে restore ঘণ্টার পর ঘণ্টা (RTO ভেঙে যায়), আর PITR-ও নেই। আর <b>একটি backup যা কখনো restore test করা হয়নি তা backup নয়, আশা</b>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Hot, warm, cold backup কী? (online/অফলাইন; DB চালু অবস্থায় নেওয়া = hot)</li>
+    <li>Snapshot কীভাবে consistent রাখবেন?</li>
+    <li>Backup কোথা থেকে নেবেন — primary না replica? (replica থেকে, primary-র চাপ এড়াতে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Mission-critical DB-র backup strategy: RPO, RTO, 3-2-1, Point-in-Time Recovery</h2>
+  <div class="say">
+    <p>শুরু হয় business-এর দুটি সংখ্যা: <b>RPO</b> (Recovery Point Objective — সর্বোচ্চ কতটুকু data হারানো সহনীয়, সময়ে) ও <b>RTO</b> (Recovery Time Objective — কতক্ষণের মধ্যে আবার চালু)। তারপর design: <b>full backup (দৈনিক/সাপ্তাহিক) + continuous WAL/binlog archive (PITR) + HA replica/failover + সবগুলো encrypted, offsite, immutable + নিয়মিত restore drill</b>। নিয়ম <b>3-2-1</b>: ৩ কপি, ২ ভিন্ন মাধ্যম, ১ offsite (আধুনিক: 3-2-1-1-0 — ১ immutable/air-gapped, ০ error verified)।</p>
+  </div>
+
+  <h3>Point-in-Time Recovery (PITR) — কীভাবে কাজ করে</h3>
+  <p>PITR মানে ভুলের <b>ঠিক আগের মুহূর্তে</b> database ফেরানো (যেমন ১৪:৩২-এ কেউ ভুল করে <code>DROP TABLE</code>/ভুল <code>UPDATE</code> চালাল, ১৪:৩১:৫৯-এ ফিরে যান)। উপাদান: একটি <b>base backup</b> + তার পর থেকে অবিচ্ছিন্ন <b>WAL (binlog) archive</b>। Restore = base backup বসাও, তারপর WAL replay করে target সময়ে থামো।</p>
+
+  <pre class="mermaid">
+flowchart LR
+  A["রবি 02:00<br/>Base backup"] --> B["WAL archive<br/>অবিরাম object storage-এ"]
+  B --> C["মঙ্গল 14:32<br/>ভুল DROP TABLE"]
+  C --> D["নতুন সার্ভারে<br/>base backup restore"]
+  D --> E["WAL replay<br/>recovery_target_time = 14:31:59"]
+  E --> F["যাচাই করুন<br/>তারপর promote / data বের করে merge"]
+  </pre>
+
+<pre><code class="language-bash"># PostgreSQL PITR (12+) ধাপ
+# ১) নতুন data directory-তে base backup restore
+tar -xzf base.tar.gz -C /var/lib/postgresql/data
+# ২) postgresql.conf-এ
+#    restore_command = 'cp /archive/%f %p'            (বা pgbackrest --stanza=main archive-get %f "%p")
+#    recovery_target_time = '2024-05-14 14:31:59+06'
+#    recovery_target_action = 'pause'                 (যাচাই করে তারপর promote)
+# ৩) recovery signal ফাইল
+touch /var/lib/postgresql/data/recovery.signal
+# ৪) সার্ভার চালু → WAL replay → target-এ থামে → যাচাই (SELECT) → SELECT pg_wal_replay_resume();  বা promote
+# বিকল্প: restore-এর পর শুধু হারানো table pg_dump করে production-এ সন্নিবেশ (সবচেয়ে কম ঝুঁকি)
+
+# MySQL: full backup restore + binlog replay
+# mysqlbinlog --stop-datetime="2024-05-14 14:31:59" binlog.000123 | mysql -u root -p</code></pre>
+
+  <div class="widget" id="rpow">
+    <p><b>RPO/RTO Calculator:</b> strategy, DB-র size ও restore speed দিয়ে আনুমানিক RPO/RTO দেখুন; ব্যর্থতার সময় শেষ backup থেকে কত ঘণ্টা পরে তাও ঠিক করুন। (সরলীকৃত অনুমান: detect+decision ১৫ মিনিট; WAL replay ≈ বাস্তব সময়ের ২০ গুণ দ্রুত।)</p>
+    <div class="row">
+      <label>Strategy <select id="rpS">
+        <option value="full">শুধু দৈনিক full backup</option>
+        <option value="pitr">Full + WAL archive (PITR)</option>
+        <option value="async">Async replica + auto-failover</option>
+        <option value="sync">Sync replica + auto-failover</option></select></label>
+      <label>DB size (GB) <input type="number" id="rpSize" value="500" min="1" style="width:90px"></label>
+      <label>Restore speed (GB/min) <input type="number" id="rpSpd" value="5" min="0.1" step="0.1" style="width:80px"></label>
+    </div>
+    <div class="row">
+      <label>Failure: শেষ full backup-এর <span id="rpHL">12</span> ঘণ্টা পর <input type="range" id="rpH" min="0" max="24" value="12"></label>
+      <label>WAL archive interval (মিনিট) <input type="number" id="rpA" value="5" min="1" style="width:70px"></label>
+    </div>
+    <div class="stage" id="rpOut"></div>
+  </div>
+
+  <h3>Mission-critical strategy — চেকলিস্ট</h3>
+  <ol>
+    <li><b>RPO/RTO লিখিত</b> (business-সম্মত); সেখান থেকে design।</li>
+    <li><b>HA:</b> multi-AZ replica + auto-failover (RPO≈0 হলে sync/quorum)।</li>
+    <li><b>PITR:</b> base + continuous WAL archive (object storage, <b>cross-region</b>)।</li>
+    <li><b>Offsite ও immutable:</b> object lock/WORM; ransomware-প্রতিরোধ; আলাদা account/credential।</li>
+    <li><b>Encryption</b> (KMS), access নিয়ন্ত্রণ, integrity checksum।</li>
+    <li><b>Retention policy:</b> দৈনিক ৭–৩৫ দিন, সাপ্তাহিক/মাসিক দীর্ঘমেয়াদী (compliance)।</li>
+    <li><b>Restore drill:</b> নির্ধারিত সময় পরপর (মাসিক/ত্রৈমাসিক) পুরো restore করে time মাপা ও data যাচাই; স্বয়ংক্রিয় verify (<code>pg_verifybackup</code>, restore + checksum query)।</li>
+    <li><b>Monitoring ও alert:</b> backup ব্যর্থ/দেরি, WAL archive lag, backup size অস্বাভাবিক।</li>
+    <li><b>Runbook ও DR plan:</b> কে কী করবে, কাকে জানাবে; DR region।</li>
+    <li><b>Backup replica থেকে</b> (primary-তে চাপ নয়)।</li>
+  </ol>
+
+  <div class="trap">
+    <p><b>Replication ≠ Backup।</b> ভুল <code>DELETE</code>/<code>DROP</code>/corrupt data/ransomware replica-তে সঙ্গে সঙ্গে প্রতিলিপি হয়। Replica = availability; backup = সময়ে ফেরার সুযোগ। আরেকটি সূক্ষ্ম: delayed replica (<code>recovery_min_apply_delay</code>) ভুল ঠেকানোর "সস্তা" বর্ম হতে পারে, কিন্তু backup-এর বিকল্প নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>RPO=0 কীভাবে? (synchronous replication/consensus) — খরচ কী? (latency, availability)</li>
+    <li>Backup কতদিন রাখবেন? কীসের উপর নির্ভর? (compliance, খরচ, ভুল ধরা পড়ার সময়)</li>
+    <li>Cloud-এ managed PITR (RDS) কীভাবে কাজ করে? (automated backup + transaction log, ৫ মিনিট পর্যন্ত রেজোলিউশন)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Failure-এর পর database restore কীভাবে করবেন? Replication design considerations</h2>
+  <div class="say">
+    <p>ধাপ: <b>(১) সনাক্ত ও ঘোষণা</b> (incident, কী নষ্ট হয়েছে — hardware? corruption? ভুল delete?) → <b>(২) ক্ষতি আর বাড়তে না দেওয়া</b> (write বন্ধ/read-only, replication থামানো যদি corruption ছড়ায়) → <b>(৩) কৌশল বাছা</b> (replica promote — hardware ব্যর্থতা; PITR — logical ভুল; full restore — সর্বনাশ) → <b>(৪) নতুন instance-এ restore</b> (নষ্ট ফাইল overwrite নয়, প্রমাণ রাখুন) → <b>(৫) data যাচাই</b> (row count, checksum, app smoke test) → <b>(৬) app সংযোগ পরিবর্তন</b> (DNS/connection string) → <b>(৭) post-mortem ও প্রতিরোধ</b>।</p>
+  </div>
+
+<pre><code class="language-bash"># উদাহরণ: ভুল "DELETE FROM orders" (WHERE ছাড়া) — logical error → PITR
+1. app write বন্ধ / maintenance mode; ভুলের সঠিক সময় লগ থেকে নির্ণয় (14:32:07)
+2. নতুন সার্ভার/instance-এ base backup + WAL → recovery_target_time = 14:32:00 (ভুলের ঠিক আগে)
+3. যাচাই: SELECT count(*) FROM orders;
+4. হারানো data বের করুন:  pg_dump -t orders recovered_db | psql prod   (বা নতুন instance-ই promote)
+5. app ফিরিয়ে দিন, ১৪:৩২–বর্তমান সময়ের মধ্যের বৈধ লেখা reconcile (app log/queue থেকে)
+6. post-mortem: DELETE-এ safeguard (peer review, transaction + row-count check, read-only default access)</code></pre>
+
+  <h3>Replication setup-এ বিবেচনা (সংক্ষেপে; বিস্তারিত <a href="db-nosql-distributed.html">Distributed পেজে</a>)</h3>
+  <ul>
+    <li><b>Sync/async/semi-sync:</b> RPO বনাম latency/availability।</li>
+    <li><b>Lag</b> মনিটর ও read-routing; read-your-writes।</li>
+    <li><b>Failover:</b> স্বয়ংক্রিয় (Patroni, RDS Multi-AZ) বনাম ম্যানুয়াল; পুরনো leader fencing (split-brain)।</li>
+    <li><b>Topology:</b> leader-follower সহজ; multi-leader-এ conflict resolution; cross-region async।</li>
+    <li><b>Logical vs physical;</b> version upgrade-এ logical replication কাজে লাগে (zero-downtime major upgrade)।</li>
+    <li><b>Network/bandwidth, security (TLS), replication slot bloat, DDL-এর প্রভাব।</b></li>
+    <li><b>Backup আলাদাভাবে</b> — replication backup নয়।</li>
+  </ul>
+
+  <div class="warn">
+    <p>Restore-এর আগে বর্তমান (নষ্ট) অবস্থার একটি snapshot নিয়ে রাখুন — ফরেনসিক ও কিছু data উদ্ধারে লাগতে পারে। আর restore time আগে থেকে মাপা না থাকলে "RTO: ৩০ মিনিট" শুধু কাগজের সংখ্যা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Partial restore (শুধু একটি table) কীভাবে? (logical backup বা PITR instance থেকে export)</li>
+    <li>Corrupted replica কীভাবে বোঝেন? (checksums, <code>pg_checksums</code>, <code>amcheck</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>ETL / ELT কী? Data warehouse-এ load করার pipeline কীভাবে design করবেন?</h2>
+  <div class="say">
+    <p><b>ETL (Extract–Transform–Load):</b> source থেকে data তোলা, আলাদা engine-এ রূপান্তর (clean, conform, aggregate), তারপর warehouse-এ লোড। <b>ELT:</b> আগে raw data warehouse/lake-এ লোড, তারপর warehouse-এর শক্তি (SQL, dbt) দিয়ে ভেতরেই রূপান্তর — আধুনিক cloud warehouse (Snowflake/BigQuery/Redshift)-এ সাধারণ। ETL গুরুত্বপূর্ণ কারণ: বিচ্ছিন্ন source একত্র করে <b>বিশ্লেষণযোগ্য, বিশ্বাসযোগ্য একক সত্য</b> বানায় এবং OLTP-কে ভারী query থেকে বাঁচায়।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  S1["Source: OLTP DB"] --> X["Extract<br/>(full / incremental / CDC)"]
+  S2["Source: API / files"] --> X
+  X --> ST[("Staging<br/>raw, immutable")]
+  ST --> T["Transform<br/>clean, dedupe, conform"]
+  T --> DQ{"Data quality<br/>checks"}
+  DQ -->|"pass"| W[("Warehouse<br/>fact + dimension")]
+  DQ -->|"fail"| Q["Quarantine / alert"]
+  W --> M["Data mart / BI"]
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>ETL</th><th>ELT</th></tr>
+    <tr><td>রূপান্তর কোথায়</td><td>আলাদা ETL server/engine (Spark, Informatica, SSIS)</td><td>Warehouse-এর ভেতরে (SQL, dbt)</td></tr>
+    <tr><td>Raw data সংরক্ষণ</td><td>প্রায়ই না</td><td>হ্যাঁ — পুনর্প্রক্রিয়া সহজ</td></tr>
+    <tr><td>উপযুক্ত</td><td>On-prem, সংবেদনশীল data (লোডের আগে mask), সীমিত warehouse</td><td>Cloud warehouse, দ্রুত পরিবর্তনশীল চাহিদা, বিপুল ডেটা</td></tr>
+    <tr><td>Tools</td><td>SSIS, Informatica, Talend, Spark</td><td>Fivetran/Airbyte + dbt + Snowflake/BigQuery</td></tr>
+  </table></div>
+
+  <h3>Pipeline design নীতি</h3>
+  <ul>
+    <li><b>Staging layer:</b> source-এর hubhu raw কপি (append-only, immutable) → ভুল transform হলে reprocess করা যায়। স্তর: raw/bronze → cleaned/silver → business/gold (medallion)।</li>
+    <li><b>Incremental load:</b> প্রতিবার পুরো data নয় — <b>watermark</b> (<code>updated_at &gt; last_run</code> বা id), অথবা <b>CDC</b> (log-ভিত্তিক — Debezium; delete-ও ধরে; source-এ চাপ কম)। Watermark-এ সীমা: hard delete ধরা যায় না, <code>updated_at</code> ভুলে গেলে হারায়, late-arriving data।</li>
+    <li><b>Idempotent load:</b> একই batch দুইবার চললেও একই ফল — <code>MERGE/UPSERT</code> (<code>INSERT … ON CONFLICT DO UPDATE</code>), partition overwrite, বা staging → swap। (retry নিরাপদ)</li>
+    <li><b>Orchestration:</b> Airflow/Dagster/Prefect — dependency, schedule, retry, backfill, alert।</li>
+    <li><b>Schema evolution, late/out-of-order data, backfill</b> পরিকল্পনা; <b>lineage ও metadata</b> catalog।</li>
+    <li><b>Monitoring:</b> freshness, row count reconciliation, runtime, failure rate।</li>
+  </ul>
+
+  <h3>Runnable — idempotent upsert (staging → target)</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE tgt(id INTEGER PRIMARY KEY, name TEXT, updated TEXT);
+INSERT INTO tgt VALUES (1,'Anika','2024-01-01');
+
+CREATE TABLE stg(id INT, name TEXT, updated TEXT);       -- এই batch-এ duplicate-ও আছে
+INSERT INTO stg VALUES (1,'Anika R','2024-02-01'),(2,'Bashir','2024-02-01'),(2,'Bashir','2024-02-01');
+
+-- dedupe + upsert (নতুন timestamp হলেই update): যতবার চালান, ফল একই
+INSERT INTO tgt(id, name, updated)
+SELECT id, name, MAX(updated) FROM stg GROUP BY id
+ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated = excluded.updated
+WHERE excluded.updated &gt; tgt.updated;
+
+SELECT * FROM tgt ORDER BY id;     -- আবার Run করে দেখুন — একই output (idempotent)</code></pre>
+  <div class="note">
+    <p>Dialect: PostgreSQL/SQLite <code>INSERT … ON CONFLICT</code>; MySQL <code>INSERT … ON DUPLICATE KEY UPDATE</code>; SQL Server/Oracle/Snowflake <code>MERGE</code>।</p>
+  </div>
+
+  <h3>Data quality — ETL চলাকালীন নিশ্চিত করার উপায়</h3>
+<pre><code class="language-sql" data-run data-db="shop">-- Data quality check query: প্রতিটি "খারাপ" row গণনা — যেকোনোটি > 0 হলে pipeline আটকান/alert
+SELECT 'null customer_id'  AS check_name, COUNT(*) AS bad_rows FROM orders WHERE customer_id IS NULL
+UNION ALL
+SELECT 'orphan customer (FK ভাঙা)', COUNT(*) FROM orders o
+  LEFT JOIN customers c ON c.id = o.customer_id WHERE o.customer_id IS NOT NULL AND c.id IS NULL
+UNION ALL
+SELECT 'negative amount',     COUNT(*) FROM orders WHERE amount &lt; 0
+UNION ALL
+SELECT 'duplicate order id',  COUNT(*) FROM (SELECT id FROM orders GROUP BY id HAVING COUNT(*) &gt; 1)
+UNION ALL
+SELECT 'invalid status',      COUNT(*) FROM orders WHERE status NOT IN ('paid','pending','cancelled');</code></pre>
+  <ul>
+    <li><b>Check-এর ধরন:</b> completeness (NULL), uniqueness, validity (range/format/enum), referential integrity, consistency (cross-table), <b>freshness</b> (শেষ আপডেট কখন), volume (row count অস্বাভাবিক বদল), reconciliation (source বনাম target মোট)।</li>
+    <li><b>Tooling:</b> dbt tests, Great Expectations, Soda, Deequ; constraint যতটা সম্ভব DB-তেই।</li>
+    <li><b>ব্যর্থ হলে:</b> pipeline থামান বা bad row <b>quarantine table</b>-এ পাঠান, alert, পরে সংশোধন; silent drop নয়।</li>
+    <li><b>Lineage ও audit column</b> (<code>_loaded_at</code>, <code>_batch_id</code>, <code>_source</code>)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Daily full reload" ছোট table-এ ঠিক, কিন্তু বড় table-এ খরচ/সময় বিস্ফোরক। আর <code>updated_at</code> watermark-এ <b>hard delete হারায়</b> ও same-timestamp row বাদ পড়তে পারে (&gt; বনাম ≥) — আগে-পরে overlap রেখে idempotent upsert, বা CDC।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Late-arriving data ও backfill কীভাবে সামলান?</li>
+    <li>CDC আর trigger-based sync-এর পার্থক্য? (log-based কম intrusive)</li>
+    <li>dbt incremental model কীভাবে কাজ করে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Data Warehouse-এর উপাদান, Star বনাম Snowflake schema, Fact/Dimension ও SCD</h2>
+  <div class="say">
+    <p><b>Data warehouse</b> হলো বিশ্লেষণের জন্য সাজানো, বিষয়ভিত্তিক, ঐতিহাসিক (non-volatile) data-ভাণ্ডার। উপাদান: <b>source systems → ETL/ELT → staging → warehouse (fact + dimension) → data mart → BI/OLAP tool</b>, সাথে metadata/catalog। <b>Star schema:</b> কেন্দ্রে <i>fact table</i> (পরিমাপযোগ্য ঘটনা — sales amount, qty), চারপাশে denormalized <i>dimension</i> (date, product, customer, store)। <b>Snowflake:</b> dimension-ও আরও normalize (product → category → department)।</p>
+  </div>
+
+  <pre class="mermaid">
+erDiagram
+  FACT_SALES }o--|| DIM_DATE : "date_key"
+  FACT_SALES }o--|| DIM_PRODUCT : "product_key"
+  FACT_SALES }o--|| DIM_CUSTOMER : "customer_key"
+  FACT_SALES }o--|| DIM_STORE : "store_key"
+  FACT_SALES {
+    bigint sale_id PK
+    int date_key FK
+    int product_key FK
+    int customer_key FK
+    int store_key FK
+    int qty
+    int amount_minor
+  }
+  DIM_DATE {
+    int date_key PK
+    date full_date
+    string month_name
+    int year
+    boolean is_weekend
+  }
+  DIM_PRODUCT {
+    int product_key PK
+    string name
+    string category
+    string brand
+  }
+  DIM_CUSTOMER {
+    int customer_key PK
+    int customer_id "business key"
+    string name
+    string city
+    date valid_from
+    date valid_to
+    boolean is_current
+  }
+  DIM_STORE {
+    int store_key PK
+    string name
+    string region
+  }
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Star</th><th>Snowflake</th></tr>
+    <tr><td>Dimension</td><td>Denormalized (একটি wide table)</td><td>Normalized (একাধিক স্তর)</td></tr>
+    <tr><td>Query</td><td>কম join, সহজ ও দ্রুত</td><td>বেশি join, ধীর/জটিল</td></tr>
+    <tr><td>Storage / redundancy</td><td>বেশি redundancy</td><td>কম storage, কম redundancy</td></tr>
+    <tr><td>Maintenance</td><td>সহজ বোঝা</td><td>বেশি table, জটিল</td></tr>
+    <tr><td>সাধারণ পছন্দ</td><td>বেশির ভাগ BI (columnar-তে storage সমস্যা কম)</td><td>বড়/জটিল hierarchy</td></tr>
+  </table></div>
+
+  <h3>Fact ও Dimension</h3>
+  <ul>
+    <li><b>Fact:</b> numeric measure + dimension-এর FK; <b>grain</b> (প্রতি row কী — "একটি order line") আগে ঠিক করুন। ধরন: transaction, periodic snapshot, accumulating snapshot, factless।</li>
+    <li><b>Dimension:</b> বর্ণনামূলক (who/what/where/when); <b>surrogate key</b> ব্যবহার, business key আলাদা column; conformed dimension একাধিক fact-এ শেয়ার।</li>
+    <li>Additive (qty), semi-additive (balance — সময় ধরে যোগ নয়), non-additive (ratio)।</li>
+  </ul>
+
+  <h3>Slowly Changing Dimension (SCD)</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Type</th><th>পদ্ধতি</th><th>ইতিহাস?</th></tr>
+    <tr><td><b>1</b></td><td>পুরনো value overwrite</td><td>না</td></tr>
+    <tr><td><b>2</b></td><td>নতুন row; <code>valid_from/valid_to/is_current</code></td><td>পূর্ণ</td></tr>
+    <tr><td><b>3</b></td><td>আলাদা column-এ আগের value (<code>previous_city</code>)</td><td>শুধু ১ ধাপ</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE stg_customer(cust_id INT, name TEXT, city TEXT);
+CREATE TABLE dim_customer(
+  sk INTEGER PRIMARY KEY AUTOINCREMENT, cust_id INT, name TEXT, city TEXT,
+  valid_from TEXT, valid_to TEXT, is_current INT);
+INSERT INTO dim_customer(cust_id,name,city,valid_from,valid_to,is_current) VALUES
+  (1,'Anika','Dhaka','2023-01-01','9999-12-31',1),
+  (2,'Bashir','Sylhet','2023-01-01','9999-12-31',1);
+-- আজকের extract: Anika Khulna-য় গেছে, Bashir একই, Chaity নতুন
+INSERT INTO stg_customer VALUES (1,'Anika','Khulna'),(2,'Bashir','Sylhet'),(3,'Chaity','Dhaka');
+
+-- SCD Type 2 ধাপ ১: বদলানো row-র পুরনো version বন্ধ করো
+UPDATE dim_customer SET valid_to = '2024-06-01', is_current = 0
+WHERE is_current = 1 AND EXISTS (
+  SELECT 1 FROM stg_customer s WHERE s.cust_id = dim_customer.cust_id AND s.city &lt;&gt; dim_customer.city);
+-- ধাপ ২: নতুন/বদলানো customer-এর current row সন্নিবেশ
+INSERT INTO dim_customer(cust_id,name,city,valid_from,valid_to,is_current)
+SELECT s.cust_id, s.name, s.city, '2024-06-01', '9999-12-31', 1 FROM stg_customer s
+WHERE NOT EXISTS (SELECT 1 FROM dim_customer d WHERE d.cust_id = s.cust_id AND d.is_current = 1);
+
+SELECT sk, cust_id, city, valid_from, valid_to, is_current FROM dim_customer ORDER BY cust_id, sk;</code></pre>
+  <p>ফলে ২০২৩-এ Anika-র order Dhaka-র সাথে, ২০২৪-এর পরের order Khulna-র সাথে যুক্ত থাকে — ইতিহাস অক্ষত (fact-এ <code>customer_key</code> = তখনকার surrogate key)।</p>
+
+  <h3>Data Lake বনাম Warehouse বনাম Lakehouse</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Data Warehouse</th><th>Data Lake</th><th>Lakehouse</th></tr>
+    <tr><td>Data</td><td>Structured, curated</td><td>Raw — structured/semi/unstructured (log, image, JSON)</td><td>Lake-এর raw + table format</td></tr>
+    <tr><td>Schema</td><td>Schema-on-write</td><td>Schema-on-read</td><td>Table format (Delta/Iceberg/Hudi) schema + ACID</td></tr>
+    <tr><td>Storage</td><td>Proprietary/columnar</td><td>Object store (S3/GCS/ADLS), Parquet/ORC</td><td>Object store + metadata layer</td></tr>
+    <tr><td>Use</td><td>BI, reporting</td><td>ML, data science, বিপুল raw সংরক্ষণ</td><td>BI + ML একই copy-তে</td></tr>
+    <tr><td>Risk</td><td>ব্যয়বহুল, কঠোর</td><td>"Data swamp" — governance ছাড়া</td><td>নতুন, জটিল</td></tr>
+    <tr><td>উদাহরণ</td><td>Snowflake, Redshift, BigQuery</td><td>S3 + Athena/Spark</td><td>Databricks (Delta), Iceberg + Trino</td></tr>
+  </table></div>
+  <p>OLTP বনাম OLAP-র তুলনা: <a href="db-design.html">Database Design পেজে</a>।</p>
+
+  <div class="follow"><ul>
+    <li>Surrogate key কেন (SCD2-তে একই business key-র একাধিক row)?</li>
+    <li>Kimball বনাম Inmon পদ্ধতি? (bottom-up dimensional বনাম top-down normalized EDW)</li>
+    <li>Data mart কী?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Cloud Database: সুবিধা-অসুবিধা, কোনটি বাছবেন, migration ও scaling, security</h2>
+  <div class="say">
+    <p><b>সুবিধা:</b> managed (patching, backup, HA, failover), দ্রুত provisioning, elastic scaling, pay-as-you-go, global reach, built-in monitoring/security। <b>অসুবিধা:</b> খরচ অনিশ্চিত (বড় scale-এ ব্যয়বহুল, egress), vendor lock-in, নিয়ন্ত্রণ কম (OS/extension/parameter সীমিত), network latency, compliance/data residency, shared-responsibility বিভ্রান্তি। নির্বাচন: workload (OLTP/OLAP/KV/global), consistency, scale, ops-ক্ষমতা, খরচ, compatibility (PostgreSQL/MySQL), lock-in সহনশীলতা।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>সার্ভিস</th><th>ধরন</th><th>কখন</th><th>নোট</th></tr>
+    <tr><td><b>AWS RDS</b> (PostgreSQL/MySQL/SQL Server/Oracle/MariaDB)</td><td>Managed relational</td><td>পরিচিত engine, "lift & shift", সহজ ops</td><td>Multi-AZ, read replica, automated backup/PITR; storage scaling সীমিত</td></tr>
+    <tr><td><b>Amazon Aurora</b> (PG/MySQL-compatible)</td><td>Cloud-native relational</td><td>উচ্চ throughput, দ্রুত failover, বেশি replica</td><td>Shared distributed storage (auto-grow), Serverless v2; AWS lock-in, খরচ</td></tr>
+    <tr><td><b>DynamoDB</b></td><td>Serverless key-value/document</td><td>Predictable single-digit ms, বিপুল scale, simple access pattern</td><td>Query-first; join নেই; hot partition; খরচ মডেল</td></tr>
+    <tr><td><b>Azure SQL Database / Managed Instance</b></td><td>Managed SQL Server</td><td>Microsoft stack, .NET, SQL Server compat</td><td>Serverless tier, Hyperscale</td></tr>
+    <tr><td><b>Google Cloud Spanner</b></td><td>Globally-distributed relational (NewSQL)</td><td>Global strong consistency + horizontal scale, financial</td><td>ব্যয়বহুল, নিজস্ব SQL dialect/ধারণা; TrueTime</td></tr>
+    <tr><td><b>Cloud SQL / AlloyDB</b></td><td>Managed PG/MySQL; AlloyDB = PG-compatible উন্নত</td><td>GCP-তে সাধারণ OLTP</td><td></td></tr>
+    <tr><td><b>BigQuery / Redshift / Snowflake</b></td><td>Cloud data warehouse (OLAP)</td><td>Analytics, BI, বিপুল data</td><td>BigQuery serverless (scan-ভিত্তিক খরচ); Snowflake compute/storage আলাদা; OLTP-র জন্য নয়</td></tr>
+    <tr><td><b>Cosmos DB</b></td><td>Multi-model globally-distributed</td><td>Azure, multi-region, tunable consistency (৫ স্তর)</td><td>RU খরচ; lock-in</td></tr>
+  </table></div>
+
+  <h3>On-prem → Cloud migration: best practices</h3>
+  <pre class="mermaid">
+flowchart LR
+  A["১. Assess<br/>inventory, size, dependency,<br/>compatibility"] --> B["২. Plan<br/>target, strategy,<br/>RPO/RTO, cutover window"]
+  B --> C["৩. Schema convert<br/>(SCT / ora2pg / pgloader)"]
+  C --> D["৪. Initial load<br/>+ CDC replication (DMS)"]
+  D --> E["৫. Validate<br/>row count, checksum,<br/>performance test"]
+  E --> F["৬. Cutover<br/>freeze → drain lag → switch"]
+  F --> G["৭. Monitor + rollback ready<br/>(reverse replication)"]
+  </pre>
+  <ul>
+    <li><b>Assess:</b> data আকার, অ-সামঞ্জস্য feature (extension, stored proc), dependency (app, job, report), downtime সহনশীলতা, compliance।</li>
+    <li><b>Strategy:</b> <i>rehost</i> (VM-এ হুবহু), <i>replatform</i> (managed RDS), <i>refactor</i> (cloud-native/NoSQL)। Heterogeneous (Oracle→PostgreSQL) হলে schema/code রূপান্তর + testing বড় অংশ।</li>
+    <li><b>Minimal-downtime পদ্ধতি:</b> initial full load চলতে চলতে <b>CDC/logical replication</b> দিয়ে পরিবর্তন সিঙ্ক (AWS DMS, Azure DMS, Google Datastream, PostgreSQL logical replication, pglogical); lag প্রায় শূন্য হলে cutover।</li>
+    <li><b>Validation:</b> row count, checksum/sample, sequence value, performance বেঞ্চমার্ক (বাস্তব workload replay), application test।</li>
+    <li><b>Cutover:</b> নির্ধারিত window, write freeze, শেষ lag drain, connection string/DNS পরিবর্তন; <b>rollback plan</b> (reverse replication cloud → on-prem, বা পুরনো DB read-only রেখে)।</li>
+    <li><b>পরে:</b> parameter tuning, monitoring, খরচ optimization, পুরনো সিস্টেম decommission ধীরে।</li>
+  </ul>
+
+  <h3>Cloud-এ scaling</h3>
+  <ul>
+    <li><b>Vertical:</b> instance resize (কিছু downtime/failover; Aurora/Azure দ্রুত)।</li>
+    <li><b>Read replica:</b> read scale (lag সচেতন); Aurora ১৫ পর্যন্ত।</li>
+    <li><b>Serverless / autoscaling:</b> Aurora Serverless v2, Azure SQL serverless, DynamoDB on-demand — অনিয়মিত load-এ; cold start/খরচ লক্ষণীয়।</li>
+    <li><b>Storage autoscale</b> (Aurora, Spanner)।</li>
+    <li><b>Connection pooling:</b> RDS Proxy/PgBouncer — serverless/Lambda connection ঝড় ঠেকায়।</li>
+    <li><b>Caching</b> (ElastiCache/Redis), <b>partitioning ও sharding</b> (Citus, Spanner স্বয়ংক্রিয়, DynamoDB), <b>global tables/multi-region</b>।</li>
+  </ul>
+
+  <h3>Cloud database security বিবেচনা</h3>
+  <ul>
+    <li><b>Shared responsibility:</b> provider — hardware, hypervisor, (managed হলে) engine patching; <b>আপনি</b> — data, IAM, network config, encryption সেটিং, schema, user permission, backup retention।</li>
+    <li><b>IAM:</b> least privilege, IAM database authentication, short-lived credential, MFA admin।</li>
+    <li><b>Network:</b> private subnet/VPC, security group সংকীর্ণ, VPC endpoint/PrivateLink, public accessibility বন্ধ।</li>
+    <li><b>Encryption:</b> TLS বাধ্যতামূলক, at rest KMS (customer-managed key), encrypted snapshot/backup/replica।</li>
+    <li><b>Audit ও compliance:</b> CloudTrail/Audit log, GDPR/PCI/HIPAA, data residency (region)।</li>
+    <li><b>Secrets:</b> Secrets Manager + rotation।</li>
+    <li>Misconfiguration (public snapshot, 0.0.0.0/0) সবচেয়ে বড় বিপদ।</li>
+  </ul>
+
+  <div class="warn">
+    <p><b>Lock-in ও egress cost:</b> proprietary API (DynamoDB, Spanner, Cosmos) ও বিশেষ feature থেকে বেরোনো ব্যয়বহুল; বড় data cloud থেকে বের করতে egress ফি। PostgreSQL/MySQL-compatible managed সার্ভিস lock-in কমায় (কিন্তু Aurora-র নিজস্ব সুবিধা ব্যবহার করলে আবার বাঁধা)। "Cloud সস্তা" সবসময় সত্য নয় — steady, predictable বড় load-এ self-managed/reserved সস্তা হতে পারে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Oracle → PostgreSQL migration-এ কী কী ভাঙে? (PL/SQL, sequence, data type, empty-string=NULL)</li>
+    <li>Multi-cloud/portability কি বাস্তবসম্মত?</li>
+    <li>RDS বনাম EC2-তে নিজে PostgreSQL চালানো — trade-off?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q13 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Big Data: Traditional DB বনাম Big Data tech, RDBMS-এর সাথে integration, চ্যালেঞ্জ ও consistency</h2>
+  <div class="say">
+    <p><b>Big Data</b> বোঝায় এত বিপুল/দ্রুত/বৈচিত্র্যময় data যা এক মেশিনের traditional RDBMS-এ কার্যকরভাবে সামলানো যায় না — <b>5 V: Volume, Velocity, Variety, Veracity, Value</b>। সমাধান: <b>distributed storage ও compute</b> — HDFS/object store, Spark, Kafka, Hive/Presto, Parquet। RDBMS-এর সাথে সংযোগ: <b>batch</b> (Spark JDBC read, scheduled export), <b>stream/CDC</b> (Debezium → Kafka → lake)। Consistency: <b>idempotent processing, ACID table format (Delta/Iceberg), schema registry, lineage</b>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Traditional RDBMS</th><th>Big Data technologies</th></tr>
+    <tr><td>Scaling</td><td>Vertical (+ read replica)</td><td>Horizontal (commodity cluster)</td></tr>
+    <tr><td>Data</td><td>Structured</td><td>Structured + semi + unstructured</td></tr>
+    <tr><td>Schema</td><td>Schema-on-write</td><td>Schema-on-read (+ table format)</td></tr>
+    <tr><td>Processing</td><td>OLTP + সীমিত analytics, SQL</td><td>Batch (Spark/MapReduce), stream (Kafka/Flink), SQL-on-Hadoop (Hive/Trino)</td></tr>
+    <tr><td>Consistency</td><td>Strong ACID</td><td>Eventual / table-format ACID</td></tr>
+    <tr><td>Latency</td><td>ms</td><td>সেকেন্ড-মিনিট (batch), near-real-time (stream)</td></tr>
+    <tr><td>Storage</td><td>Local disk / SAN</td><td>HDFS, S3/GCS/ADLS, Parquet/ORC</td></tr>
+  </table></div>
+
+  <h3>প্রধান উপাদান</h3>
+  <ul>
+    <li><b>Hadoop:</b> HDFS (distributed file system) + MapReduce + YARN — এখন অনেকাংশে cloud object store + Spark দ্বারা প্রতিস্থাপিত।</li>
+    <li><b>Spark:</b> in-memory distributed processing (batch, SQL, streaming, ML); PySpark — Python engineer-দের জন্য প্রাসঙ্গিক।</li>
+    <li><b>Kafka:</b> distributed log/event streaming — ingestion backbone; <b>Flink</b> stream processing।</li>
+    <li><b>Hive/Presto(Trino)/Impala/Athena:</b> data lake-এর উপর SQL।</li>
+    <li><b>Delta Lake / Apache Iceberg / Hudi:</b> lake-এ ACID transaction, schema evolution, time travel, upsert।</li>
+    <li><b>Parquet/ORC:</b> columnar file format — compression ও column pruning।</li>
+  </ul>
+
+  <h3>RDBMS ↔ Big Data integration</h3>
+  <div class="tablewrap"><table>
+    <tr><th>পদ্ধতি</th><th>কীভাবে</th><th>নোট</th></tr>
+    <tr><td><b>Spark JDBC</b></td><td><code>spark.read.jdbc(url, table, column=..., lowerBound, upperBound, numPartitions)</code> — parallel partitioned read</td><td>Read replica থেকে পড়ুন; partition column index-যুক্ত numeric/date; primary-তে ভারী scan নয়</td></tr>
+    <tr><td><b>Sqoop</b></td><td>RDBMS ↔ HDFS bulk transfer (MapReduce-ভিত্তিক)</td><td>Apache Sqoop ২০২১-এ retire (Attic) — আধুনিক বিকল্প Spark JDBC, Airbyte, Fivetran</td></tr>
+    <tr><td><b>CDC (Debezium)</b></td><td>DB-র WAL/binlog পড়ে প্রতিটি row-পরিবর্তন Kafka event হিসেবে → lake/warehouse/search</td><td>কম intrusive, real-time, delete-ও ধরে; initial snapshot + ongoing</td></tr>
+    <tr><td><b>Kafka Connect JDBC</b></td><td>Polling-ভিত্তিক (timestamp/incrementing column)</td><td>Delete ধরে না, source-এ query চাপ</td></tr>
+    <tr><td><b>Batch export</b></td><td><code>COPY … TO</code> Parquet/CSV → object store</td><td>সহজ, দৈনিক</td></tr>
+  </table></div>
+
+<pre><code class="language-python"># PySpark: RDBMS থেকে parallel read → Parquet (Delta/Iceberg-এ লিখলে ACID)
+df = (spark.read.format("jdbc")
+      .option("url", "jdbc:postgresql://replica.internal/shop")
+      .option("dbtable", "public.orders")
+      .option("user", user).option("password", pw)
+      .option("partitionColumn", "id").option("lowerBound", 1).option("upperBound", 50_000_000)
+      .option("numPartitions", 16)             # ১৬টি সমান্তরাল query
+      .load())
+(df.where("status = 'paid'").write.mode("overwrite")
+   .partitionBy("created_date").format("parquet").save("s3://lake/silver/orders/"))</code></pre>
+
+  <h3>চ্যালেঞ্জ</h3>
+  <ul>
+    <li><b>Volume/cost:</b> storage ও compute খরচ, small files সমস্যা, data skew।</li>
+    <li><b>Data quality ও schema evolution:</b> source schema বদলালে pipeline ভাঙে; schema registry, data contract।</li>
+    <li><b>Velocity:</b> ordering, late/out-of-order event, backpressure।</li>
+    <li><b>Governance/security:</b> PII, access control, lineage, catalog, GDPR delete (immutable parquet-এ মোছা কঠিন → Delta/Iceberg delete)।</li>
+    <li><b>Operational জটিলতা:</b> cluster ব্যবস্থাপনা, tooling-এর বহুত্ব, skill gap।</li>
+  </ul>
+
+  <h3>Consistency ও reliability নিশ্চিত করা</h3>
+  <ul>
+    <li><b>Delivery semantics:</b> at-most-once (হারাতে পারে), at-least-once (duplicate সম্ভব), exactly-once (Kafka transactions + idempotent producer, Flink checkpoint — end-to-end কঠিন; বাস্তবে <b>at-least-once + idempotent sink</b> = effectively-once)।</li>
+    <li><b>Idempotent write:</b> upsert key, deterministic ID, partition overwrite।</li>
+    <li><b>ACID table format</b> (Delta/Iceberg): atomic commit, snapshot isolation, rollback/time travel — অর্ধেক-লেখা file দৃশ্যমান হয় না।</li>
+    <li><b>Schema evolution:</b> backward/forward compatible (Avro + Schema Registry), expand-contract।</li>
+    <li><b>Reconciliation:</b> source বনাম target count/checksum; data quality gate।</li>
+    <li><b>Lineage ও replay:</b> raw immutable রাখা → bug পরে reprocess; checkpoint ও watermark।</li>
+    <li><b>Monitoring:</b> lag (consumer lag), freshness, DLQ (dead letter queue)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Exactly-once delivery" আক্ষরিক অর্থে নেটওয়ার্কে সম্ভব নয় — যা পাওয়া যায় তা exactly-once <i>processing/effect</i> (idempotency/transaction দিয়ে)। আর "Big Data মানে Hadoop" — ২০২০-র পরে বেশির ভাগ নতুন প্রকল্প object store + Spark/Trino + Iceberg/Delta + Kafka; Hadoop cluster নিজে চালানো কমে গেছে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Batch বনাম stream processing কখন কোনটা? Lambda বনাম Kappa architecture?</li>
+    <li>Data skew কী ও কীভাবে ঠিক করেন? (salting, broadcast join)</li>
+    <li>OLTP DB-কে analytics-এ ব্যবহার না করে কীভাবে অনুলিপি করবেন? (CDC → warehouse)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q14 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Production database-এর সমস্যা কীভাবে debug করবেন? (Systematic troubleshooting)</h2>
+  <div class="say">
+    <p>অনুমান নয় — <b>symptom → hypothesis → measure</b>। প্রথমে প্রশ্ন: <i>কী ধীর/ব্যর্থ? কখন শুরু? কী বদলেছে (deploy, data, traffic)? সব query না কিছু?</i> তারপর ক্রমে: <b>(১) resource</b> (CPU, memory, disk I/O, network) → <b>(২) connections</b> (pool শেষ?) → <b>(৩) locks/blocking</b> → <b>(৪) slow query ও plan</b> → <b>(৫) replication lag/ disk full</b> → <b>(৬) সাম্প্রতিক পরিবর্তন</b> (schema, index drop, version)।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart TD
+  S["Symptom:<br/>অ্যাপ ধীর / timeout / error"] --> A{"DB host-এ CPU, disk,<br/>memory সংকট?"}
+  A -->|"হ্যাঁ"| A1["ভারী query চিহ্নিত<br/>(pg_stat_statements), I/O, swap, cache hit"]
+  A -->|"না"| B{"Connections সীমার কাছে?<br/>idle in transaction?"}
+  B -->|"হ্যাঁ"| B1["Pool সেটিং, leak, PgBouncer,<br/>long transaction kill"]
+  B -->|"না"| C{"Lock wait / blocking?"}
+  C -->|"হ্যাঁ"| C1["blocker খুঁজুন (pg_locks),<br/>deadlock log, ছোট txn"]
+  C -->|"না"| D{"নির্দিষ্ট query ধীর?"}
+  D -->|"হ্যাঁ"| D1["EXPLAIN ANALYZE, index,<br/>stats, plan regression"]
+  D -->|"না"| E{"Disk full / replication lag /<br/>autovacuum bloat?"}
+  E --> E1["df, WAL, replication slot,<br/>vacuum, সাম্প্রতিক deploy/schema change"]
+  </pre>
+
+<pre><code class="language-sql">-- PostgreSQL দ্রুত triage কোয়েরি
+-- ১) এখন কী চলছে ও কে কত সময় ধরে
+SELECT pid, state, wait_event_type, wait_event, now()-query_start AS runtime, left(query,70) q
+FROM pg_stat_activity WHERE state &lt;&gt; 'idle' ORDER BY runtime DESC;
+
+-- ২) কে কাকে block করছে
+SELECT blocked.pid AS blocked_pid, blocking.pid AS blocking_pid, left(blocked.query,50) AS blocked_q, left(blocking.query,50) AS blocking_q
+FROM pg_stat_activity blocked
+JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid));
+
+-- ৩) connection সংখ্যা
+SELECT count(*) AS conns, (SELECT setting::int FROM pg_settings WHERE name='max_connections') AS max FROM pg_stat_activity;
+
+-- ৪) top query (pg_stat_statements)   ৫) cache hit ratio, ৬) table bloat / dead tuples
+SELECT relname, n_dead_tup, last_autovacuum FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 5;
+-- জরুরি: দীর্ঘ query বন্ধ → SELECT pg_cancel_backend(pid);  কঠোরভাবে → pg_terminate_backend(pid);</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>লক্ষণ</th><th>সম্ভাব্য কারণ</th><th>পরীক্ষা</th></tr>
+    <tr><td>হঠাৎ সব ধীর</td><td>নতুন deploy-এ N+1/missing index, plan regression, cache ঠান্ডা, বড় batch job</td><td>সাম্প্রতিক deploy, top query, EXPLAIN</td></tr>
+    <tr><td>"too many connections"</td><td>Pool leak, connection storm, idle in transaction</td><td><code>pg_stat_activity</code>, pool metric, PgBouncer</td></tr>
+    <tr><td>Timeout কিন্তু CPU কম</td><td>Lock wait, I/O wait, network</td><td>Wait event, <code>pg_locks</code>, disk latency</td></tr>
+    <tr><td>Disk দ্রুত ভরছে</td><td>WAL জমা (নিষ্ক্রিয় replication slot/archive ব্যর্থ), bloat, বড় temp file, log</td><td><code>pg_replication_slots</code>, <code>du</code>, archive status</td></tr>
+    <tr><td>Replica পিছিয়ে</td><td>ভারী write/বড় transaction, replica-য় long query, network</td><td><code>pg_stat_replication</code></td></tr>
+    <tr><td>নির্দিষ্ট query হঠাৎ ধীর</td><td>Stats পুরনো, parameter sniffing/generic plan, data skew</td><td><code>EXPLAIN</code>, <code>ANALYZE</code></td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p>Incident-এ আগে <b>stop the bleeding</b> (rollback deploy, ভারী query kill, traffic সীমিত, read-only mode), পরে root cause। সব পদক্ষেপ লিখে রাখুন (timeline); পরে blameless post-mortem ও alert/guardrail যোগ করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>"Idle in transaction" session কেন ক্ষতিকর? (lock ধরে + vacuum আটকায়)</li>
+    <li>Query হঠাৎ ধীর হলে কীভাবে বুঝবেন plan বদলেছে? (<code>auto_explain</code>, Query Store, আগের plan সংরক্ষণ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q15 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>View বনাম Materialized View; Database বনাম Data Lake</h2>
+  <div class="say">
+    <p><b>View</b> হলো সংরক্ষিত query — data সংরক্ষণ করে না; প্রতিবার query-র সময় চলে (সবসময় সর্বশেষ data)। <b>Materialized view</b> query-র <i>ফলাফল ভৌতিকভাবে সংরক্ষণ</i> করে — পড়া দ্রুত (index-যোগ্য), কিন্তু <b>stale হতে পারে</b> এবং refresh করতে হয়। View = সুবিধা/নিরাপত্তা/abstraction; matview = performance (ভারী aggregate)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>View</th><th>Materialized View</th></tr>
+    <tr><td>Data সংরক্ষণ</td><td>না</td><td>হ্যাঁ (disk)</td></tr>
+    <tr><td>Freshness</td><td>সবসময় current</td><td>Refresh পর্যন্ত stale</td></tr>
+    <tr><td>Read speed</td><td>underlying query-র সমান</td><td>দ্রুত (precomputed + index)</td></tr>
+    <tr><td>Write খরচ</td><td>নেই</td><td>Refresh-এর খরচ</td></tr>
+    <tr><td>Index</td><td>নিজে নয়</td><td>হ্যাঁ</td></tr>
+    <tr><td>সমর্থন</td><td>সব DB</td><td>PostgreSQL, Oracle, SQL Server (indexed view), Snowflake, BigQuery; <b>MySQL-এ নেই</b> (summary table + event/job দিয়ে অনুকরণ); SQLite নেই</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run data-db="shop">-- সাধারণ VIEW: সবসময় সর্বশেষ
+CREATE VIEW v_customer_spend AS
+SELECT c.id, c.name, COALESCE(SUM(o.amount),0) AS spent
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'
+GROUP BY c.id;
+
+-- Materialized view-র অনুকরণ (SQLite-এ নেই): ফল table-এ সংরক্ষণ
+CREATE TABLE mv_customer_spend AS SELECT * FROM v_customer_spend;
+
+INSERT INTO orders VALUES (7, 4, 5000, 'paid', '2024-04-01');      -- নতুন order
+
+SELECT 'view (live)' AS src, * FROM v_customer_spend WHERE id = 4
+UNION ALL
+SELECT 'matview (stale)', * FROM mv_customer_spend WHERE id = 4;    -- refresh না করলে পুরনো (0)</code></pre>
+
+<pre><code class="language-sql">-- PostgreSQL
+CREATE MATERIALIZED VIEW mv_daily_sales AS
+  SELECT date_trunc('day', created_at) AS day, SUM(amount) AS total FROM orders GROUP BY 1;
+CREATE UNIQUE INDEX ON mv_daily_sales (day);                  -- CONCURRENTLY refresh-এর শর্ত
+REFRESH MATERIALIZED VIEW CONCURRENTLY mv_daily_sales;        -- read আটকায় না (কিন্তু ধীর, unique index লাগে)
+-- Refresh কৌশল: ম্যানুয়াল / scheduled (pg_cron, Airflow) / trigger-ভিত্তিক / incremental (pg_ivm extension, SQL Server indexed view স্বয়ংক্রিয়)</code></pre>
+
+  <h3>Database বনাম Data Lake</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Database (RDBMS)</th><th>Data Lake</th></tr>
+    <tr><td>Data</td><td>Structured, সংগঠিত, schema সহ</td><td>Raw: structured, JSON, log, image, video</td></tr>
+    <tr><td>Schema</td><td>Schema-on-write</td><td>Schema-on-read</td></tr>
+    <tr><td>Workload</td><td>Transactional (OLTP), নিয়ন্ত্রিত query</td><td>Analytics, ML, exploration; batch</td></tr>
+    <tr><td>Integrity</td><td>ACID, constraint</td><td>নেই (table format যোগ না করলে)</td></tr>
+    <tr><td>Cost</td><td>বেশি (compute-bound storage)</td><td>সস্তা object storage</td></tr>
+    <tr><td>Users</td><td>Application, analyst</td><td>Data scientist/engineer</td></tr>
+  </table></div>
+
+  <div class="follow"><ul>
+    <li>View-তে index কি দেওয়া যায়? (সাধারণ view-এ না; SQL Server indexed view / PG matview-তে হ্যাঁ)</li>
+    <li>Updatable view কী? (সরল single-table view-তে INSERT/UPDATE সম্ভব, <code>WITH CHECK OPTION</code>)</li>
+    <li>View security-র জন্য কীভাবে? (column/row সীমিত করে GRANT)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q16 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Production-এ schema change নিরাপদে কীভাবে করবেন? (Expand/Contract, Online DDL)</h2>
+  <div class="say">
+    <p>নীতি: <b>প্রতিটি migration পুরনো ও নতুন দুই application version-এর সাথেই সামঞ্জস্যপূর্ণ</b> হতে হবে (backward compatible) এবং <b>দীর্ঘ lock এড়াতে হবে</b>। পদ্ধতি: <b>Expand → Migrate (dual-write + backfill) → Contract</b> — যোগ করো, ধীরে সরাও, তারপর আগেরটি মোছো। কখনো এক deploy-তে "rename column + code বদল" নয়। সাথে online DDL tool, ছোট batch, <code>lock_timeout</code>, feature flag, rollback পরিকল্পনা।</p>
+  </div>
+
+  <div class="widget" id="ecw">
+    <p><b>Expand/Contract Stepper:</b> <code>users.full_name</code> কে <code>users.name</code>-এ rename করার নিরাপদ পথ। প্রতিটি ধাপে DB-র column, চলমান app version ও rollback-সুরক্ষা দেখুন।</p>
+    <div class="row"><button id="ecPrev">◀ আগের</button><button class="primary" id="ecNext">পরের ধাপ ▶</button><button id="ecReset">Reset</button><button id="ecBad">⚠ "সোজা rename" করলে কী হয়?</button><span class="pill b" id="ecStep">ধাপ ১</span></div>
+    <div class="stage" id="ecOut"></div>
+  </div>
+
+  <h3>Operation অনুযায়ী ঝুঁকি ও নিরাপদ পদ্ধতি</h3>
+  <div class="tablewrap"><table>
+    <tr><th>কাজ</th><th>বিপদ</th><th>নিরাপদ পদ্ধতি</th></tr>
+    <tr><td>Column যোগ</td><td>পুরনো DB-তে table rewrite ও lock</td><td>PostgreSQL 11+: constant <code>DEFAULT</code> সহ ADD COLUMN metadata-only; MySQL 8.0.12+ <code>ALGORITHM=INSTANT</code>। প্রথমে nullable, backfill, পরে <code>NOT NULL</code> (PG: <code>CHECK … NOT VALID</code> → <code>VALIDATE</code> → <code>SET NOT NULL</code>)</td></tr>
+    <tr><td>Index তৈরি</td><td>Write block</td><td><code>CREATE INDEX CONCURRENTLY</code> (PG), online DDL (MySQL), <code>ONLINE=ON</code> (SQL Server)</td></tr>
+    <tr><td>FK/constraint যোগ</td><td>পুরো table scan + lock</td><td>PG: <code>ADD CONSTRAINT … NOT VALID</code> তারপর <code>VALIDATE CONSTRAINT</code> (weaker lock)</td></tr>
+    <tr><td>Column type বদল</td><td>Table rewrite</td><td>নতুন column + dual write + backfill + সুইচ (expand/contract); কিছু widening বিনামূল্যে</td></tr>
+    <tr><td>Column/Table rename বা drop</td><td>পুরনো app ভেঙে যায়</td><td>আগে code থেকে ব্যবহার সরান, soak-এর পর drop; rename = নতুন + migrate + পুরনো drop</td></tr>
+    <tr><td>বড় table-এ ALTER (MySQL)</td><td>Replication lag, metadata lock</td><td><b>gh-ost</b> / <b>pt-online-schema-change</b> (shadow table + binlog sync + atomic rename)</td></tr>
+    <tr><td>Backfill (data পরিবর্তন)</td><td>বিশাল transaction, replication lag</td><td>ছোট batch (id range ধরে), sleep/throttle, resumable job, idempotent</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL নিরাপদ ধাপ — একটি migration-এ একটি কাজ
+SET lock_timeout = '3s';                                -- lock না পেলে ব্যর্থ হও, queue আটকে দিও না
+SET statement_timeout = '15min';
+ALTER TABLE users ADD COLUMN name text;                 -- (১) expand: nullable, দ্রুত
+-- (২) backfill, অ্যাপের বাইরে ছোট batch-এ:
+UPDATE users SET name = full_name WHERE id BETWEEN 1 AND 10000 AND name IS NULL;   -- লুপে চালান
+-- (৩) পরে সব row ভরলে constraint
+ALTER TABLE users ADD CONSTRAINT users_name_nn CHECK (name IS NOT NULL) NOT VALID;
+ALTER TABLE users VALIDATE CONSTRAINT users_name_nn;
+CREATE INDEX CONCURRENTLY idx_users_name ON users (name);
+-- (৪) contract: সব app version নতুন column ব্যবহার করার পর
+ALTER TABLE users DROP COLUMN full_name;</code></pre>
+
+  <h3>Django ও Alembic অনুশীলন</h3>
+<pre><code class="language-python"># Django
+# - একটি migration-এ schema + বড় data migration মেশাবেন না; RunPython আলাদা, batch করে, atomic=False প্রয়োজনে
+# - PostgreSQL concurrent index:
+from django.contrib.postgres.operations import AddIndexConcurrently
+class Migration(migrations.Migration):
+    atomic = False                                   # CONCURRENTLY transaction-এর ভেতরে চলে না
+    operations = [AddIndexConcurrently("user", models.Index(fields=["name"], name="idx_user_name"))]
+# - field rename ভয়ংকর: RenameField পুরনো কোডে ভাঙে → নতুন field + dual write + backfill
+# - deploy ক্রম: migration (expand) → নতুন code → backfill → পরের release-এ contract migration
+# - গার্ড: django-pg-zero-downtime-migrations / squawk (migration linter), CI-তে `makemigrations --check`
+
+# Alembic
+def upgrade():
+    op.add_column("users", sa.Column("name", sa.Text(), nullable=True))
+    with op.get_context().autocommit_block():        # CONCURRENTLY-র জন্য
+        op.create_index("idx_users_name", "users", ["name"], postgresql_concurrently=True)</code></pre>
+
+  <h3>সহায়ক অনুশীলন</h3>
+  <ul>
+    <li><b>Feature flag:</b> নতুন column পড়া/লেখা flag-এর পেছনে; ধীরে rollout, দ্রুত সুইচ-অফ।</li>
+    <li><b>Staging-এ বাস্তব আকারের data</b> দিয়ে migration সময় ও lock পরীক্ষা।</li>
+    <li><b>Rollback পরিকল্পনা:</b> expand ধাপগুলো সাধারণত নিরাপদে ফেরানো যায়; <b>contract (drop) অপরিবর্তনীয়</b> — তাই শেষে, backup নিয়ে, soak পরে। ডাউন-migration-এ ভরসা কম, আগে-থেকে-পরীক্ষিত forward-fix ভালো।</li>
+    <li><b>Replication/CDC প্রভাব:</b> DDL replica-য়ও যায়; lag মনিটর করুন।</li>
+    <li><b>Monitor:</b> migration চলাকালে lock wait, replication lag, error rate।</li>
+    <li>পুরো পুরনো/নতুন মিশ্র সংস্করণ কিছু সময় একসাথে চলে (rolling deploy) — তাই backward compatibility বাধ্যতামূলক।</li>
+  </ul>
+
+  <div class="trap">
+    <p><b>সবচেয়ে ক্লাসিক outage:</b> একটি long-running transaction থাকা অবস্থায় <code>ALTER TABLE</code> (ACCESS EXCLUSIVE) চালানো → ALTER অপেক্ষায় → তার পেছনে সব নতুন query লাইনে আটকে → সার্ভিস ডাউন। সমাধান: <code>lock_timeout</code> + retry, ট্র্যাফিক কম সময়ে, long transaction আগে খুঁজে মারা। আরও: "Down migration আছে তাই নিরাপদ" — data মুছে গেলে down-এ ফিরবে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>gh-ost বনাম pt-online-schema-change-এর পার্থক্য? (gh-ost binlog পড়ে, trigger নয়; pt-osc trigger-ভিত্তিক)</li>
+    <li>Blue-green deployment-এ database কীভাবে? (shared DB + backward-compatible schema, বা replication ও সুইচ)</li>
+    <li>Table partitioning সংক্রান্ত migration — <a href="db-nosql-distributed.html">Partitioning</a></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q17 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Data Redundancy, Data Integrity ও Cursor — সংক্ষেপে</h2>
+  <div class="say">
+    <p><b>Data redundancy</b> = একই তথ্য একাধিক জায়গায় পুনরাবৃত্তি — অযাচিত হলে storage অপচয় ও inconsistency (update anomaly); কাম্য হলে (replica, denormalized summary, backup) নিয়ন্ত্রিত। সমাধান: normalization (<a href="db-design.html">Design পেজ</a>)। <b>Data integrity</b> = data-র সঠিকতা ও সামঞ্জস্য: <i>entity</i> (PK, NOT NULL), <i>referential</i> (FK), <i>domain</i> (type, CHECK, DEFAULT), <i>user-defined/business</i> (trigger, app logic)। <b>Cursor</b> = result set-কে row-by-row process করার database object।</p>
+  </div>
+
+  <ul>
+    <li><b>Integrity ধরন:</b> Entity (প্রতি row unique ও identifiable), Referential (FK valid), Domain (মান বৈধ সীমায়), Business rule (যেমন "order total ≥ 0")। বিস্তারিত: <a href="db-design.html">Constraints</a> ও <a href="db-fundamentals.html">Fundamentals</a>।</li>
+    <li><b>Cursor:</b> declare → open → fetch (লুপে) → close। সুবিধা: জটিল row-by-row logic। অসুবিধা: <b>ধীর</b> (set-based-এর তুলনায় বহুগুণ), বেশি memory/lock। নিয়ম: প্রথমে set-based SQL (window function, CTE, <code>UPDATE … FROM</code>) — cursor শেষ অবলম্বন।</li>
+    <li><b>Python-এ cursor:</b> DB-API <code>cursor.execute()</code> ও <code>fetchmany()</code>; বড় result-এ <b>server-side (named) cursor</b> (psycopg: <code>conn.cursor(name="c")</code>) — সব row একসাথে client memory-তে নয়; Django <code>.iterator(chunk_size=2000)</code>।</li>
+  </ul>
+
+<pre><code class="language-sql">-- PL/pgSQL cursor (সাধারণত এড়ান — set-based ভালো)
+DO $$
+DECLARE r RECORD; cur CURSOR FOR SELECT id, balance FROM accounts WHERE balance &lt; 0;
+BEGIN
+  OPEN cur;
+  LOOP
+    FETCH cur INTO r; EXIT WHEN NOT FOUND;
+    RAISE NOTICE 'overdrawn: % (%)', r.id, r.balance;
+  END LOOP;
+  CLOSE cur;
+END $$;
+-- set-based সমতুল্য:  SELECT id, balance FROM accounts WHERE balance &lt; 0;</code></pre>
+
+<pre><code class="language-python"># বড় table পড়া — server-side cursor (psycopg 3)
+with conn.cursor(name="export_cur") as cur:       # named = server-side
+    cur.itersize = 5000
+    cur.execute("SELECT * FROM events WHERE created_at &gt;= %s", (since,))
+    for row in cur:                               # ৫০০০ করে batch আনে
+        process(row)
+# Django: for obj in Event.objects.filter(...).iterator(chunk_size=5000): ...</code></pre>
+
+  <div class="follow"><ul>
+    <li>Cursor কেন ধীর? (row-by-row context switch, optimizer set-based সুযোগ হারায়)</li>
+    <li>Data redundancy সবসময় খারাপ? (না — replica, denormalization সচেতনভাবে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ QUIZ ============ -->
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) Python code: <code>cur.execute(f"SELECT * FROM users WHERE email = '{email}'")</code>। সবচেয়ে সঠিক সমাধান কোনটি?</p>
+  <ul>
+    <li>email থেকে <code>'</code> চিহ্ন মুছে ফেলা</li>
+    <li data-correct><code>cur.execute("SELECT * FROM users WHERE email = %s", (email,))</code> — parameterized query</li>
+    <li>WAF চালু করা</li>
+    <li>email-কে base64 করা</li>
+  </ul>
+  <div class="explain">Parameter binding-এ SQL কাঠামো ও value আলাদা যায়, তাই input code হতে পারে না। Filter/WAF অতিরিক্ত স্তর, মূল সমাধান নয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) প্রতি রাতে primary DB-র একটি async replica আছে। সকালে কেউ ভুল করে <code>DELETE FROM orders</code> (WHERE ছাড়া) চালাল। Replica কি সাহায্য করবে?</p>
+  <ul>
+    <li>হ্যাঁ, replica-তে data আছে</li>
+    <li data-correct>না — delete replica-তেও প্রতিলিপি হয়েছে; PITR/backup লাগবে (replication ≠ backup)</li>
+    <li>হ্যাঁ, replica স্বয়ংক্রিয়ভাবে rollback করে</li>
+    <li>না, কিন্তু restart দিলেই data ফিরবে</li>
+  </ul>
+  <div class="explain">Replica logical ভুলও হুবহু প্রয়োগ করে। PITR-এ ভুলের ঠিক আগের সময়ে ফেরা যায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) RPO = ৫ মিনিট এবং RTO = ৩০ মিনিট লক্ষ্য। শুধু রাতে একবার <code>pg_dump</code> যথেষ্ট কি?</p>
+  <ul>
+    <li>হ্যাঁ, যথেষ্ট</li>
+    <li data-correct>না — RPO ২৪ ঘণ্টার কাছাকাছি, আর বড় DB-তে logical restore RTO ছাড়াবে; WAL archive (PITR) + replica দরকার</li>
+    <li>হ্যাঁ, যদি compression চালু থাকে</li>
+    <li>শুধু snapshot নিলেই RPO=০</li>
+  </ul>
+  <div class="explain">RPO = backup-এর মধ্যবর্তী ফাঁক (এখানে ২৪ ঘণ্টা)। RPO কমাতে continuous log archive বা synchronous replication।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) Production-এ ৫ কোটি row-এর <code>users</code> table-এর <code>full_name</code> কে <code>name</code> করতে চান, zero downtime-এ। সঠিক পদ্ধতি?</p>
+  <ul>
+    <li><code>ALTER TABLE users RENAME COLUMN full_name TO name</code> ও একই সঙ্গে code deploy</li>
+    <li data-correct>নতুন nullable column যোগ → dual write → batch backfill → read সুইচ → write বন্ধ → পরে পুরনো column drop (expand/contract)</li>
+    <li>Table drop করে নতুন বানানো</li>
+    <li>রাতে সার্ভার বন্ধ রাখা</li>
+  </ul>
+  <div class="explain">Rolling deploy-এ পুরনো ও নতুন code একসাথে চলে; rename পুরনো code ভেঙে দেয়। Expand/contract সবসময় backward-compatible।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) SCD Type 2-এ একজন customer-এর শহর বদলালে কী হয়?</p>
+  <ul>
+    <li>পুরনো row overwrite হয়</li>
+    <li data-correct>পুরনো row বন্ধ (valid_to, is_current=0) হয় ও নতুন শহরসহ নতুন row (নতুন surrogate key) বসে — ইতিহাস অক্ষত</li>
+    <li>শুধু নতুন column-এ আগের শহর রাখা হয়</li>
+    <li>Table মুছে আবার তৈরি হয়</li>
+  </ul>
+  <div class="explain">Type 1 = overwrite, Type 2 = নতুন row (পূর্ণ ইতিহাস), Type 3 = আগের মান আলাদা column-এ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) Multi-tenant app-এ developer একটি query-তে <code>WHERE tenant_id = ?</code> ভুলে গেছে। কোন DB-স্তরের ব্যবস্থা এই leak ঠেকায়?</p>
+  <ul>
+    <li>Index যোগ</li>
+    <li data-correct>PostgreSQL Row-Level Security policy (<code>USING (tenant_id = current_setting(...))</code>)</li>
+    <li>Isolation level SERIALIZABLE</li>
+    <li>VACUUM FULL</li>
+  </ul>
+  <div class="explain">RLS DB নিজে row filter enforce করে। পুল-সংযোগে <code>SET LOCAL</code> ব্যবহার করুন, session-scope নয়।</div>
+</div>
+
+<!-- ============ FLASHCARDS ============ -->
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Procedure বনাম Function?</div><div class="b">Procedure: CALL, transaction control, side effect। Function: মান ফেরত, SELECT-এর ভেতরে, সাধারণত pure।</div></div>
+  <div class="fcard"><div class="f">Trigger কখন নয়?</div><div class="b">জটিল business workflow, বাইরের call, bulk load, যা constraint দিয়ে হয়। অদৃশ্য ও debug-কঠিন।</div></div>
+  <div class="fcard"><div class="f">SQL injection ঠেকানো?</div><div class="b">Parameterized query (code/data আলাদা) + least privilege + allowlist (identifier) + error লুকানো।</div></div>
+  <div class="fcard"><div class="f">Password কীভাবে রাখবেন?</div><div class="b">Encrypt নয়, hash: argon2id/bcrypt, salt সহ, ধীর। MD5/SHA-1 নয়।</div></div>
+  <div class="fcard"><div class="f">TDE কী রক্ষা করে?</div><div class="b">Disk/backup চুরি। চালু DB-তে SQL access বা injection থেকে নয়।</div></div>
+  <div class="fcard"><div class="f">RPO বনাম RTO?</div><div class="b">RPO = কতক্ষণের data হারানো সহনীয়। RTO = কতক্ষণে আবার চালু।</div></div>
+  <div class="fcard"><div class="f">3-2-1 rule?</div><div class="b">৩ কপি, ২ মাধ্যম, ১ offsite (আধুনিক: +১ immutable, ০ error verified)।</div></div>
+  <div class="fcard"><div class="f">PITR উপাদান?</div><div class="b">Base backup + অবিচ্ছিন্ন WAL/binlog archive; restore + replay → target সময়ে থামো।</div></div>
+  <div class="fcard"><div class="f">Replication ≠ ?</div><div class="b">Backup — ভুল DELETE/DROP/ransomware প্রতিলিপি হয়।</div></div>
+  <div class="fcard"><div class="f">ETL বনাম ELT?</div><div class="b">ETL: বাইরে transform তারপর load। ELT: raw load তারপর warehouse-এর ভেতরে transform।</div></div>
+  <div class="fcard"><div class="f">Idempotent load?</div><div class="b">একই batch বারবার চালালেও একই ফল — MERGE/UPSERT, partition overwrite।</div></div>
+  <div class="fcard"><div class="f">Star vs Snowflake?</div><div class="b">Star: denormalized dimension, কম join। Snowflake: normalized dimension, বেশি join।</div></div>
+  <div class="fcard"><div class="f">SCD 1/2/3?</div><div class="b">1: overwrite। 2: নতুন row (ইতিহাস)। 3: আগের মান আলাদা column।</div></div>
+  <div class="fcard"><div class="f">Expand/Contract?</div><div class="b">Backward-compatible: নতুন যোগ → dual write + backfill → সুইচ → পুরনো মোছা।</div></div>
+  <div class="fcard"><div class="f">View বনাম Matview?</div><div class="b">View: সংরক্ষিত query, সবসময় তাজা। Matview: ফল সংরক্ষিত, দ্রুত কিন্তু refresh লাগে।</div></div>
+  <div class="fcard"><div class="f">Exactly-once?</div><div class="b">বাস্তবে at-least-once + idempotent sink = effectively-once।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Stored procedure: precompiled, transaction control, round-trip কম — কিন্তু version control/test/portability কঠিন; trigger: audit ও integrity-র জন্য, workflow-র জন্য নয়।</li>
+  <li>Error handling: TRY/CATCH+THROW (SQL Server), EXCEPTION block (PG, subtransaction খরচ), HANDLER+RESIGNAL (MySQL); কখনো <code>WHEN OTHERS THEN NULL</code> নয়।</li>
+  <li>Security স্তর: auth → least-privilege RBAC → network isolation → TLS+at-rest encryption → parameterized query → audit → secrets/patching।</li>
+  <li>SQL injection = code/data মিশ্রণ; fix = parameter binding; identifier = allowlist; ORM raw/extra সতর্ক।</li>
+  <li>Password = salted slow hash (argon2/bcrypt); PII: minimize, mask, tokenize, encrypt, audit, retention।</li>
+  <li>Backup: full/incr/diff; logical vs physical vs snapshot; PITR = base + WAL; RPO/RTO থেকে design; 3-2-1; restore drill; replication ≠ backup।</li>
+  <li>ETL: staging → transform → quality gate → load; incremental (watermark/CDC), idempotent; ELT আধুনিক।</li>
+  <li>DW: star schema (fact + dimension), grain, surrogate key, SCD 1/2/3; lake vs warehouse vs lakehouse।</li>
+  <li>Cloud: managed সুবিধা বনাম lock-in/egress/খরচ; migration = assess → convert → load + CDC → validate → cutover + rollback; shared responsibility।</li>
+  <li>Big Data: 5V; Spark/Kafka/Parquet/Delta-Iceberg; RDBMS integration via Spark JDBC (replica) / Debezium CDC; Sqoop retired; exactly-once = idempotency।</li>
+  <li>Debug: symptom → resource → connections → locks → slow query/plan → replication/disk → recent change; আগে stop the bleeding।</li>
+  <li>Schema change: expand/contract, <code>lock_timeout</code>, CONCURRENTLY, NOT VALID→VALIDATE, gh-ost/pt-osc, batch backfill, feature flag; drop সবশেষ।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+  /* ============ SQL injection playground ============ */
+  var USERS=[{id:1,username:"admin",password:"s3cret",role:"admin"},{id:2,username:"anika",password:"pass1",role:"user"},{id:3,username:"bashir",password:"pw2",role:"user"}];
+  function tokenize(s){
+    var t=[], i=0, n=s.length;
+    while(i<n){
+      var c=s.charAt(i);
+      if(/\s/.test(c)){i++;continue;}
+      if(c==="-"&&s.charAt(i+1)==="-"){break;}                       // comment: বাকি সব বাদ
+      if(c==="'"){ var j=i+1, str=""; for(;;){ if(j>=n) throw new Error("unterminated quoted string"); if(s.charAt(j)==="'"){ if(s.charAt(j+1)==="'"){str+="'";j+=2;continue;} break; } str+=s.charAt(j++); } t.push({k:"str",v:str}); i=j+1; continue; }
+      if(/[0-9]/.test(c)){ var m=/^[0-9]+(\.[0-9]+)?/.exec(s.slice(i)); t.push({k:"num",v:parseFloat(m[0])}); i+=m[0].length; continue; }
+      if(/[A-Za-z_]/.test(c)){ var m2=/^[A-Za-z_][A-Za-z_0-9]*/.exec(s.slice(i)); var w=m2[0], u=w.toUpperCase(); t.push((u==="AND"||u==="OR")?{k:u}:{k:"id",v:w}); i+=w.length; continue; }
+      if(c==="="){t.push({k:"="});i++;continue;}
+      if(c==="<"&&s.charAt(i+1)===">"){t.push({k:"<>"});i+=2;continue;}
+      if(c==="!"&&s.charAt(i+1)==="="){t.push({k:"<>"});i+=2;continue;}
+      if(c===";"){t.push({k:";",rest:s.slice(i+1)});break;}
+      throw new Error("syntax error near '"+c+"'");
+    }
+    return t;
+  }
+  function evalWhere(tokens,row){
+    var p=0;
+    function val(){var t=tokens[p++]; if(!t) throw new Error("syntax error: অসম্পূর্ণ expression"); if(t.k==="str"||t.k==="num") return t.v; if(t.k==="id"){ if(!(t.v in row)) throw new Error("no such column: "+t.v); return row[t.v]; } throw new Error("syntax error near "+t.k);}
+    function cmp(){var a=val(); var o=tokens[p]; if(o&&(o.k==="="||o.k==="<>")){p++; var b=val(); var eq=(String(a)===String(b)); return o.k==="="?eq:!eq;} return !!a;}
+    function and(){var r=cmp(); while(tokens[p]&&tokens[p].k==="AND"){p++; var x=cmp(); r=r&&x;} return r;}
+    function or(){var r=and(); while(tokens[p]&&tokens[p].k==="OR"){p++; var x=and(); r=r||x;} return r;}
+    var res=or(); if(p<tokens.length&&tokens[p].k!==";") throw new Error("syntax error near "+tokens[p].k); return res;
+  }
+  function runVuln(where){
+    try{
+      var tk=tokenize(where), semi=null;
+      if(tk.length&&tk[tk.length-1].k===";"){semi=tk.pop();}
+      var rows=USERS.filter(function(r){return evalWhere(tk,r);});
+      return {rows:rows,stacked:semi?semi.rest.replace(/--.*$/,"").trim():""};
+    }catch(e){return {err:e.message};}
+  }
+  function fmtRows(r){ if(r.err) return '<span class="pill r">DB error</span> '+esc(r.err); var h=r.rows.length?'<span class="pill r">'+r.rows.length+' row ফেরত</span> '+r.rows.map(function(x){return esc(x.username)+" ("+esc(x.role)+")";}).join(", "):'<span class="pill g">0 row</span>'; if(r.stacked) h+='<br><span class="pill r">⚠ দ্বিতীয় statement</span> <code>'+esc(r.stacked)+'</code> — driver multi-statement অনুমতি দিলে এটিও চলত!'; return h; }
+  function si(){
+    var sc=$("siSc").value, u=$("siU").value, p=$("siP").value, vq, sq, vres, sres;
+    $("siFields").children[1].style.display = sc==="login"?"":"none";
+    if(sc==="login"){
+      var w="username = '"+u+"' AND password = '"+p+"'";
+      vq="SELECT id, username, role FROM users WHERE "+w; vres=runVuln(w);
+      sq="SELECT id, username, role FROM users WHERE username = ? AND password = ?";
+      var sr=USERS.filter(function(r){return r.username===u&&r.password===p;});
+      sres={rows:sr}; var params="params = ["+JSON.stringify(u)+", "+JSON.stringify(p)+"]";
+      $("siOut").innerHTML='<p><b>❌ String concat (vulnerable)</b></p><pre style="white-space:pre-wrap;margin:4px 0"><code>'+esc(vq)+'</code></pre><p>'+fmtRows(vres)+'</p>'+
+        '<p><b>✅ Parameterized</b></p><pre style="white-space:pre-wrap;margin:4px 0"><code>'+esc(sq)+'\n'+esc(params)+'</code></pre><p>'+fmtRows(sres)+' <span style="color:var(--ink-2)">— input পুরোটাই data; <code>'+"'"+'</code> কোনো বিশেষ অর্থ বহন করে না।</span></p>';
+    } else {
+      var w2="id = "+u;
+      vq="SELECT id, username, role FROM users WHERE "+w2; vres=runVuln(w2);
+      sq="SELECT id, username, role FROM users WHERE id = ?"; var num=Number(u);
+      sres={rows:(isNaN(num)||u.trim()==="")?[]:USERS.filter(function(r){return r.id===num;})};
+      $("siOut").innerHTML='<p><b>❌ String concat (numeric field, quote লাগেই না)</b></p><pre style="white-space:pre-wrap;margin:4px 0"><code>'+esc(vq)+'</code></pre><p>'+fmtRows(vres)+'</p>'+
+        '<p><b>✅ Parameterized</b></p><pre style="white-space:pre-wrap;margin:4px 0"><code>'+esc(sq)+'\nparams = ['+esc(JSON.stringify(u))+']  → driver type যাচাই/bind করে</code></pre><p>'+fmtRows(sres)+(isNaN(num)&&u.trim()!==""?' <span style="color:var(--ink-2)">(non-numeric → bind/convert error বা 0 row; code হিসেবে চলে না)</span>':'')+'</p>';
+    }
+  }
+  function setIn(sc,u,p){ $("siSc").value=sc; $("siU").value=u; $("siP").value=p; si(); }
+  $("siB1").onclick=function(){setIn("login","' OR '1'='1","' OR '1'='1");};
+  $("siB2").onclick=function(){setIn("login","admin'--","wrong");};
+  $("siB3").onclick=function(){setIn("login","' OR 1=1 --","x");};
+  $("siB4").onclick=function(){setIn("login","x'; DROP TABLE users; --","y");};
+  $("siB5").onclick=function(){setIn("id","1 OR 1=1","");};
+  $("siB6").onclick=function(){setIn("login","anika","pass1");};
+  $("siSc").onchange=function(){ if($("siSc").value==="id"){$("siU").value="2";} else {$("siU").value="anika";$("siP").value="pass1";} si(); };
+  ["siU","siP"].forEach(function(id){$(id).addEventListener("input",si);});
+  si();
+
+  /* ============ RPO / RTO calculator ============ */
+  function rp(){
+    var s=$("rpS").value, size=Math.max(1,parseFloat($("rpSize").value)||1), spd=Math.max(0.1,parseFloat($("rpSpd").value)||0.1), h=parseFloat($("rpH").value)||0, a=Math.max(1,parseFloat($("rpA").value)||1);
+    $("rpHL").textContent=h;
+    var detect=15, restore=size/spd, rpoMin, rtoMin, note;
+    if(s==="full"){ rpoMin=h*60; rtoMin=detect+restore; note="শেষ backup থেকে ব্যর্থতা পর্যন্ত সব data হারায়। Restore পুরো DB আবার লোড।"; }
+    else if(s==="pitr"){ rpoMin=a; var replay=(h*60)/20; rtoMin=detect+restore+replay; note="Base restore + WAL replay (শেষ backup থেকে "+h+" ঘণ্টার log)। Logical ভুল (DROP/DELETE)-এও কাজ করে — replica করে না।"; }
+    else if(s==="async"){ rpoMin=0.1; rtoMin=3; note="Replica ইতিমধ্যে প্রায় তাজা — RPO = replication lag (~সেকেন্ড)। কিন্তু logical ভুল/corruption/ransomware-এ সাহায্য করে না; আলাদা PITR লাগবে।"; }
+    else { rpoMin=0; rtoMin=3; note="Sync replica: RPO=0, কিন্তু write latency বাড়ে এবং replica ডাউনে availability ঝুঁকি। Logical ভুলে তবুও backup/PITR দরকার।"; }
+    function fmt(m){ if(m<1) return Math.round(m*60)+" সেকেন্ড"; if(m<120) return Math.round(m)+" মিনিট"; return (m/60).toFixed(1)+" ঘণ্টা"; }
+    var maxm=Math.max(rpoMin,rtoMin,1), w1=Math.max(2,(rpoMin/maxm)*100), w2=Math.max(2,(rtoMin/maxm)*100);
+    $("rpOut").innerHTML='<p><span class="pill r">RPO ≈ '+fmt(rpoMin)+'</span> <span class="pill y">RTO ≈ '+fmt(rtoMin)+'</span></p>'+
+      '<div style="margin:6px 0"><div style="font:600 12.5px var(--mono)">ডেটা হারানোর জানালা (RPO)</div><div style="height:12px;border-radius:6px;background:var(--surface-2)"><div style="height:12px;border-radius:6px;width:'+w1.toFixed(1)+'%;background:var(--bad)"></div></div></div>'+
+      '<div style="margin:6px 0"><div style="font:600 12.5px var(--mono)">ডাউনটাইম (RTO)</div><div style="height:12px;border-radius:6px;background:var(--surface-2)"><div style="height:12px;border-radius:6px;width:'+w2.toFixed(1)+'%;background:var(--warn)"></div></div></div>'+
+      '<p style="font-size:14.5px">'+esc(note)+'</p><p style="font-size:13.5px;color:var(--ink-2)">অনুমান: detect+decision '+detect+' মিনিট; restore = '+size+' GB ÷ '+spd+' GB/min = '+Math.round(restore)+' মিনিট।</p>';
+  }
+  ["rpS","rpSize","rpSpd","rpH","rpA"].forEach(function(id){$(id).addEventListener("input",rp);$(id).addEventListener("change",rp);});
+  rp();
+
+  /* ============ Expand / Contract stepper ============ */
+  var EC=[
+    {t:"০. শুরু",cols:["id","full_name"],app:"v1: পড়ে/লেখে full_name",sql:"-- কিছুই বদলায়নি",safe:"—",note:"লক্ষ্য: full_name → name, downtime ছাড়া।"},
+    {t:"১. Expand — নতুন column যোগ",cols:["id","full_name","name (NULL)"],app:"v1 (পুরনো) চলছে — নতুন column সম্পর্কে অজ্ঞ",sql:"ALTER TABLE users ADD COLUMN name text;   -- nullable, metadata-only (দ্রুত)",safe:"✅ rollback নিরাপদ — column ফেলে দিলেই হয়",note:"Backward compatible: পুরনো app কিছুই টের পায় না। lock_timeout দিন।"},
+    {t:"২. Dual write — নতুন app deploy",cols:["id","full_name","name (আংশিক)"],app:"v2: দুই column-এই লেখে; পড়ে full_name থেকে",sql:"-- application code: user.full_name = x; user.name = x",safe:"✅ rollback নিরাপদ (v1-এ ফিরলেও full_name ঠিক আছে)",note:"নতুন row-তে দুটোই ভরে। পুরনো row-তে name এখনও NULL।"},
+    {t:"৩. Backfill — পুরনো row ভরা",cols:["id","full_name","name ✔ সব row"],app:"v2 চলছে; আলাদা job ব্যাকগ্রাউন্ডে",sql:"UPDATE users SET name = full_name WHERE id BETWEEN :a AND :b AND name IS NULL;  -- ছোট batch, sleep, resumable",safe:"✅ নিরাপদ, idempotent; throttle করুন (replication lag)",note:"বিশাল একক UPDATE নয় — batch। শেষে verify: SELECT count(*) WHERE name IS NULL।"},
+    {t:"৪. Read সুইচ",cols:["id","full_name","name ✔"],app:"v3: পড়ে name থেকে; তবুও দুই column-এ লেখে",sql:"-- feature flag দিয়ে read path name-এ; সমস্যা হলে flag বন্ধ",safe:"✅ flag দিয়ে তাৎক্ষণিক rollback",note:"কিছুদিন soak করুন; মেট্রিক/error দেখুন।"},
+    {t:"৫. পুরনো column-এ লেখা বন্ধ",cols:["id","full_name (অব্যবহৃত)","name ✔"],app:"v4: শুধু name ব্যবহার করে",sql:"-- code থেকে full_name-এর সব ব্যবহার সরান; ALTER TABLE ... ADD CONSTRAINT name_nn CHECK (name IS NOT NULL) NOT VALID; VALIDATE",safe:"⚠ rollback সম্ভব কিন্তু full_name পুরনো হয়ে যাচ্ছে",note:"নিশ্চিত হোন কোনো পুরনো consumer/report/job full_name পড়ছে না।"},
+    {t:"৬. Contract — পুরনো column মোছা",cols:["id","name ✔"],app:"v4 চলছে",sql:"ALTER TABLE users DROP COLUMN full_name;   -- backup নিয়ে, soak-এর পরে",safe:"❌ অপরিবর্তনীয় — তাই সবশেষে",note:"এখন migration সম্পূর্ণ। প্রতিটি ধাপ আলাদা deploy/migration।"}
+  ];
+  var ec=0;
+  function ecDraw(bad){
+    var s=EC[ec];
+    $("ecStep").textContent="ধাপ "+(ec+1)+"/"+EC.length;
+    if(bad){
+      $("ecOut").innerHTML='<p><span class="pill r">❌ সোজা RENAME</span></p><pre style="white-space:pre-wrap"><code>ALTER TABLE users RENAME COLUMN full_name TO name;   -- + একই সময়ে code deploy</code></pre><ul><li>Rolling deploy-এ কিছু সময় <b>পুরনো app (full_name চায়)</b> ও নতুন app একসাথে চলে → পুরনো instance-এ <code>column "full_name" does not exist</code> error।</li><li>Rollback করতেও আবার RENAME + code revert — সমন্বয় জটিল।</li><li>বড় table-এ কিছু DB-তে lock; replica/CDC/report/BI সবাই ভাঙতে পারে।</li></ul><p>👉 তাই "দুই সংস্করণ-সামঞ্জস্য" পথ: উপরের ধাপগুলো।</p>';
+      return;
+    }
+    $("ecOut").innerHTML='<p><b>'+esc(s.t)+'</b></p>'+
+      '<div class="row"><span><b>users table:</b></span>'+s.cols.map(function(c){return '<span class="pill b">'+esc(c)+'</span>';}).join(" ")+'</div>'+
+      '<p><b>চলমান app:</b> '+esc(s.app)+'</p><pre style="white-space:pre-wrap;margin:6px 0"><code>'+esc(s.sql)+'</code></pre>'+
+      '<p><b>Rollback:</b> '+esc(s.safe)+'</p><p style="color:var(--ink-2)">'+esc(s.note)+'</p>';
+  }
+  $("ecNext").onclick=function(){ if(ec<EC.length-1) ec++; ecDraw(); };
+  $("ecPrev").onclick=function(){ if(ec>0) ec--; ecDraw(); };
+  $("ecReset").onclick=function(){ ec=0; ecDraw(); };
+  $("ecBad").onclick=function(){ ecDraw(true); };
+  ecDraw();
+})();
+</script>
+</body>
+</html>

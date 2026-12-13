@@ -1,0 +1,1350 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Testing ও Debugging — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-testing">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Quality</span>
+  <h1>Testing ও Debugging (unittest, pytest, mock, pdb, logging)</h1>
+  <p class="lead">Senior interview-এ শুধু "pytest চালাই" যথেষ্ট নয়। প্রশ্ন আসে: কী test করবেন আর কী করবেন না? <code>patch</code> কোথায় করতে হয় এবং কেন ভুল জায়গায় করলে mock কাজ করে না? Over-mocking কী? Production-এ bug খুঁজতে logging কীভাবে সাজান? <code>propagate</code> ভুলে কেন log দুইবার আসে? এই পেজে test design থেকে debugging পর্যন্ত — runnable উদাহরণ সহ।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Logging Level Simulator + Patch Target Explainer + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Test pyramid — বেশিরভাগ test দ্রুত ও ছোট (unit), মাঝে কিছু integration, উপরে অল্প E2E। উল্টো পিরামিড (ice-cream cone) = ধীর, flaky, ব্যয়বহুল test suite।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TB
+  E2E["E2E / UI test<br/>কম সংখ্যক · ধীর · ভঙ্গুর · বেশি আস্থা"]
+  INT["Integration test<br/>(DB, queue, HTTP API, ORM)<br/>মাঝারি সংখ্যা"]
+  UNIT["Unit test<br/>অনেক · মিলিসেকেন্ড · isolated · নির্ভরযোগ্য"]
+  E2E --- INT
+  INT --- UNIT
+  style E2E fill:#fde8e8,stroke:#c0392b,color:#222
+  style INT fill:#fff4d6,stroke:#b8860b,color:#222
+  style UNIT fill:#dff5e3,stroke:#2e8b57,color:#222
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Testing strategy: test pyramid, কী test করবেন, AAA pattern, TDD, test doubles</h2>
+  <div class="say">
+    <p>Test মানে "আচরণ নির্দিষ্ট করা ও regression ঠেকানো"। <b>Pyramid</b>: নিচে প্রচুর দ্রুত <b>unit test</b> (এক unit-এর logic, নির্ভরতা বিচ্ছিন্ন), মাঝে <b>integration test</b> (সত্যিকারের DB/HTTP/queue-র সাথে সংযোগ), উপরে অল্প <b>E2E test</b> (পুরো system, user flow)। প্রতিটি test <b>Arrange–Act–Assert</b> কাঠামোয়: প্রস্তুতি → একটি ক্রিয়া → ফলাফল যাচাই। Test <b>implementation নয়, behavior</b> যাচাই করবে।</p>
+  </div>
+
+  <h3>কী test করবেন, কী নয়</h3>
+  <ul>
+    <li><b>করবেন:</b> business logic, branch/edge case (শূন্য, খালি, <code>None</code>, boundary), error path, public API, bug fix-এর regression test (আগে fail, পরে pass), গুরুত্বপূর্ণ integration (query সঠিক কি না)।</li>
+    <li><b>করবেন না:</b> framework/library-র নিজস্ব আচরণ (Django ORM <code>.save()</code> কাজ করে কি না), তুচ্ছ getter/setter, private method-এর ভেতরের ধাপ (refactor করলেই test ভাঙে), "mock-ই test করছে" ধরনের test।</li>
+    <li><b>FIRST:</b> Fast, Isolated/Independent, Repeatable, Self-validating, Timely।</li>
+  </ul>
+
+  <h3>Test doubles-এর শব্দভান্ডার (interview-প্রিয়)</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Double</th><th>কাজ</th><th>উদাহরণ</th></tr>
+    <tr><td><b>Dummy</b></td><td>শুধু parameter পূরণ; ব্যবহৃত হয় না</td><td><code>None</code> / <code>object()</code></td></tr>
+    <tr><td><b>Stub</b></td><td>পূর্বনির্ধারিত উত্তর দেয়; state যাচাই test-এ</td><td><code>Mock(return_value=42)</code></td></tr>
+    <tr><td><b>Fake</b></td><td>কাজ করে এমন সরল বিকল্প implementation</td><td>in-memory repository, SQLite in-memory, fake clock</td></tr>
+    <tr><td><b>Spy</b></td><td>আসল জিনিস চালায় কিন্তু call রেকর্ড করে</td><td><code>Mock(wraps=real)</code></td></tr>
+    <tr><td><b>Mock</b></td><td>প্রত্যাশিত interaction (কে কী দিয়ে call হলো) যাচাই</td><td><code>assert_called_once_with(...)</code></td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import unittest
+from unittest.mock import Mock
+
+# AAA — Arrange / Act / Assert (comment-সহ)
+class Cart:
+    def __init__(self): self.items = []
+    def add(self, name, price, qty=1):
+        if price &lt; 0 or qty &lt;= 0:
+            raise ValueError("invalid price/qty")
+        self.items.append((name, price, qty))
+    def total(self, discount=0.0):
+        return round(sum(p * q for _, p, q in self.items) * (1 - discount), 2)
+
+class TestCart(unittest.TestCase):
+    def test_total_applies_discount(self):
+        # Arrange
+        cart = Cart(); cart.add("pen", 10.0, 3); cart.add("book", 50.0)
+        # Act
+        result = cart.total(discount=0.1)
+        # Assert
+        self.assertEqual(result, 72.0)
+
+    def test_empty_cart_total_is_zero(self):          # edge case
+        self.assertEqual(Cart().total(), 0)
+
+    def test_negative_price_rejected(self):          # error path
+        with self.assertRaises(ValueError):
+            Cart().add("x", -1)
+
+import sys
+res = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(
+    unittest.defaultTestLoader.loadTestsFromTestCase(TestCart))
+print("ok?", res.wasSuccessful())</code></pre>
+
+  <h3>TDD চক্র — Red → Green → Refactor</h3>
+<pre class="mermaid">
+flowchart LR
+  R["RED<br/>fail করা test লিখুন"] --> G["GREEN<br/>পাস করানোর সবচেয়ে<br/>সহজ code"]
+  G --> F["REFACTOR<br/>test সবুজ রেখে<br/>পরিষ্কার করুন"]
+  F --> R
+</pre>
+
+  <div class="tip">
+    <p>TDD-এর মূল্য শুধু test থাকা নয় — <b>testable design</b> (ছোট function, dependency injection) জোর করে আসে। বাস্তবে সবাই কঠোর TDD করে না; legacy code-এ আগে characterization test, bug-এ আগে reproduce test — এই বাস্তববাদী উত্তর ভালো লাগে।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Coverage ১০০% মানে code নির্ভুল" — ভুল (Q11)। "Mock করলে test দ্রুত ও ভালো" — অতিরিক্ত mock test-কে implementation-এর সাথে জুড়ে দেয় (Q6)। "Unit test = এক class-এর test" — না; unit = আচরণের একক, DB ছাড়াই চলার মতো যেকোনো ছোট অংশ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Unit বনাম integration বনাম E2E — আপনার প্রজেক্টে অনুপাত কেমন, কেন?</li>
+    <li>Legacy code-এ test কীভাবে শুরু করবেন? (characterization/golden test, seam খোঁজা)</li>
+    <li>Test-এর ভেতরে <code>if</code>/loop থাকলে সমস্যা কী? (test-এর test লাগে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>unittest</code>: TestCase, setUp/tearDown, assert methods, <code>subTest</code>, skip</h2>
+  <div class="say">
+    <p><code>unittest</code> (stdlib, xUnit-ধাঁচের) — <code>TestCase</code> subclass-এ <code>test_</code> দিয়ে শুরু method। <code>setUp/tearDown</code> প্রতি test-এর আগে-পরে; <code>setUpClass/tearDownClass</code> class-প্রতি একবার; <code>addCleanup</code> নির্ভরযোগ্য cleanup (setUp-এর মাঝপথে fail করলেও চলে)। বিভিন্ন <code>assert*</code> method ভালো failure message দেয়। <code>subTest</code> একটি test-এর ভেতরে একাধিক input চালায় এবং প্রতিটির failure আলাদা রিপোর্ট করে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import unittest, sys
+
+class InsufficientFunds(Exception): pass
+
+class Account:
+    def __init__(self, balance=0):
+        self.balance = balance
+    def withdraw(self, amount):
+        if amount &lt;= 0:
+            raise ValueError("amount must be positive")
+        if amount &gt; self.balance:
+            raise InsufficientFunds(f"balance {self.balance}, need {amount}")
+        self.balance -= amount
+        return self.balance
+
+class TestAccount(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        print("[setUpClass] একবার")
+    def setUp(self):
+        self.acc = Account(100)                       # প্রতি test-এ নতুন — isolation
+        self.addCleanup(print, "  [cleanup]")         # LIFO, সবসময় চলে
+
+    def test_withdraw_reduces_balance(self):
+        self.assertEqual(self.acc.withdraw(30), 70)
+
+    def test_overdraw_raises_with_message(self):
+        with self.assertRaises(InsufficientFunds) as cm:
+            self.acc.withdraw(500)
+        self.assertIn("need 500", str(cm.exception))
+
+    def test_invalid_amounts(self):
+        for bad in (0, -5):
+            with self.subTest(amount=bad):            # প্রতিটি input আলাদা রিপোর্ট
+                with self.assertRaises(ValueError):
+                    self.acc.withdraw(bad)
+
+    def test_assert_variety(self):
+        self.assertAlmostEqual(0.1 + 0.2, 0.3, places=7)   # float == নয়!
+        self.assertCountEqual([3, 1, 2], [1, 2, 3])        # order উপেক্ষা
+        self.assertDictEqual({"a": 1}, {"a": 1})
+        self.assertIsNone(None)
+        self.assertRegex("order-1234", r"order-\d+")
+
+    @unittest.skip("demo: সাময়িক বাদ")
+    def test_skipped(self): self.fail("never runs")
+
+    @unittest.expectedFailure
+    def test_known_bug(self): self.assertEqual(1, 2)
+
+suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAccount)
+unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(suite)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>দরকার</th><th>Method</th></tr>
+    <tr><td>সমান / অসমান</td><td><code>assertEqual</code>, <code>assertNotEqual</code> (diff সুন্দর), <code>assertAlmostEqual</code> (float)</td></tr>
+    <tr><td>বুলিয়ান / None / identity</td><td><code>assertTrue/False</code>, <code>assertIsNone</code>, <code>assertIs</code></td></tr>
+    <tr><td>Collection</td><td><code>assertIn</code>, <code>assertCountEqual</code>, <code>assertListEqual</code>, <code>assertDictEqual</code></td></tr>
+    <tr><td>Exception / warning / log</td><td><code>assertRaises(Regex)</code>, <code>assertWarns</code>, <code>assertLogs</code></td></tr>
+    <tr><td>Run control</td><td><code>skip</code>, <code>skipIf</code>, <code>skipUnless</code>, <code>expectedFailure</code>, <code>subTest</code></td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>(১) <code>self.assertTrue(a == b)</code> না লিখে <code>assertEqual(a, b)</code> — failure-এ দুই মান দেখায়। (২) float <code>==</code> নয় — <code>assertAlmostEqual</code>/<code>pytest.approx</code>। (৩) <code>setUp</code>-এ exception হলে <code>tearDown</code> চলে না — <code>addCleanup</code> বেশি নির্ভরযোগ্য। (৪) Test একটির উপর আরেকটি নির্ভরশীল হলে (shared mutable class state) order বদলালেই ভাঙে। (৫) CLI: <code>python -m unittest discover -s tests -v</code>; file নাম <code>test*.py</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>unittest</code> বনাম <code>pytest</code> — কেন বেশিরভাগ প্রজেক্ট pytest নেয়? (Q3)</li>
+    <li><code>unittest.mock.patch</code> decorator ব্যবহারের arguments-এর ক্রম? (নিচের decorator থেকে উপরের দিকে)</li>
+    <li>Async test: <code>unittest.IsolatedAsyncioTestCase</code> (Q12)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>pytest</code>: fixtures, scopes, conftest, parametrize, marks, monkeypatch, tmp_path, capsys, plugins</h2>
+  <div class="say">
+    <p><b>pytest</b> plain <code>assert</code> ব্যবহার করে (assertion rewriting দিয়ে সুন্দর diff), test হলো সাধারণ function, <b>fixture</b> (dependency injection — test-এর parameter নামে) দিয়ে setup/teardown, <code>@pytest.mark.parametrize</code> দিয়ে data-driven test, plugin ecosystem বিশাল। <code>unittest</code>-ও চালাতে পারে। Fixture-এর <code>scope</code> (<code>function</code> default, <code>class</code>, <code>module</code>, <code>package</code>, <code>session</code>) বলে কতবার তৈরি হবে; <code>yield</code> fixture teardown দেয়; <code>conftest.py</code>-এ রাখা fixture import ছাড়াই ঐ directory ও নিচের সব test পায়।</p>
+  </div>
+
+  <p>Browser sandbox-এ pytest চলে না — তাই নিচের সব কোড <b>static</b>; নিজের মেশিনে <code>pip install pytest</code> করে চালান।</p>
+
+<pre><code class="language-python"># ---------- conftest.py ----------
+import pytest, sqlite3
+
+@pytest.fixture(scope="session")
+def db_engine():                      # session — পুরো run-এ একবার (ব্যয়বহুল)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    yield conn                        # yield-এর আগে setup, পরে teardown
+    conn.close()
+
+@pytest.fixture
+def db(db_engine):                    # function scope — প্রতি test-এ পরিষ্কার state
+    db_engine.execute("BEGIN")
+    yield db_engine
+    db_engine.rollback()              # test-এর data মুছে যায়
+
+@pytest.fixture
+def user_factory(db):                 # factory fixture — test নিজে কয়টা বানাবে ঠিক করে
+    def make(name="rafi"):
+        cur = db.execute("INSERT INTO users(name) VALUES (?)", (name,))
+        return cur.lastrowid
+    return make
+
+@pytest.fixture(autouse=True)         # প্রতি test-এ নিজে থেকে (যেমন env পরিষ্কার)
+def _no_network(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "test")</code></pre>
+
+<pre><code class="language-python"># ---------- test_users.py ----------
+import pytest
+
+def test_insert(db, user_factory):
+    uid = user_factory("anika")
+    assert db.execute("SELECT name FROM users WHERE id=?", (uid,)).fetchone() == ("anika",)
+
+# ---- parametrize: এক test, বহু input
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [(1, 2, 3), (0, 0, 0), (-1, 1, 0), pytest.param(1.5, 1.5, 3.0, id="floats")],
+)
+def test_add(a, b, expected):
+    assert a + b == expected
+
+# ---- exception ও approx
+def test_div_zero():
+    with pytest.raises(ZeroDivisionError, match="division"):
+        1 / 0
+
+def test_float():
+    assert 0.1 + 0.2 == pytest.approx(0.3)
+
+# ---- marks
+@pytest.mark.skip(reason="বাইরের service নেই")
+def test_skip(): ...
+
+@pytest.mark.skipif(__import__("sys").platform == "win32", reason="POSIX only")
+def test_posix(): ...
+
+@pytest.mark.xfail(reason="known bug #123", strict=True)    # strict: হঠাৎ pass করলে fail
+def test_known(): assert 1 == 2
+
+@pytest.mark.slow                                          # custom mark — pytest.ini-তে register করুন
+def test_big(): ...
+
+# ---- built-in fixtures
+def test_tmp(tmp_path):                      # প্রতি test-এ আলাদা pathlib.Path temp dir
+    f = tmp_path / "a.txt"; f.write_text("hi")
+    assert f.read_text() == "hi"
+
+def test_stdout(capsys):                     # print/stdout capture
+    print("hello")
+    assert capsys.readouterr().out == "hello\n"
+
+def test_log(caplog):                        # logging capture
+    import logging; logging.getLogger("x").warning("careful")
+    assert "careful" in caplog.text
+
+def test_monkeypatch(monkeypatch):
+    import os
+    monkeypatch.setenv("TOKEN", "abc")       # test শেষে auto restore
+    monkeypatch.setattr("os.getcwd", lambda: "/fake")
+    assert os.getenv("TOKEN") == "abc" and os.getcwd() == "/fake"</code></pre>
+
+<pre><code class="language-bash"># pytest.ini / pyproject.toml
+#   [pytest]
+#   addopts = -ra -q --strict-markers
+#   markers = slow: ধীর test
+#   testpaths = tests
+
+pytest                           # সব
+pytest tests/test_users.py::test_insert   # একটি
+pytest -k "insert and not slow"  # নাম অনুযায়ী
+pytest -m "not slow"             # mark অনুযায়ী
+pytest -x --lf --ff              # প্রথম fail-এ থামো; শেষবারের fail আগে
+pytest -vv -s --pdb              # verbose, print দেখাও, fail-এ pdb
+pytest --durations=10            # সবচেয়ে ধীর ১০টি
+pytest -n auto                   # pytest-xdist: সব CPU-তে parallel
+pytest --cov=app --cov-report=term-missing --cov-fail-under=85</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Plugin</th><th>কাজ</th></tr>
+    <tr><td><code>pytest-cov</code></td><td>coverage report, threshold</td></tr>
+    <tr><td><code>pytest-xdist</code></td><td>parallel (<code>-n auto</code>) — test isolated না হলে ভাঙে</td></tr>
+    <tr><td><code>pytest-asyncio</code> / <code>anyio</code></td><td><code>async def</code> test</td></tr>
+    <tr><td><code>pytest-django</code>, <code>pytest-flask</code></td><td><code>@pytest.mark.django_db</code>, client fixture</td></tr>
+    <tr><td><code>pytest-mock</code></td><td><code>mocker</code> fixture — auto-undo patch</td></tr>
+    <tr><td><code>pytest-randomly</code></td><td>order shuffle — hidden dependency ধরে</td></tr>
+    <tr><td><code>pytest-benchmark</code>, <code>hypothesis</code>, <code>factory_boy</code>, <code>freezegun/time-machine</code>, <code>responses/respx</code></td><td>benchmark, property-based, test data, time freeze, HTTP mock</td></tr>
+  </table></div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>unittest</th><th>pytest</th></tr>
+    <tr><td>Assertion</td><td><code>self.assertEqual</code> ইত্যাদি</td><td>plain <code>assert</code> + rewriting, চমৎকার diff</td></tr>
+    <tr><td>Setup/teardown</td><td><code>setUp/tearDown</code></td><td>fixtures (scope, composition, yield)</td></tr>
+    <tr><td>Parametrize</td><td><code>subTest</code> (সীমিত)</td><td><code>parametrize</code> — প্রতিটি আলাদা test</td></tr>
+    <tr><td>Discovery</td><td><code>test*.py</code>, <code>TestCase</code></td><td>function/class, <code>test_*.py</code></td></tr>
+    <tr><td>Plugins</td><td>কম</td><td>বিশাল</td></tr>
+    <tr><td>Dependency</td><td>stdlib</td><td>third-party</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>Fixture কীভাবে কাজ করে:</b> pytest test function-এর signature দেখে নাম মিলিয়ে fixture খোঁজে (test → class → module → <code>conftest.py</code> → plugin), dependency graph বানিয়ে scope অনুযায়ী cache করে, <code>yield</code>-এর পরের অংশ finalizer হিসেবে stack-এ রাখে (LIFO)। Assertion rewriting হয় test module import-এর সময় AST বদলে — তাই <code>assert x == y</code> fail করলে ভেতরের মান দেখা যায়। (এটি <a href="py-meta.html">metaprogramming</a>-এর বাস্তব উদাহরণ।)</p>
+  </div>
+
+  <div class="trap">
+    <p>(১) Wide scope fixture (session) মান বদলালে test-এ test-এ leak — mutable state function-scope-এ রাখুন বা rollback করুন। (২) <code>xdist</code>-এ shared DB/file/port-এ test সংঘর্ষ করে। (৩) Fixture নাম shadow হওয়া (conftest ও module-এ একই নাম)। (৪) <code>@pytest.mark.parametrize</code>-এ mutable object ভাগাভাগি। (৫) <code>assert</code> tuple (<code>assert (x, "msg")</code>) সবসময় true — পরিষ্কার <code>SyntaxWarning</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Fixture বনাম <code>setUp</code> — সুবিধা? (composition, scope, explicit dependency)</li>
+    <li>Test-এ DB কীভাবে isolate করবেন? (transaction rollback, <code>django_db</code>, testcontainers, in-memory SQLite পার্থক্য সহ)</li>
+    <li><code>conftest.py</code> কত স্তরে থাকতে পারে? (প্রতি directory, নিচের স্তর override করে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>unittest.mock</code>: Mock, MagicMock, <code>return_value</code>, <code>side_effect</code>, assertions, <code>spec/autospec</code></h2>
+  <div class="say">
+    <p><code>Mock</code> এমন object যা যেকোনো attribute/method accept করে, call রেকর্ড রাখে, আর <code>return_value</code>/<code>side_effect</code> দিয়ে আচরণ ঠিক করা যায়। <code>MagicMock</code> = Mock + magic method (<code>__len__</code>, <code>__iter__</code>, <code>__enter__</code> …) আগে থেকে বসানো। <code>spec=</code>/<code>create_autospec</code> আসল object-এর interface বাধ্য করে — typo বা ভুল argument সংখ্যা ধরা পড়ে। <code>AsyncMock</code> coroutine-এর জন্য।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from unittest.mock import Mock, MagicMock, create_autospec, call
+
+# ---- return_value ও call রেকর্ড
+m = Mock()
+m.fetch.return_value = {"id": 1}
+print(m.fetch(7, verbose=True))
+m.fetch.assert_called_once_with(7, verbose=True)
+print(m.fetch.call_count, m.fetch.call_args, m.method_calls)
+
+# ---- side_effect: exception / ক্রমিক মান / function
+m.get.side_effect = TimeoutError("slow")
+try: m.get()
+except TimeoutError as e: print("raised:", e)
+
+m.next.side_effect = [1, 2, StopIteration]
+print(m.next(), m.next())
+
+m.calc.side_effect = lambda x: x * 2            # input-ভিত্তিক stub
+print(m.calc(21))
+
+# ---- chain: response.json().get(...) এর মতো
+resp = Mock()
+resp.json.return_value = {"name": "Rafi"}
+resp.status_code = 200
+print(resp.json()["name"], resp.status_code)
+
+# ---- MagicMock — magic method
+mm = MagicMock()
+mm.__len__.return_value = 3
+mm.__getitem__.side_effect = lambda i: i * 10
+print(len(mm), mm[4])
+with MagicMock() as ctx:                          # context manager হিসেবে
+    pass
+
+# ---- spec: typo ধরা
+class Service:
+    def send(self, to, body): ...
+s = Mock(spec=Service)
+s.send("a", "b")
+try:
+    s.sendd("a")                                  # typo → AttributeError
+except AttributeError as e:
+    print("spec:", e)
+
+# ---- autospec: signature-ও যাচাই
+auto = create_autospec(Service, instance=True)
+auto.send("a", "b")
+try:
+    auto.send("a")                                # argument কম → TypeError
+except TypeError as e:
+    print("autospec:", e)
+
+# ---- misspelled assert আর ধরা পড়ে (3.5+)
+try:
+    m.fetch.assert_called_once_wiht(7)
+except AttributeError as e:
+    print("typo assert:", str(e)[:60])
+
+# ---- call_args_list তুলনা
+l = Mock(); l(1); l(2, x=3)
+print(l.call_args_list == [call(1), call(2, x=3)])
+l.reset_mock(); print(l.call_count)
+
+# ---- Mock-এর চিরাচরিত ফাঁদ: যেকোনো attribute truthy
+flaky = Mock()
+print(bool(flaky.is_admin))        # True! আসল বুলিয়ান নয়</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Assertion</th><th>অর্থ</th></tr>
+    <tr><td><code>assert_called()</code> / <code>assert_not_called()</code></td><td>অন্তত একবার / একবারও না</td></tr>
+    <tr><td><code>assert_called_once()</code></td><td>ঠিক একবার</td></tr>
+    <tr><td><code>assert_called_with(...)</code></td><td><b>শেষ</b> call এই argument-এ</td></tr>
+    <tr><td><code>assert_called_once_with(...)</code></td><td>ঠিক একবার, এই argument-এ</td></tr>
+    <tr><td><code>assert_any_call(...)</code></td><td>কোনো একটি call এই argument-এ</td></tr>
+    <tr><td><code>assert_has_calls([call(..), ...], any_order=False)</code></td><td>ক্রমসহ call-এর তালিকা</td></tr>
+    <tr><td><code>assert_awaited_once_with(...)</code></td><td><code>AsyncMock</code>-এর জন্য</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>(১) Plain <code>Mock()</code> যেকোনো কিছু accept করে — typo বা ভুল signature test-কে "পাস" করিয়ে দেয়, আসল code ভাঙা থাকলেও। সবসময় <code>spec/autospec</code> ভাবুন। (২) <code>assert_called_with</code> শুধু <b>শেষ</b> call দেখে। (৩) <code>mock.method.return_value</code> ও <code>mock.method().x</code> গুলিয়ে ফেলা। (৪) <code>side_effect</code> iterable শেষ হলে <code>StopIteration</code> (আসলে test-এ বিভ্রান্তিকর error) । (৫) Mock-এ <code>name=</code> argument repr-এ নাম দেয়, attribute <code>name</code> নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>Mock</code> বনাম <code>MagicMock</code> বনাম <code>NonCallableMock</code>/<code>PropertyMock</code>?</li>
+    <li>কখন <code>autospec=True</code> ভালো, কখন ধীর/সমস্যা? (class attribute, বড় object)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2><code>patch</code> ও <b>"কোথায় patch করবেন"</b> — Mock-এর সবচেয়ে বড় ফাঁদ</h2>
+  <div class="say">
+    <p>নিয়ম: <b>"যেখানে ব্যবহার হচ্ছে সেখানে patch করুন, যেখানে সংজ্ঞায়িত সেখানে নয়"</b> (patch where it's <i>looked up</i>)। <code>patch("a.b")</code> মানে module <code>a</code>-র namespace-এ নাম <code>b</code> বদলানো। যদি consumer module <code>from utils import fetch</code> করে, তাহলে import-এর সময় <code>consumer</code>-এর নিজস্ব namespace-এ <code>fetch</code> নামে আলাদা binding তৈরি হয়ে যায় — <code>utils.fetch</code> patch করলে সেই binding বদলায় না।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys, types
+from unittest.mock import patch
+
+# দুটি module কৃত্রিমভাবে বানাই (বাস্তবে আলাদা .py file)
+utils = types.ModuleType("utils")
+exec("def fetch():\n    return 'real'", utils.__dict__)
+sys.modules["utils"] = utils
+
+consumer_a = types.ModuleType("consumer_a")          # from utils import fetch
+exec("from utils import fetch\ndef run():\n    return fetch()", consumer_a.__dict__)
+sys.modules["consumer_a"] = consumer_a
+
+consumer_b = types.ModuleType("consumer_b")          # import utils; utils.fetch()
+exec("import utils\ndef run():\n    return utils.fetch()", consumer_b.__dict__)
+sys.modules["consumer_b"] = consumer_b
+
+print("কোনো patch ছাড়া :", consumer_a.run(), consumer_b.run())
+
+with patch("utils.fetch", return_value="fake"):
+    print("patch utils.fetch    → a:", consumer_a.run(), "| b:", consumer_b.run())
+#   a: real  ← ভুল জায়গায় patch! consumer_a.fetch আলাদা binding
+#   b: fake  ← lookup call-এর সময় utils.fetch হয়, তাই কাজ করে
+
+with patch("consumer_a.fetch", return_value="fake"):
+    print("patch consumer_a.fetch → a:", consumer_a.run())      # fake — সঠিক জায়গা
+
+try:
+    with patch("consumer_b.fetch", return_value="fake"):        # consumer_b-তে fetch নামই নেই
+        pass
+except AttributeError as e:
+    print("AttributeError:", e)
+
+print("patch শেষে:", consumer_a.run(), consumer_b.run())          # সব restore</code></pre>
+
+  <div class="widget" id="patchw">
+    <p><b>Patch Target Explainer:</b> consumer কীভাবে import করেছে এবং আপনি কোন target patch করছেন বেছে নিন — mock কাজ করবে কি না, আর namespace-এ আসলে কী ঘটে দেখুন।</p>
+    <div class="row">
+      <label>consumer-এর import: <select id="ptImp"><option value="from">from utils import fetch</option><option value="mod">import utils → utils.fetch()</option></select></label>
+      <label>patch target: <select id="ptTgt"><option value="utils">"utils.fetch"</option><option value="consumer">"consumer.fetch"</option></select></label>
+    </div>
+    <div class="stage" id="ptStage" style="font:13px/1.8 var(--mono)"></div>
+    <div class="log" id="ptLog"></div>
+  </div>
+
+  <h3>Patch-এর রূপ ও scope</h3>
+<pre><code class="language-python" data-run>from unittest.mock import patch, patch as p, MagicMock
+import os
+
+# ১) context manager
+with patch("os.getcwd", return_value="/fake") as m:
+    print(os.getcwd(), m.call_count)
+print(os.getcwd() != "/fake")
+
+# ২) decorator — argument নিচের decorator থেকে উপরের ক্রমে
+import json
+@patch("json.dumps")          # দ্বিতীয় argument
+@patch("os.getcwd")           # প্রথম argument
+def t(mock_cwd, mock_dumps):
+    mock_cwd.return_value = "/x"; mock_dumps.return_value = "{}"
+    return os.getcwd(), json.dumps({"a": 1})
+print(t())
+
+# ৩) patch.object — object-এর attribute
+class Repo:
+    def get(self): return "db"
+with patch.object(Repo, "get", return_value="stub"):
+    print(Repo().get())
+
+# ৪) patch.dict — dict/env-এ অস্থায়ী মান
+with patch.dict(os.environ, {"APP_ENV": "test"}):
+    print(os.environ["APP_ENV"])
+print("APP_ENV" in os.environ)
+
+# ৫) property-র জন্য PropertyMock
+from unittest.mock import PropertyMock
+class User:
+    @property
+    def is_admin(self): return False
+with patch.object(User, "is_admin", new_callable=PropertyMock, return_value=True):
+    print(User().is_admin)
+
+# ৬) সাধারণ ভুল: patch এর return মানে মূল object নয়, MagicMock
+with patch("os.path.exists") as ex:
+    ex.return_value = True
+    print(os.path.exists("/nonexistent"))</code></pre>
+
+  <div class="why">
+    <p>Python-এ <code>from x import y</code> মানে "<code>x</code> import করে তার <code>y</code> object-কে বর্তমান module-এর namespace-এ <code>y</code> নামে bind করা" — এটি object-এর একটি <b>নতুন নাম</b> (alias), আসল নামের সাথে সংযোগ নেই। <code>patch</code> কেবল <code>setattr(module, name, mock)</code> করে (এবং শেষে ফেরত দেয়)। তাই যে নামে <b>কোড lookup করছে</b> সেই module-এর সেই নাম বদলাতে হবে। <code>import utils; utils.fetch()</code>-এ lookup হয় প্রতিবার <code>utils</code> module attribute ধরে — তাই সেখানে "সংজ্ঞার জায়গা"-তে patch কাজ করে। এই কারণে অনেকে <code>from x import y</code>-এর বদলে module import পছন্দ করে test-সুবিধার জন্য।</p>
+  </div>
+
+  <div class="trap">
+    <p>সবচেয়ে সাধারণ interview গল্প: "আমি patch করেছি কিন্তু mock কাজ করছে না, আসল API-তে call যাচ্ছে।" — প্রায় সবসময় ভুল target। দ্বিতীয় ফাঁদ: patch দেওয়া হয়েছে test function-এর বাইরে/ভুল scope-এ (decorator vs with), তাই code চলার সময় আর active নেই। তৃতীয়: object-ই class-level cache/import-time instance (<code>client = Client()</code> module scope-এ) — তখন ঐ instance-এর method patch করতে হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>patch</code> কীভাবে নিজে সবকিছু restore করে? (context manager/decorator-এর শেষে <code>stop()</code>; <code>addCleanup(patcher.stop)</code>)</li>
+    <li>Module-level instance (<code>redis_client = Redis()</code>) mock করবেন কীভাবে? (<code>patch("app.module.redis_client")</code>, বা DI)</li>
+    <li><code>pytest monkeypatch</code> বনাম <code>mock.patch</code>? (monkeypatch সরল setattr/env; mock call-assertion সহ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Datetime/requests/DB mock করা, dependency injection, over-mocking smell</h2>
+  <div class="say">
+    <p>সবচেয়ে ভালো mock হলো <b>mock না করে পরিকল্পনা করা</b>: dependency-কে <b>বাইরে থেকে inject</b> করুন (constructor parameter), তাহলে test-এ fake/stub দেওয়া যায় — patch লাগে না। <code>datetime.now()</code>-এর জন্য clock inject (বা <code>freezegun</code>/<code>time-machine</code>); HTTP-র জন্য client/session inject (বা <code>responses</code>/<code>respx</code>/<code>httpx.MockTransport</code>); DB-র জন্য real in-memory/test DB (বা repository-র fake)। <b>Over-mocking</b> — এত mock যে test শুধু "code এই এই function call করে" যাচাই করে, আসল আচরণ নয়; refactor-এ ভাঙে, bug ধরে না।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from unittest.mock import Mock, patch
+from datetime import datetime, timezone
+import sqlite3
+
+# ---------- ১) datetime: clock inject (সবচেয়ে সহজ ও নির্ভরযোগ্য)
+def greeting(now=None):
+    now = now or datetime.now()
+    return "good morning" if now.hour &lt; 12 else "good evening"
+
+print(greeting(datetime(2024, 1, 1, 9)), "|", greeting(datetime(2024, 1, 1, 18)))
+
+# patch করতে হলে — যে module-এ ব্যবহার সেখানে (এখানে __main__)
+from datetime import datetime as _dt
+def is_morning():
+    return datetime.now().hour &lt; 12
+with patch(f"{__name__}.datetime") as m:
+    m.now.return_value = _dt(2024, 1, 1, 9)
+    print("patched:", is_morning())
+# ⚠ datetime.datetime C type — "datetime.datetime.now" সরাসরি patch করা যায় না
+
+# ---------- ২) HTTP: session inject + stub
+class UserClient:
+    def __init__(self, session, base="https://api.example.com"):
+        self.session, self.base = session, base
+    def get_name(self, uid):
+        r = self.session.get(f"{self.base}/users/{uid}", timeout=5)
+        r.raise_for_status()
+        return r.json()["name"]
+
+session = Mock()
+session.get.return_value.json.return_value = {"name": "Rafi"}
+c = UserClient(session)
+print(c.get_name(1))
+session.get.assert_called_once_with("https://api.example.com/users/1", timeout=5)
+
+session.get.side_effect = TimeoutError            # failure path-ও test করুন!
+try: c.get_name(1)
+except TimeoutError: print("timeout path ✓")
+
+# ---------- ৩) DB: mock না করে সত্যিকারের in-memory SQLite
+class UserRepo:
+    def __init__(self, conn):
+        self.conn = conn
+        conn.execute("CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
+    def add(self, email):
+        cur = self.conn.execute("INSERT INTO users(email) VALUES (?)", (email,))
+        return cur.lastrowid
+    def find(self, email):
+        return self.conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+
+repo = UserRepo(sqlite3.connect(":memory:"))
+uid = repo.add("a@x.com")
+print(repo.find("a@x.com") == (uid,), repo.find("none@x.com"))
+try: repo.add("a@x.com")
+except sqlite3.IntegrityError as e: print("UNIQUE constraint ধরা পড়ল:", e)   # mock এটা কখনো ধরত না
+
+# ---------- ৪) Fake vs Mock — service layer
+class InMemoryRepo:                                 # Fake
+    def __init__(self): self.users = {}
+    def add(self, email): self.users[email] = len(self.users) + 1; return self.users[email]
+    def exists(self, email): return email in self.users
+
+class Registration:
+    def __init__(self, repo, mailer):
+        self.repo, self.mailer = repo, mailer
+    def register(self, email):
+        if self.repo.exists(email): raise ValueError("duplicate")
+        uid = self.repo.add(email)
+        self.mailer.send(email, "Welcome")
+        return uid
+
+mailer = Mock()                                     # mailer-এ interaction যাচাই — mock ঠিক জায়গায়
+svc = Registration(InMemoryRepo(), mailer)
+print(svc.register("a@x.com"))
+mailer.send.assert_called_once_with("a@x.com", "Welcome")
+try: svc.register("a@x.com")
+except ValueError: print("duplicate ✓; mail আবার পাঠানো হয়নি:", mailer.send.call_count == 1)
+
+# ---------- ৫) Spy: Mock(wraps=real)
+real = InMemoryRepo()
+spy = Mock(wraps=real)
+spy.add("s@x.com")
+print(real.users, spy.add.call_args)</code></pre>
+
+  <h3>Over-mocking-এর লক্ষণ (smell)</h3>
+  <ul>
+    <li>Test-এ mock-এর সংখ্যা assertion-এর চেয়ে বেশি; "arrange" অংশ ২০ লাইন।</li>
+    <li>Production code-এর internal call (private helper) mock করা — refactor-এ test ভাঙে, behavior ঠিক থাকলেও।</li>
+    <li>ORM/DB mock করা — constraint, transaction, query-ভুল কখনো ধরা পড়ে না; উল্টো test mock-ই test করছে।</li>
+    <li>Mock-এর return মান আসল API-র shape-এর সাথে মেলে না (API বদলালে test সবুজ, production লাল) → <code>autospec</code> + contract test।</li>
+    <li>পুরো test <code>assert_called</code>-এ সীমিত, কোনো ফলাফল/state যাচাই নেই।</li>
+  </ul>
+
+  <div class="tip">
+    <p><b>নিয়ম:</b> নিজের code-কে mock করবেন না; <b>system-এর সীমানা</b> (network, clock, filesystem, random, email, payment) mock/fake করুন। DB সাধারণত real (test container/SQLite/transaction rollback) — উত্তরে বলুন: "Mock সেখানে যেখানে সীমানা, fake যেখানে আচরণ দরকার, real যেখানে সস্তা।"</p>
+  </div>
+
+  <div class="trap">
+    <p>SQLite in-memory দিয়ে PostgreSQL-নির্ভর query test করলে dialect পার্থক্য (JSONB, window, locking, <code>ON CONFLICT</code>) লুকায় — প্রোডাকশনের DB-ই (Docker/testcontainers) ব্যবহার করুন critical integration test-এ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dependency Injection কেন test-কে সহজ করে? (explicit dependency; seam)</li>
+    <li>Contract test (Pact) কী? (consumer-provider API ঐক্য, mock-এর drift ঠেকায়)</li>
+    <li>Time-dependent code-এ freezegun বনাম clock injection — তুলনা?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Debugging: <code>pdb</code>, <code>breakpoint()</code>, <code>PYTHONBREAKPOINT</code>, post-mortem</h2>
+  <div class="say">
+    <p>Python 3.7+-এ <code>breakpoint()</code> লিখলেই debugger খোলে (default <code>pdb</code>) — <code>import pdb; pdb.set_trace()</code>-এর আধুনিক রূপ। <code>PYTHONBREAKPOINT=0</code> সব breakpoint বন্ধ করে (production-এ ভুলে থাকলে নিরাপদ), <code>PYTHONBREAKPOINT=ipdb.set_trace</code> অন্য debugger বসায়। Crash-এর পর <b>post-mortem</b>: <code>python -m pdb script.py</code> (uncaught exception-এ নিজে থামে), <code>pdb.pm()</code> (interactive session-এ শেষ exception), <code>pytest --pdb</code>।</p>
+  </div>
+
+<pre><code class="language-python">def average(xs):
+    total = sum(xs)
+    breakpoint()                      # এখানে থামবে (3.7+)
+    return total / len(xs)
+
+average([])      # ZeroDivisionError-এর আগে আমরা state দেখব</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Command</th><th>কাজ</th></tr>
+    <tr><td><code>n</code> (next)</td><td>পরের line (function call-এর ভেতরে ঢোকে না — step over)</td></tr>
+    <tr><td><code>s</code> (step)</td><td>function call-এর ভেতরে ঢোকে (step into)</td></tr>
+    <tr><td><code>c</code> (continue)</td><td>পরের breakpoint/শেষ পর্যন্ত চালাও</td></tr>
+    <tr><td><code>r</code> (return)</td><td>বর্তমান function শেষ না হওয়া পর্যন্ত চালাও</td></tr>
+    <tr><td><code>l</code> / <code>ll</code></td><td>আশেপাশের source / পুরো function দেখাও</td></tr>
+    <tr><td><code>p expr</code> / <code>pp expr</code></td><td>print / pretty-print (যেকোনো expression, এমনকি function call)</td></tr>
+    <tr><td><code>b 42</code>, <code>b file.py:42</code>, <code>b func</code>, <code>b 42, x &gt; 5</code></td><td>breakpoint / conditional breakpoint; <code>b</code> একা = তালিকা; <code>cl</code> = clear</td></tr>
+    <tr><td><code>tbreak</code>, <code>disable/enable N</code></td><td>অস্থায়ী / বন্ধ-চালু</td></tr>
+    <tr><td><code>w</code> (where)</td><td>stack trace</td></tr>
+    <tr><td><code>u</code> / <code>d</code> (up/down)</td><td>stack frame-এ উপরে/নিচে ঘোরা (caller-এর variable দেখতে)</td></tr>
+    <tr><td><code>a</code> (args)</td><td>বর্তমান function-এর argument</td></tr>
+    <tr><td><code>!stmt</code>, <code>interact</code></td><td>statement চালাও (variable বদল) / পূর্ণ REPL</td></tr>
+    <tr><td><code>unt</code>, <code>j N</code></td><td>loop শেষ পর্যন্ত / line-এ লাফ (শুধু নিচের frame-এ)</td></tr>
+    <tr><td><code>q</code></td><td>বেরিয়ে যাও (program থামে)</td></tr>
+  </table></div>
+
+<pre><code class="language-text"># একটি সম্ভাব্য session (উপরের average([]) চালালে)
+&gt; /app/stats.py(4)average()
+-&gt; return total / len(xs)
+(Pdb) p xs
+[]
+(Pdb) p total, len(xs)
+(0, 0)
+(Pdb) w
+  /app/stats.py(7)&lt;module&gt;()
+-&gt; average([])
+&gt; /app/stats.py(4)average()
+-&gt; return total / len(xs)
+(Pdb) u
+&gt; /app/stats.py(7)&lt;module&gt;()
+(Pdb) d
+(Pdb) !xs.append(5)       # state বদলে পরীক্ষা
+(Pdb) c</code></pre>
+
+<pre><code class="language-bash">python -m pdb app.py                    # শুরু থেকে; uncaught exception-এ post-mortem
+PYTHONBREAKPOINT=0 python app.py        # সব breakpoint() নিষ্ক্রিয়
+PYTHONBREAKPOINT=ipdb.set_trace python app.py
+python -X dev app.py                    # dev mode: বাড়তি runtime check, ResourceWarning, faulthandler
+PYTHONFAULTHANDLER=1 python app.py      # segfault/hang-এ traceback
+pytest --pdb -x                         # fail হলেই pdb
+# interactive session-এ:  &gt;&gt;&gt; import pdb; pdb.pm()</code></pre>
+
+  <h3>Production-এ debugging</h3>
+  <ul>
+    <li><b>Remote debug কঠিন</b> — breakpoint production-এ নয়; logging + tracing + error tracker (Sentry — local variable সহ stack)।</li>
+    <li><code>faulthandler.dump_traceback_later(30)</code> hang ধরতে; <code>py-spy dump --pid</code> বাইরে থেকে stack (<a href="py-profiling.html">Profiling</a>)।</li>
+    <li>IDE debugger (VS Code <code>debugpy</code>/PyCharm): conditional breakpoint, watch expression, "evaluate", logpoint (code না বদলে log), attach to process/Docker।</li>
+    <li>Reproduce → minimal failing test → fix → regression test: debugging শেষে test রেখে যান।</li>
+  </ul>
+
+  <div class="warn">
+    <p><code>breakpoint()</code> বা <code>print</code> debug কোড commit করে ফেলা সাধারণ ভুল — CI-তে lint (<code>flake8-debugger</code>, ruff <code>T100</code>/<code>T201</code>) ও pre-commit hook রাখুন। Multithreaded/async কোডে <code>pdb</code> আচরণ বিভ্রান্তিকর — logging/trace ভালো। <code>pdb</code> ঘরে <code>s</code> ও <code>n</code> গুলিয়ে ফেললে অকারণ stdlib-এর ভেতরে ঢুকে যাবেন (<code>unt</code>/<code>r</code>/<code>u</code> ব্যবহার করুন)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>print</code> debugging বনাম debugger — কোনটা কখন? (race/timing → log; state অনুসন্ধান → debugger)</li>
+    <li><code>sys.excepthook</code>, <code>faulthandler</code>, <code>traceback</code> module কীভাবে সাহায্য করে?</li>
+    <li>Docker/remote process-এ debugger attach? (<code>debugpy --listen</code>, port-forward)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>logging</code>: levels, logger hierarchy, handlers, formatters, <code>basicConfig</code></h2>
+  <div class="say">
+    <p><code>logging</code> চার অংশ: <b>Logger</b> (code যেখানে লেখে; dotted name থেকে hierarchy — <code>app.db</code> এর parent <code>app</code>, তার parent root), <b>Handler</b> (কোথায় যাবে: console, file, syslog, HTTP), <b>Formatter</b> (কেমন দেখাবে), <b>Filter</b> (অতিরিক্ত ছাঁকনি/enrich)। Level: <code>DEBUG(10) &lt; INFO(20) &lt; WARNING(30) &lt; ERROR(40) &lt; CRITICAL(50)</code>। Record প্রথমে logger-এর <b>effective level</b>, তারপর প্রতিটি handler-এর level পেরোলে তবেই output।</p>
+  </div>
+
+<pre class="mermaid">
+flowchart LR
+  A["logger.info(msg)"] --> B{"Logger level<br/>(effective)<br/>পেরোলো?"}
+  B -- "না" --> X["বাদ"]
+  B -- "হ্যাঁ" --> C["LogRecord তৈরি<br/>+ Logger Filters"]
+  C --> D["প্রতিটি Handler (logger-এর)"]
+  D --> E{"Handler level<br/>পেরোলো?"}
+  E -- "হ্যাঁ" --> F["Handler Filters"] --> G["Formatter → text"] --> H["Output<br/>(console / file / ...)"]
+  C --> P{"propagate = True?"}
+  P -- "হ্যাঁ" --> Q["Parent logger-এর handlers<br/>(parent-এর level দেখা হয় না!)"]
+  Q --> R["... root-এর handlers"]
+</pre>
+
+<pre><code class="language-python" data-run>import logging, sys
+
+# পরিষ্কার শুরু (browser-এ বারবার Run করলে handler জমে যায়)
+root = logging.getLogger()
+for l in (root, logging.getLogger("app"), logging.getLogger("app.db")):
+    l.handlers.clear(); l.setLevel(logging.NOTSET); l.propagate = True
+root.setLevel(logging.WARNING)
+
+console = logging.StreamHandler(sys.stdout)
+console.setLevel(logging.INFO)                         # handler-এর নিজস্ব level
+console.setFormatter(logging.Formatter(
+    "%(levelname)-8s %(name)s [%(funcName)s:%(lineno)d] %(message)s"))
+logging.getLogger("app").addHandler(console)           # "app"-এ handler
+logging.getLogger("app").setLevel(logging.DEBUG)
+
+db = logging.getLogger("app.db")                       # level NOTSET → parent "app" থেকে (DEBUG)
+db.debug("handler level INFO → console এ আসবে না")
+db.info("query সম্পন্ন: %s rows", 12)                  # lazy % formatting
+db.warning("slow query %.2fs", 1.234)
+
+print("effective level app.db:", logging.getLevelName(db.getEffectiveLevel()))
+print("isEnabledFor(DEBUG):", db.isEnabledFor(logging.DEBUG))
+
+# ---- logger hierarchy
+print(db.parent.name, db.parent.parent.name, logging.getLogger("app") is logging.getLogger("app"))
+
+# ---- basicConfig (root কনফিগ, 3.8+ force=True আবার বসায়)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s",
+                    stream=sys.stdout, force=True)
+logging.getLogger("other").info("root handler-এ গেল")
+
+# ---- Formatter-এর বাড়তি field
+fmt = logging.Formatter("%(asctime)s | %(process)d | %(threadName)s | %(message)s", datefmt="%H:%M:%S")
+rec = logging.LogRecord("x", logging.INFO, "x.py", 1, "hello", None, None)
+print(len(fmt.format(rec)) &gt; 10)</code></pre>
+
+  <div class="widget" id="logw">
+    <p><b>Logging Level Filter Simulator:</b> <code>app.db</code> logger থেকে ৫টি level-এর record পাঠানো হচ্ছে। Logger/handler level ও propagate বদলে দেখুন কোনটি কোথায় পৌঁছায়। Handler কোনোটাই না পেলে <code>lastResort</code> (WARNING+, stderr) কাজ করে।</p>
+    <div class="row">
+      <label>root level: <select id="lgRoot"></select></label>
+      <label>"app" level: <select id="lgApp"></select></label>
+      <label>"app.db" level: <select id="lgDb"></select></label>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="lgConOn" checked> "app"-এ Console handler</label>
+      <label>level: <select id="lgCon"></select></label>
+      <label><input type="checkbox" id="lgFileOn" checked> root-এ File handler</label>
+      <label>level: <select id="lgFile"></select></label>
+      <label><input type="checkbox" id="lgProp" checked> "app.db" propagate</label>
+    </div>
+    <div class="stage"><div class="tablewrap"><table id="lgTable"></table></div></div>
+    <div class="log" id="lgLog"></div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Level</th><th>কখন</th></tr>
+    <tr><td>DEBUG</td><td>ডেভেলপমেন্টে বিস্তারিত (variable, payload)</td></tr>
+    <tr><td>INFO</td><td>স্বাভাবিক গুরুত্বপূর্ণ ঘটনা (request শুরু/শেষ, job complete)</td></tr>
+    <tr><td>WARNING</td><td>অপ্রত্যাশিত কিন্তু সামলানো গেছে (retry, deprecated, fallback)</td></tr>
+    <tr><td>ERROR</td><td>operation ব্যর্থ — মনোযোগ দরকার</td></tr>
+    <tr><td>CRITICAL</td><td>system-wide ব্যর্থতা/ডেটা ক্ষতির ঝুঁকি</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Library-তে <code>logging.getLogger(__name__)</code> ব্যবহার করুন (module-এর পূর্ণ নাম → স্বাভাবিক hierarchy), আর library কখনো handler/<code>basicConfig</code> বসাবে না (শুধু <code>NullHandler</code>) — কনফিগার করবে <b>application</b>, entry point-এ একবার। Python 3.7+ <code>logging.getLogger()</code> thread-safe; handler-এ lock আছে। <code>basicConfig</code> root-এ handler থাকলে কিছুই করে না (<code>force=True</code> ছাড়া)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Logger level DEBUG দিলেই সব দেখা যাবে" — ভুল; handler-এর level-ও পেরোতে হবে। আর "parent logger-এর level child-এর propagate-করা record আটকায়" — <b>না</b>; propagate হলে শুধু <b>parent-এর handler-গুলোর level</b> দেখা হয়, parent logger-এর level নয় (এটি সবচেয়ে বিভ্রান্তিকর অংশ)। <code>print</code>-এর বদলে logging, <code>root logger</code> সরাসরি (<code>logging.info</code>) নয় — named logger।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Effective level কী? (প্রথম non-NOTSET পূর্বপুরুষ; root default WARNING)</li>
+    <li>কোনো handler না থাকলে কী হয়? (<code>logging.lastResort</code> — WARNING+ stderr-এ)</li>
+    <li>Library-র জন্য <code>NullHandler</code> কেন? ("No handlers could be found" এড়াতে ও application-কে সিদ্ধান্ত নিতে দিতে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Advanced logging: <code>dictConfig</code>, propagate trap, <code>logger.exception</code>, structured JSON, correlation id, lazy formatting</h2>
+  <div class="say">
+    <p>Production-এ কনফিগারেশন <b>dict/YAML/JSON</b> (<code>logging.config.dictConfig</code>) — environment অনুযায়ী বদলানো যায়। Error log-এ <code>logger.exception("msg")</code> (except block-এ; traceback সহ ERROR) বা <code>exc_info=True</code>। বড় সিস্টেমে <b>structured (JSON) log</b> + <b>correlation/request id</b> (contextvars + Filter) যাতে একটি request-এর সব log খোঁজা যায়। Message-এ <b>lazy %-formatting</b> (<code>logger.debug("x=%s", x)</code>) — level বন্ধ থাকলে string বানানোর খরচ নেই।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import logging, logging.config, sys, json, contextvars
+
+# ---------- ১) dictConfig
+CONFIG = {
+    "version": 1,
+    "disable_existing_loggers": False,          # True থাকলে আগের (library) logger চুপ হয়ে যায় — ফাঁদ!
+    "formatters": {
+        "plain": {"format": "%(levelname)s %(name)s %(message)s"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "stream": "ext://sys.stdout",
+                    "level": "INFO", "formatter": "plain"},
+    },
+    "loggers": {
+        "app":       {"level": "DEBUG", "handlers": ["console"], "propagate": False},
+        "noisylib":  {"level": "WARNING"},           # তৃতীয় পক্ষ library-র শব্দ কমানো
+    },
+    "root": {"level": "WARNING", "handlers": ["console"]},
+}
+logging.config.dictConfig(CONFIG)
+logging.getLogger("app.api").info("dictConfig কাজ করছে")
+logging.getLogger("noisylib").info("চাপা পড়বে (WARNING সেট)")
+logging.getLogger("noisylib").warning("এটা আসবে — root handler-এ propagate")
+
+# ---------- ২) propagate trap: handler দুই জায়গায় → log দুইবার
+dup = logging.getLogger("dup"); dup.handlers.clear()
+h = logging.StreamHandler(sys.stdout); h.setFormatter(logging.Formatter("DUP> %(message)s"))
+dup.addHandler(h)
+logging.getLogger().handlers[0].setFormatter(logging.Formatter("ROOT> %(message)s"))
+dup.warning("একটি event")              # নিজের handler + propagate হয়ে root handler = দুইবার
+dup.propagate = False
+dup.warning("propagate=False → একবার")
+
+# ---------- ৩) logger.exception — traceback সহ
+records = []
+class Capture(logging.Handler):
+    def emit(self, record): records.append(record)
+err = logging.getLogger("err"); err.handlers.clear(); err.propagate = False
+err.addHandler(Capture())
+try:
+    1 / 0
+except ZeroDivisionError:
+    err.exception("হিসাব ব্যর্থ order=%s", 42)       # level ERROR + exc_info
+r = records[0]
+print(r.levelname, r.getMessage(), "| exc:", r.exc_info[0].__name__)
+
+# ---------- ৪) structured JSON log + correlation id
+request_id = contextvars.ContextVar("request_id", default="-")
+
+class RequestIdFilter(logging.Filter):
+    def filter(self, record):
+        record.request_id = request_id.get()           # প্রতি record-এ id বসাও
+        return True
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        payload = {"level": record.levelname, "logger": record.name,
+                   "msg": record.getMessage(), "request_id": record.request_id}
+        if record.exc_info:
+            payload["exc_type"] = record.exc_info[0].__name__
+        return json.dumps(payload, ensure_ascii=False)
+
+js = logging.getLogger("svc"); js.handlers.clear(); js.propagate = False; js.setLevel(logging.INFO)
+hh = logging.StreamHandler(sys.stdout); hh.setFormatter(JsonFormatter()); hh.addFilter(RequestIdFilter())
+js.addHandler(hh)
+
+request_id.set("req-7f3a")
+js.info("payment started amount=%s", 500)
+try:
+    {}["k"]
+except KeyError:
+    js.exception("lookup failed")
+
+# ---------- ৫) lazy % formatting বনাম f-string
+class Expensive:
+    calls = 0
+    def __str__(self):
+        Expensive.calls += 1
+        return "big-repr"
+
+lg = logging.getLogger("lazy"); lg.handlers.clear(); lg.propagate = False; lg.setLevel(logging.WARNING)
+x = Expensive()
+lg.debug("value=%s", x)              # DEBUG বন্ধ → __str__ কখনো চলে না
+print("lazy calls:", Expensive.calls)
+lg.debug(f"value={x}")               # f-string আগেই string বানায়
+print("f-string calls:", Expensive.calls)</code></pre>
+
+  <h3>Best practices (senior checklist)</h3>
+  <ul>
+    <li><code>logger = logging.getLogger(__name__)</code> প্রতি module-এ; library-তে শুধু <code>NullHandler</code>।</li>
+    <li>কনফিগারেশন entry point-এ একবার; <code>dictConfig</code>/file/env অনুযায়ী level (<code>LOG_LEVEL</code>)।</li>
+    <li>Container-এ <b>stdout/stderr-এ log</b> (12-factor); file rotation নিজে না করে platform (Docker/K8s/journald) ও aggregator (ELK/Loki/CloudWatch) সামলাক। File হলে <code>RotatingFileHandler</code>/<code>TimedRotatingFileHandler</code>।</li>
+    <li><b>Structured log</b> (JSON): field দিয়ে query (<code>user_id</code>, <code>order_id</code>, <code>duration_ms</code>) — <code>extra={...}</code> বা structlog/python-json-logger।</li>
+    <li><b>Correlation/trace id</b> প্রতি request-এ; microservice-এ header দিয়ে propagate; async-এ <code>contextvars</code> (thread-local নয়)।</li>
+    <li><b>লগ-এ সংবেদনশীল তথ্য নয়</b>: password, token, card, PII — masking filter।</li>
+    <li>ERROR-এ <code>logger.exception</code>; <code>raise</code> আবার (অথবা log করে সামলাই — দুইবার log + raise নয়, noise)।</li>
+    <li>High-volume path-এ log সীমিত/sampled; asynchronous handler (<code>QueueHandler + QueueListener</code>) যাতে request I/O-তে আটকে না যায়।</li>
+  </ul>
+
+  <div class="trap">
+    <p>(১) Handler root ও child দুইখানে → duplicate line (উপরে দেখুন)। (২) <code>dictConfig</code>-এ <code>disable_existing_loggers</code> default <b>True</b> — আগে তৈরি logger নীরব হয়ে যায়। (৩) <code>logger.error(e)</code> traceback দেয় না — <code>exception()</code> বা <code>exc_info=True</code>। (৪) <code>logging.exception()</code> except-এর বাইরে ডাকলে "NoneType: None" traceback। (৫) f-string log message: খরচ + <code>%</code> থাকলে formatting error। (৬) ভাঙা message (<code>logger.info("a", b)</code>-এ placeholder নেই) → handler-এ <code>--- Logging error ---</code> (app crash করে না, ডিফল্টে stderr-এ)। (৭) Multiprocessing-এ একাধিক process একই file-এ লিখলে জট — <code>QueueHandler</code>/syslog/stdout।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Async/threaded app-এ request id কীভাবে প্রতিটি log-এ যায়? (<code>ContextVar</code> + Filter)</li>
+    <li><code>logging</code> বনাম <code>print</code> বনাম <code>structlog</code>/<code>loguru</code>?</li>
+    <li>Log level production-এ runtime-এ কীভাবে বদলাবেন? (admin endpoint / signal / config reload — <code>logger.setLevel</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>traceback</code>, <code>warnings</code>, এবং <code>assert</code> কেন <code>-O</code>-তে মুছে যায়</h2>
+  <div class="say">
+    <p><code>traceback</code> module exception-এর stack যেমন খুশি format/লগ করতে দেয় (<code>format_exc()</code>, <code>print_exception</code>, <code>TracebackException</code>)। <code>warnings</code> হলো "সতর্কবার্তা" (error নয়) — category (<code>DeprecationWarning</code>, <code>UserWarning</code>, <code>ResourceWarning</code>), filter (<code>ignore/default/error</code>), এবং test-এ <code>-W error</code>/<code>pytest.warns</code> দিয়ে কঠোর করা যায়। <code>assert</code> শুধু <b>debug-যাচাইয়ের</b> জন্য — <code>python -O</code>-তে বা <code>PYTHONOPTIMIZE</code>-এ <b>পুরোপুরি বাদ</b> হয়ে যায় (<code>__debug__ = False</code>)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import traceback, warnings, sys
+
+# ---- traceback
+def inner(): return 1 / 0
+def outer():
+    try:
+        inner()
+    except ZeroDivisionError as e:
+        raise RuntimeError("calc failed") from e       # chaining: __cause__
+
+try:
+    outer()
+except RuntimeError as e:
+    text = traceback.format_exc()
+    lines = [l for l in text.splitlines() if not l.startswith("  ")]
+    print("\n".join(lines))                              # শুধু শিরোনাম লাইনগুলো
+    print("cause:", type(e.__cause__).__name__)
+    tb = traceback.TracebackException.from_exception(e)
+    print([f.name for f in tb.stack])                    # frame-এর নাম
+
+# ---- warnings
+def old_api():
+    warnings.warn("old_api() deprecated, use new_api()", DeprecationWarning, stacklevel=2)
+    return 1
+
+with warnings.catch_warnings(record=True) as w:
+    warnings.simplefilter("always")                      # DeprecationWarning ডিফল্টে লুকানো থাকে
+    old_api()
+    print(len(w), w[0].category.__name__, str(w[0].message))
+
+with warnings.catch_warnings():
+    warnings.simplefilter("error")                       # warning-কে exception বানাও (CI-তে দরকারি)
+    try: old_api()
+    except DeprecationWarning as e: print("এখন error:", e)
+
+# ---- assert ও -O
+print("__debug__ =", __debug__)
+src = "assert False, 'check failed'\nprint('assert ছাড়িয়ে এলাম')"
+try:
+    exec(compile(src, "&lt;t&gt;", "exec", optimize=0))
+except AssertionError as e:
+    print("optimize=0 →", e)
+exec(compile(src, "&lt;t&gt;", "exec", optimize=1))          # -O-র সমান: assert মুছে গেছে</code></pre>
+
+  <div class="warn">
+    <p><b>কখনো <code>assert</code> দিয়ে validation/security নয়</b> (user input, permission, argument যাচাই) — <code>-O</code>-তে সব উধাও। এগুলোর জন্য <code>if ...: raise ValueError/PermissionError</code>। <code>assert</code> রাখুন internal invariant ও test-এর জন্য। আর <code>assert (cond, "msg")</code> (tuple) সবসময় সত্য — <code>SyntaxWarning</code> দেখুন।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>except Exception: pass</code> (bare/blanket swallow) সবচেয়ে ক্ষতিকর — bug নীরবে হারায়। অন্তত <code>logger.exception</code> করুন। <code>raise e</code> বনাম <code>raise</code>: প্রথমটি traceback-এ বাড়তি frame যোগ করে (Python 3-এ পার্থক্য ছোট কিন্তু <code>raise</code>-ই idiomatic)। <code>raise X from None</code> chain লুকায়, <code>from e</code> কারণ বাঁধে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>DeprecationWarning</code> কেন default-এ দেখা যায় না? (শুধু <code>__main__</code>-এ; <code>-W default</code> / pytest দেখায়)</li>
+    <li>Exception group/<code>except*</code> (3.11+)? <code>sys.excepthook</code>, <code>threading.excepthook</code>?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Coverage-এর অর্থ ও সীমা, flaky test, property-based testing, mutation testing</h2>
+  <div class="say">
+    <p><b>Coverage</b> মাপে "test চালানোর সময় কোন line/branch execute হলো" — <b>"ঠিকমতো যাচাই হলো কি না" মাপে না</b>। Assertion-ছাড়া test-ও ১০০% coverage দেয়। তাই coverage হলো <b>নিম্নসীমার সংকেত</b> (কী পরীক্ষিত নয় তা দেখায়), গুণমানের গ্যারান্টি নয়। <b>Branch coverage</b> (<code>--cov-branch</code>) line coverage-এর চেয়ে ভালো। <b>Flaky test</b> = একই code-এ কখনো পাস কখনো ফেল; এটি test suite-এর আস্থা নষ্ট করে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import unittest, sys
+
+def safe_div(a, b):
+    return a / b               # বাগ: b == 0 handle নেই
+
+class TestBad(unittest.TestCase):
+    def test_runs_but_asserts_nothing(self):
+        safe_div(10, 2)                 # ১০০% line coverage, কিন্তু কিছুই যাচাই নয়!
+
+res = unittest.TextTestRunner(stream=sys.stdout, verbosity=1).run(
+    unittest.defaultTestLoader.loadTestsFromTestCase(TestBad))
+print("পাস:", res.wasSuccessful(), "— অথচ divide-by-zero bug আছে")
+
+# ভালো test: edge case + আচরণ
+def safe_div2(a, b):
+    if b == 0:
+        raise ValueError("b must not be zero")
+    return a / b
+
+class TestGood(unittest.TestCase):
+    def test_normal(self): self.assertEqual(safe_div2(10, 4), 2.5)
+    def test_zero(self):
+        with self.assertRaisesRegex(ValueError, "zero"): safe_div2(1, 0)
+
+unittest.TextTestRunner(stream=sys.stdout, verbosity=1).run(
+    unittest.defaultTestLoader.loadTestsFromTestCase(TestGood))</code></pre>
+
+<pre><code class="language-bash">coverage run --branch -m pytest        # বা  pytest --cov=app --cov-branch
+coverage report -m --fail-under=85     # কোন line miss, threshold
+coverage html                          # htmlcov/index.html
+# .coveragerc:  [run] source=app  omit=*/migrations/*   [report] exclude_lines = pragma: no cover</code></pre>
+
+  <h3>Flaky test — কারণ ও প্রতিকার</h3>
+  <div class="tablewrap"><table>
+    <tr><th>কারণ</th><th>প্রতিকার</th></tr>
+    <tr><td>সময়/<code>sleep</code> ও race (async, thread)</td><td>fake clock, event/condition-এ অপেক্ষা (poll with timeout), <code>sleep</code> বাদ</td></tr>
+    <tr><td>Test-এর মধ্যে shared state (global, DB, file, cache)</td><td>প্রতি test-এ isolation (fixture, transaction rollback, tmp_path); <code>pytest-randomly</code> দিয়ে ধরুন</td></tr>
+    <tr><td>Order-dependency, random data</td><td>seed নির্দিষ্ট; hidden dependency সরান</td></tr>
+    <tr><td>বাইরের service/network</td><td>stub/fake/recorded (VCR), বা contract test</td></tr>
+    <tr><td>Time zone/locale/<code>now()</code></td><td>UTC, clock inject</td></tr>
+    <tr><td>Parallel run-এ port/file সংঘর্ষ</td><td>ephemeral port, unique temp path</td></tr>
+    <tr><td>Dict/set order, floating point</td><td>sorted, <code>approx</code></td></tr>
+  </table></div>
+
+<pre><code class="language-python"># ---- property-based testing (hypothesis) — static, pip install hypothesis
+from hypothesis import given, strategies as st
+
+def encode(s): return s[::-1]
+def decode(s): return s[::-1]
+
+@given(st.text())
+def test_roundtrip(s):                        # hypothesis শত শত অদ্ভুত input বানায়
+    assert decode(encode(s)) == s
+
+@given(st.lists(st.integers()))
+def test_sorted_properties(xs):
+    out = sorted(xs)
+    assert len(out) == len(xs)                              # দৈর্ঘ্য অপরিবর্তিত
+    assert all(a &lt;= b for a, b in zip(out, out[1:]))        # sorted
+# fail করলে hypothesis ক্ষুদ্রতম counter-example (shrinking) দেখায়</code></pre>
+
+  <ul>
+    <li><b>Property-based testing:</b> উদাহরণ নয়, <b>সর্বজনীন সূত্র</b> (round-trip, idempotence, invariant) লেখেন; framework random/edge input (খালি, বিশাল, unicode, <code>NaN</code>) বানিয়ে ভাঙার চেষ্টা করে এবং shrink করে।</li>
+    <li><b>Mutation testing</b> (<code>mutmut</code>, <code>cosmic-ray</code>): code-এ ইচ্ছাকৃত bug (যেমন <code>&lt;</code> → <code>&lt;=</code>) ঢুকিয়ে দেখে test ধরে কি না — coverage-এর চেয়ে test-মান বেশি বলে।</li>
+    <li><b>Snapshot/golden/characterization test</b> legacy ও জটিল output-এর জন্য। <b>Contract test</b> microservice-এ।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Coverage ৮০% target, তাহলে ভালো test" — Goodhart's law: লক্ষ্য হয়ে গেলে মাপ অর্থহীন। Flaky test <code>retry</code>/<code>pytest-rerunfailures</code> দিয়ে ঢেকে ফেলা সাময়িক band-aid; মূল কারণ ঠিক করুন, নইলে quarantine করে ticket রাখুন। CI-তে ধীর flaky suite মানে মানুষ red build উপেক্ষা করতে শেখে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কত coverage যথেষ্ট? (প্রসঙ্গ-নির্ভর; critical path-এ branch + mutation, বাকিতে যুক্তিসঙ্গত থ্রেশহোল্ড, diff-coverage)</li>
+    <li>Test run ধীর হলে? (<code>--durations</code>, xdist, DB fixture scope, mock সস্তা external, test-ভাগ করা)</li>
+    <li>E2E test কখন ও কীভাবে ছোট রাখবেন? (critical user journey, smoke)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Async code test করা এবং Django/FastAPI service-এর test strategy</h2>
+  <div class="say">
+    <p>Async function test করতে event loop লাগে: <code>unittest.IsolatedAsyncioTestCase</code> (stdlib) বা <code>pytest-asyncio</code>/<code>anyio</code>। Coroutine mock-এ <code>AsyncMock</code>; <code>await</code> করা হয়েছে কি না <code>assert_awaited*</code> দিয়ে। Web service-এ: বেশিরভাগ business logic সরল function/service-এ রেখে unit test; API layer-এ <code>TestClient</code>/<code>APIClient</code> দিয়ে integration; DB real (transaction rollback); বাইরের API fake; অল্প E2E।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import asyncio
+from unittest.mock import AsyncMock, patch
+
+async def get_user_name(client, uid):
+    data = await client.get(f"/users/{uid}")
+    return data["name"].upper()
+
+async def main():
+    client = AsyncMock()
+    client.get.return_value = {"name": "rafi"}
+    print(await get_user_name(client, 7))
+    client.get.assert_awaited_once_with("/users/7")
+
+    # side_effect দিয়ে exception / ক্রমিক
+    client.get.side_effect = [{"name": "a"}, TimeoutError("slow")]
+    print(await get_user_name(client, 1))
+    try:
+        await get_user_name(client, 2)
+    except TimeoutError as e:
+        print("timeout path:", e)
+
+    # concurrency-র আচরণ test: gather + অপেক্ষাহীন fake
+    async def fake_get(path):                        # async side_effect → AsyncMock নিজে await করে
+        await asyncio.sleep(0)                       # real sleep নয়
+        return {"name": f"u{path[-1]}"}
+    client.get.side_effect = fake_get
+    names = await asyncio.gather(*(get_user_name(client, i) for i in range(3)))
+    print(names)
+
+await main()   # নিজের মেশিনে: asyncio.run(main())</code></pre>
+
+<pre><code class="language-python"># ---------- unittest-এ (stdlib) ----------
+import unittest
+class TestAsync(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self): self.client = AsyncMock()
+    async def test_name(self):
+        self.client.get.return_value = {"name": "x"}
+        self.assertEqual(await get_user_name(self.client, 1), "X")
+
+# ---------- pytest-asyncio ----------
+import pytest
+@pytest.mark.asyncio
+async def test_name(): ...
+# pyproject:  [tool.pytest.ini_options]  asyncio_mode = "auto"
+
+# ---------- FastAPI: dependency override (DI = test-সহজ) ----------
+# from fastapi.testclient import TestClient
+# app.dependency_overrides[get_db] = lambda: fake_db
+# client = TestClient(app); assert client.get("/items/1").status_code == 200
+
+# ---------- Django ----------
+# @pytest.mark.django_db
+# def test_orders(client, django_assert_num_queries):
+#     with django_assert_num_queries(2):          # N+1 regression ঠেকায়
+#         client.get("/orders/")</code></pre>
+
+  <h3>Service test strategy (সংক্ষেপে)</h3>
+  <div class="tablewrap"><table>
+    <tr><th>স্তর</th><th>কী test</th><th>Double</th></tr>
+    <tr><td>Unit (domain/service)</td><td>business rule, edge case</td><td>সীমানা fake (clock, mailer, payment); DB নয়</td></tr>
+    <tr><td>Integration (repo/ORM)</td><td>query, constraint, migration</td><td>real DB (Docker/testcontainers/transaction rollback)</td></tr>
+    <tr><td>API (view/route)</td><td>status code, validation, auth, serialization</td><td>test client; বাইরের API stub; dependency override</td></tr>
+    <tr><td>Contract</td><td>consumer ↔ provider schema</td><td>Pact/OpenAPI validation</td></tr>
+    <tr><td>E2E/smoke</td><td>critical user journey</td><td>staging, real stack, অল্প সংখ্যক</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Async test-এ <code>asyncio.sleep(real)</code> দিয়ে "অপেক্ষা" করা flaky এবং ধীর — event/<code>Future</code> বা fake time ব্যবহার করুন। <code>Mock()</code> দিয়ে coroutine function mock করলে <code>await</code> TypeError দেয় — <code>AsyncMock</code> (3.8+; <code>patch</code> async function দেখলে নিজে AsyncMock বানায়)। "Event loop is closed"/leaked task warning — task cancel/await না করা।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Test database কীভাবে সাজাবেন যাতে parallel (xdist) ও দ্রুত হয়? (প্রতি worker আলাদা DB/schema, rollback)</li>
+    <li>CI pipeline-এ test ক্রম? (lint/type → unit → integration → E2E; fail-fast; cache)</li>
+    <li>Third-party API test-এ VCR/recorded vs stub? (drift ঝুঁকি, contract)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>consumer.py</code>-তে <code>from utils import fetch</code>; test-এ <code>patch("utils.fetch")</code> করেছেন, তবু আসল function চলছে। কারণ?</p>
+  <ul>
+    <li>patch decorator ভুল ক্রমে</li>
+    <li data-correct><code>consumer</code>-এর namespace-এ <code>fetch</code> আলাদা binding; <code>patch("consumer.fetch")</code> করতে হবে</li>
+    <li>Mock অসমর্থিত</li>
+    <li><code>return_value</code> দেওয়া হয়নি</li>
+  </ul>
+  <div class="explain">Patch করুন যেখানে নামটি lookup হয়, যেখানে সংজ্ঞায়িত সেখানে নয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>mock = Mock()</code>; test-এ <code>mock.sendd(...)</code> (typo) চলে গেল, পাস করল। কীভাবে ঠেকাবেন?</p>
+  <ul>
+    <li>কিছু করার নেই</li>
+    <li data-correct><code>Mock(spec=Real)</code> বা <code>create_autospec</code>/<code>patch(..., autospec=True)</code></li>
+    <li>MagicMock ব্যবহার</li>
+    <li><code>assert_called()</code> যোগ</li>
+  </ul>
+  <div class="explain">Plain Mock যেকোনো attribute বানায়; spec আসল interface বাধ্য করে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>app</code> logger-এ DEBUG-level console handler আছে; <code>app.db</code> logger-এ <code>warning()</code> দিলে এবং root-এও একটি handler থাকলে কয়বার print? (<code>propagate=True</code> সর্বত্র)</p>
+  <ul>
+    <li>০ বার</li>
+    <li>১ বার</li>
+    <li data-correct>২ বার — <code>app</code>-এর handler + propagate হয়ে root-এর handler</li>
+    <li>৩ বার</li>
+  </ul>
+  <div class="explain">Record parent-এর সব handler-এ যায় (যদি handler-এর level পেরোয়)। একই handler দুই জায়গায় বসালে duplicate; <code>propagate=False</code> দিয়ে ঠিক করুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>logger.debug(f"user={expensive_obj}")</code> বনাম <code>logger.debug("user=%s", expensive_obj)</code> — পার্থক্য?</p>
+  <ul>
+    <li>কোনো পার্থক্য নেই</li>
+    <li data-correct>f-string সবসময় আগে string বানায়; % + argument হলে level বন্ধ থাকলে formatting-ই হয় না</li>
+    <li>f-string দ্রুততর</li>
+    <li>% format Python 3-এ deprecated</li>
+  </ul>
+  <div class="explain">Lazy formatting হলো logging-এর নিজস্ব কৌশল; f-string এ খরচ + অপ্রয়োজনীয় <code>__str__</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Production-এ user-এর <code>is_admin</code> যাচাইয়ে <code>assert user.is_admin</code> লিখেছেন। সমস্যা?</p>
+  <ul>
+    <li>সমস্যা নেই</li>
+    <li data-correct><code>python -O</code>-তে assert মুছে যায় — permission check উধাও; <code>if not ...: raise PermissionError</code></li>
+    <li>assert exception বদলে দেয়</li>
+    <li>শুধু test-এ চলে</li>
+  </ul>
+  <div class="explain">assert debug-সাহায্য; validation/security-তে নয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) ১০০% coverage আছে, তবু production-এ bug। সবচেয়ে সম্ভাব্য ব্যাখ্যা?</p>
+  <ul>
+    <li>Coverage tool ভুল</li>
+    <li data-correct>Line execute হয়েছে কিন্তু আচরণ assert করা হয়নি/edge case ও branch পরীক্ষিত নয়</li>
+    <li>Python-এর bug</li>
+    <li>Test বেশি</li>
+  </ul>
+  <div class="explain">Coverage execution মাপে, correctness নয়। Branch coverage, mutation testing, property-based testing সাহায্য করে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) <code>PYTHONBREAKPOINT=0</code> কী করে?</p>
+  <ul>
+    <li><code>pdb</code>-কে দ্রুত করে</li>
+    <li data-correct>সব <code>breakpoint()</code> call নিষ্ক্রিয় করে (production-এ ভুলে থাকা breakpoint থেকে বাঁচায়)</li>
+    <li>Assert বন্ধ করে</li>
+    <li>Debug mode চালু করে</li>
+  </ul>
+  <div class="explain"><code>breakpoint()</code> <code>sys.breakpointhook</code> ডাকে, যা এই environment variable দেখে।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">AAA pattern?</div><div class="b">Arrange (প্রস্তুতি) → Act (একটি ক্রিয়া) → Assert (ফলাফল)।</div></div>
+  <div class="fcard"><div class="f">Stub, Fake, Mock, Spy?</div><div class="b">Stub = নির্ধারিত উত্তর; Fake = কাজের সরল বিকল্প; Mock = interaction যাচাই; Spy = আসল চালিয়ে record।</div></div>
+  <div class="fcard"><div class="f">Where to patch?</div><div class="b">যে module-এ নাম lookup হয় — <code>from x import y</code> হলে <code>consumer.y</code>, <code>import x</code> হলে <code>x.y</code>।</div></div>
+  <div class="fcard"><div class="f">pytest fixture scope?</div><div class="b"><code>function</code> (default), <code>class</code>, <code>module</code>, <code>package</code>, <code>session</code>। <code>yield</code> = teardown।</div></div>
+  <div class="fcard"><div class="f"><code>spec</code> বনাম <code>autospec</code>?</div><div class="b">spec: attribute নাম সীমাবদ্ধ; autospec: signature-ও যাচাই (ভুল argument → TypeError)।</div></div>
+  <div class="fcard"><div class="f">Logger level বনাম handler level?</div><div class="b">দুটোই পেরোতে হবে। Propagate হলে parent logger-এর level দেখা হয় না, শুধু তার handler-এর level।</div></div>
+  <div class="fcard"><div class="f"><code>logger.exception</code>?</div><div class="b">except block-এ ERROR + traceback; <code>exc_info=True</code>-এর shorthand।</div></div>
+  <div class="fcard"><div class="f"><code>breakpoint()</code> বনাম <code>pdb.set_trace()</code>?</div><div class="b">3.7+ — <code>breakpoint()</code> hook-able (<code>PYTHONBREAKPOINT</code>), ছোট। একই কাজ।</div></div>
+  <div class="fcard"><div class="f">Coverage-এর সীমা?</div><div class="b">Execution মাপে, correctness নয়। Assertion ছাড়াও ১০০%।</div></div>
+  <div class="fcard"><div class="f">Flaky test-এর সাধারণ কারণ?</div><div class="b">shared state, সময়/sleep/race, order-dependency, বাইরের network, random।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Pyramid: অনেক unit, কিছু integration, অল্প E2E; AAA; behavior test করুন, implementation নয়; TDD = Red-Green-Refactor।</li>
+  <li><code>unittest</code>: <code>setUp/tearDown</code>, <code>addCleanup</code>, <code>subTest</code>, <code>assertRaises</code>, <code>assertAlmostEqual</code>।</li>
+  <li><code>pytest</code>: plain assert, fixtures (scope + yield + conftest), <code>parametrize</code>, marks, <code>monkeypatch</code>, <code>tmp_path</code>, <code>capsys/caplog</code>, plugins (cov, xdist, asyncio, django, mock)।</li>
+  <li><code>mock</code>: <code>return_value</code>/<code>side_effect</code>, <code>spec/autospec</code>, <code>assert_called_once_with</code>; <b>যেখানে lookup সেখানে patch</b>।</li>
+  <li>সীমানা mock/fake (network, clock, FS); নিজের code নয়; DB real; DI দিয়ে testable design; over-mocking = smell।</li>
+  <li><code>pdb</code>: <code>n s c r l p pp b u d w q</code>; <code>breakpoint()</code>, <code>PYTHONBREAKPOINT=0</code>, <code>python -m pdb</code>, <code>pdb.pm()</code>।</li>
+  <li>logging: <code>getLogger(__name__)</code>, logger+handler level, propagate (parent level নয়), <code>dictConfig</code>, <code>logger.exception</code>, JSON + correlation id, lazy <code>%s</code>।</li>
+  <li><code>assert</code> <code>-O</code>-তে মুছে যায় → validation-এ নয়; <code>warnings</code> → CI-তে <code>error</code>।</li>
+  <li>Coverage ≠ গুণমান; branch coverage, mutation, hypothesis; flaky test-এর মূল কারণ ঠিক করুন।</li>
+  <li>Async: <code>AsyncMock</code>, <code>IsolatedAsyncioTestCase</code>/<code>pytest-asyncio</code>; real <code>sleep</code> নয়।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- Logging level simulator ---------- */
+  var LV=[["NOTSET",0],["DEBUG",10],["INFO",20],["WARNING",30],["ERROR",40],["CRITICAL",50]];
+  function fill(id,def){var s=document.getElementById(id);s.innerHTML=LV.map(function(l){return '<option value="'+l[1]+'"'+(l[1]===def?" selected":"")+'>'+l[0]+'</option>';}).join("");s.onchange=sim;}
+  var rootSel=document.getElementById("lgRoot");
+  fill("lgRoot",30);fill("lgApp",10);fill("lgDb",0);fill("lgCon",20);fill("lgFile",40);
+  ["lgConOn","lgFileOn","lgProp"].forEach(function(i){document.getElementById(i).onchange=sim;});
+  var tbl=document.getElementById("lgTable"), lg=document.getElementById("lgLog");
+  function nm(v){for(var i=0;i<LV.length;i++)if(LV[i][1]===v)return LV[i][0];return v;}
+  function v(id){return +document.getElementById(id).value;}
+  function ck(id){return document.getElementById(id).checked;}
+  function pill(ok,t){return '<span class="pill '+(ok?"g":"r")+'">'+t+'</span>';}
+  function sim(){
+    var root=v("lgRoot"),app=v("lgApp"),db=v("lgDb"),con=v("lgCon"),file=v("lgFile");
+    var conOn=ck("lgConOn"),fileOn=ck("lgFileOn"),prop=ck("lgProp");
+    var eff=db||app||root||30;
+    var rows='<tr><th>Record</th><th>Logger check (effective '+nm(eff)+')</th><th>Console @app ('+nm(con)+')</th><th>File @root ('+nm(file)+')</th><th>lastResort</th></tr>';
+    var notes=[];
+    LV.slice(1).forEach(function(l){
+      var lvl=l[1],pass=lvl>=eff,c="—",f="—",lr="—";
+      if(!pass){rows+='<tr><td>'+l[0]+'</td><td>'+pill(false,"বাদ ("+lvl+" < "+eff+")")+'</td><td>—</td><td>—</td><td>—</td></tr>';return;}
+      var found=false;
+      if(prop){
+        if(conOn){found=true;c=pill(lvl>=con,lvl>=con?"✓ print":"✗ handler level");}else c="(handler নেই)";
+        if(fileOn){found=true;f=pill(lvl>=file,lvl>=file?"✓ write":"✗ handler level");}else f="(handler নেই)";
+      } else { c="(propagate বন্ধ)"; f="(propagate বন্ধ)"; }
+      if(!found){lr=pill(lvl>=30,lvl>=30?"✓ stderr (WARNING+)":"✗ চুপ");}
+      rows+='<tr><td>'+l[0]+'</td><td>'+pill(true,"পাস ("+lvl+" ≥ "+eff+")")+'</td><td>'+c+'</td><td>'+f+'</td><td>'+lr+'</td></tr>';
+    });
+    tbl.innerHTML=rows;
+    notes.push('Effective level = '+nm(eff)+' ('+(db?'"app.db" নিজের level':app?'"app" থেকে inherit':'root থেকে inherit')+')।');
+    if(prop) notes.push('Propagate: record "app"-এর handler → root-এর handler-এ যায়; "app" ও root logger-এর নিজস্ব level এখানে দেখা হয় না — শুধু handler level।');
+    else notes.push('Propagate বন্ধ: "app.db"-তে নিজস্ব handler নেই → কোনো handler না পেলে lastResort (WARNING+)।');
+    if(db===0&&app===0&&root===30) notes.push('সব NOTSET হলে root-এর default WARNING প্রযোজ্য।');
+    lg.textContent=notes.join("\n");
+  }
+  sim();
+
+  /* ---------- Patch target explainer ---------- */
+  var imp=document.getElementById("ptImp"),tg=document.getElementById("ptTgt"),st=document.getElementById("ptStage"),pl=document.getElementById("ptLog");
+  function pt(){
+    var i=imp.value,t=tg.value,ok,msg,uDict,cDict,tgtLabel;
+    if(i==="from"){uDict='utils.__dict__  = { fetch → <b>function F</b> }';cDict='consumer.__dict__ = { fetch → <b>function F</b>  (import-এর সময় আলাদা binding) }';}
+    else{uDict='utils.__dict__  = { fetch → <b>function F</b> }';cDict='consumer.__dict__ = { utils → <b>module utils</b> }   // call-এর সময় utils.fetch lookup';}
+    if(i==="from"&&t==="utils"){ok=false;uDict=uDict.replace("function F","MOCK");msg="❌ কাজ করেনি: utils.fetch বদলালো, কিন্তু consumer.fetch এখনও আসল function F-কে ধরে আছে। আসল function চলবে।";}
+    else if(i==="from"&&t==="consumer"){ok=true;cDict=cDict.replace("function F","MOCK");msg="✅ সঠিক: consumer-এর নিজের নাম fetch বদলানো হলো — consumer.run() এখন mock পায়।";}
+    else if(i==="mod"&&t==="utils"){ok=true;uDict=uDict.replace("function F","MOCK");msg="✅ কাজ করে: consumer প্রতিবার utils.fetch lookup করে, তাই utils module-এর attribute বদলালেই mock ধরা পড়ে।";}
+    else{ok=false;msg="❌ AttributeError: &lt;module 'consumer'&gt; does not have the attribute 'fetch' — consumer-এ fetch নামই নেই (সে শুধু utils ধরে আছে)।";}
+    st.innerHTML=uDict+"<br>"+cDict+"<br><br>patch(\""+(t==="utils"?"utils.fetch":"consumer.fetch")+"\")";
+    pl.innerHTML=msg;
+  }
+  imp.onchange=pt;tg.onchange=pt;pt();
+})();
+</script>
+</body>
+</html>

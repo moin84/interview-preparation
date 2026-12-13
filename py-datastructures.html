@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>List, Tuple, Set, Dict — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-datastructures">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Basic · টপিক ৩</span>
+  <h1>List, Tuple, Set, Dict — ভেতরের গল্প</h1>
+  <p class="lead">"List mutable, tuple immutable" — এই এক লাইনে interview শেষ হয় না। Senior level-এ জানতে চাইবে: dict কেন O(1)? hash collision হলে কী হয়? কেন list-এর key হয় না? <code>sort()</code> আর <code>sorted()</code>-এর পার্থক্য কী, Timsort stable কেন? এই পেজে চারটি structure-এর mutability, hashability, Big-O, internals ও practical gotcha একসাথে শিখবেন — সাথে আছে নিজের হাতে চালানো hash table simulator।</p>
+  <div class="meta-row"><span>⏱ ~৪০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Hash Table Simulator + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> চারটি built-in collection কে দুটি প্রশ্ন দিয়ে ভাগ করা যায় — <i>বদলানো যায় কি?</i> আর <i>hash-ভিত্তিক কি?</i> নিচের diagram-টি মুখস্থ রাখুন, কারণ প্রায় সব follow-up এই ছকের ভেতরেই পড়ে।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  A["Python built-in collections"] --> B["Sequence<br/>(ক্রম আছে, index করা যায়)"]
+  A --> C["Hash-based<br/>(key/element হ্যাশযোগ্য হতে হবে)"]
+  B --> L["list<br/>mutable · dynamic array<br/>[1, 2, 3]"]
+  B --> T["tuple<br/>immutable · fixed array<br/>(1, 2, 3)"]
+  C --> D["dict<br/>mutable · key→value<br/>insertion-ordered (3.7+)"]
+  C --> S["set<br/>mutable · unique elements<br/>unordered"]
+  C --> F["frozenset<br/>immutable set<br/>hashable"]
+  T -. "সব element hashable হলে<br/>নিজেও hashable" .-> C
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>List, Tuple, Set, Dict-এর পার্থক্য কী?</h2>
+  <div class="say">
+    <p><b>list</b> — ordered, mutable, duplicate চলে। <b>tuple</b> — ordered, <i>immutable</i>, duplicate চলে। <b>set</b> — mutable, unique element, কোনো নির্ভরযোগ্য order নেই, element অবশ্যই hashable। <b>dict</b> — mutable key→value mapping, key unique ও hashable, Python 3.7+ থেকে <i>insertion order</i> গ্যারান্টিযুক্ত। Lookup-এ list/tuple O(n), কিন্তু set/dict গড়ে O(1) কারণ ভেতরে <b>hash table</b>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>list</code></th><th><code>tuple</code></th><th><code>set</code></th><th><code>dict</code></th></tr>
+    <tr><td><b>Literal</b></td><td><code>[1, 2]</code></td><td><code>(1, 2)</code> বা <code>1, 2</code></td><td><code>{1, 2}</code></td><td><code>{"a": 1}</code></td></tr>
+    <tr><td><b>Mutable</b></td><td>হ্যাঁ</td><td>না</td><td>হ্যাঁ</td><td>হ্যাঁ</td></tr>
+    <tr><td><b>Ordered</b></td><td>হ্যাঁ</td><td>হ্যাঁ</td><td>না (arbitrary)</td><td>হ্যাঁ — insertion order (3.7+)</td></tr>
+    <tr><td><b>Duplicate</b></td><td>চলে</td><td>চলে</td><td>না</td><td>key না, value চলে</td></tr>
+    <tr><td><b>Index করা</b></td><td><code>x[0]</code></td><td><code>x[0]</code></td><td>না</td><td><code>x[key]</code></td></tr>
+    <tr><td><b>Hashable?</b></td><td>না</td><td>শর্তসাপেক্ষ</td><td>না (<code>frozenset</code> হ্যাঁ)</td><td>না</td></tr>
+    <tr><td><b>Element-এর শর্ত</b></td><td>কিছু না</td><td>কিছু না</td><td>hashable</td><td>key hashable</td></tr>
+    <tr><td><b>Internal</b></td><td>Dynamic array of pointers</td><td>Fixed array of pointers</td><td>Hash table (value ছাড়া)</td><td>Compact hash table</td></tr>
+    <tr><td><b>Empty literal</b></td><td><code>[]</code></td><td><code>()</code></td><td><code>set()</code> — <code>{}</code> নয়!</td><td><code>{}</code></td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>L = [3, 1, 3]
+T = (3, 1, 3)
+S = {3, 1, 3}
+D = {"a": 1, "b": 1, "a": 2}      # "a" দুবার: শেষেরটা জেতে
+
+print("list :", L, "| tuple:", T)
+print("set  :", S, "(duplicate বাদ)")
+print("dict :", D, "(key unique, value duplicate চলে)")
+
+print("\ntype({})      :", type({}).__name__)      # dict!
+print("type(set())   :", type(set()).__name__)
+print("type((1))     :", type((1)).__name__)       # int — comma-ই tuple বানায়
+print("type((1,))    :", type((1,)).__name__)
+
+# unhashable হলে set/dict-key হবে না
+for bad in ([1], {"x": 1}):
+    try:
+        {bad}
+    except TypeError as e:
+        print("TypeError:", e)</code></pre>
+
+  <div class="warn">
+    <p>Source note: "set mutable and have no duplicate; dict keys do not allow duplicates" — সঠিক, কিন্তু অসম্পূর্ণ। Set-এর order নিয়ে কোনো গ্যারান্টি নেই (আজকের CPython-এ ছোট int-এর ক্ষেত্রে sorted দেখালেও তা নির্ভরযোগ্য নয়); আর string-key set-এর order <b>প্রতি run-এ আলাদা</b> হতে পারে (hash randomization)। Dict-এর order ভাষার spec-এ গ্যারান্টিযুক্ত (3.7+), CPython 3.6-এ implementation detail ছিল।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কখন কোনটি বেছে নেবেন? (membership/dedupe → set; fixed record → tuple/namedtuple; ordered growable → list; key দিয়ে lookup → dict)</li>
+    <li><code>frozenset</code> কী ও কখন লাগে? (set-এর key বা dict-এর key হিসেবে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Time Complexity (Big-O) টেবিল ও List-এর internals (dynamic array)</h2>
+  <div class="say">
+    <p>CPython <code>list</code> আসলে <b>dynamic array of pointers</b> — object-গুলো আলাদা জায়গায়, list শুধু তাদের address রাখে। তাই <code>x[i]</code> O(1), <code>append</code> <b>amortized O(1)</b> (মাঝে মাঝে over-allocated জায়গা ফুরোলে resize), কিন্তু মাঝখানে <code>insert</code>/<code>pop(0)</code>/<code>del</code> O(n) কারণ element shift করতে হয়। <code>x in list</code> O(n); কিন্তু <code>x in set/dict</code> গড়ে O(1)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Operation</th><th>list</th><th>tuple</th><th>dict</th><th>set</th><th>deque</th></tr>
+    <tr><td>Index / get <code>x[i]</code>, <code>d[k]</code></td><td>O(1)</td><td>O(1)</td><td>O(1) avg</td><td>—</td><td>O(1) প্রান্তে, মাঝে O(n)</td></tr>
+    <tr><td>Append (শেষে)</td><td>O(1) amortized</td><td>—</td><td>O(1) avg (set item)</td><td>O(1) avg (add)</td><td>O(1)</td></tr>
+    <tr><td>Insert / pop শুরুতে</td><td><b>O(n)</b></td><td>—</td><td>—</td><td>—</td><td><b>O(1)</b></td></tr>
+    <tr><td>Pop শেষ থেকে</td><td>O(1)</td><td>—</td><td>O(1) (<code>popitem</code>)</td><td>—</td><td>O(1)</td></tr>
+    <tr><td><code>in</code> (membership)</td><td><b>O(n)</b></td><td><b>O(n)</b></td><td>O(1) avg</td><td>O(1) avg</td><td>O(n)</td></tr>
+    <tr><td>Delete by value/key</td><td>O(n)</td><td>—</td><td>O(1) avg</td><td>O(1) avg</td><td>O(n)</td></tr>
+    <tr><td>Iterate</td><td>O(n)</td><td>O(n)</td><td>O(n)</td><td>O(n)</td><td>O(n)</td></tr>
+    <tr><td>Slice <code>x[a:b]</code></td><td>O(k) (k = length)</td><td>O(k)</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Sort</td><td>O(n log n)</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+    <tr><td>Union / intersection</td><td>—</td><td>—</td><td>—</td><td>O(len a + len b) / O(min) avg</td><td>—</td></tr>
+    <tr><td>Copy</td><td>O(n)</td><td>O(1) (একই object ফেরত)</td><td>O(n)</td><td>O(n)</td><td>O(n)</td></tr>
+    <tr><td><b>Worst case (hash collision)</b></td><td>—</td><td>—</td><td>O(n)</td><td>O(n)</td><td>—</td></tr>
+  </table></div>
+
+  <h3>List over-allocation: amortized O(1) কীভাবে</h3>
+  <p>List ছোট হলে প্রতিবার ঠিক একটি slot বাড়ায় না। CPython (<code>list_resize</code>) প্রায় <code>new_size + (new_size &gt;&gt; 3) + 6</code> পরিমাণ জায়গা নেয় (~১২.৫% extra) — তাই n-টি append-এ resize হয় কেবল O(log n) বার। নিচে সেই "ধাপ" দেখুন।</p>
+<pre><code class="language-python" data-run>import sys
+
+lst = []
+last = sys.getsizeof(lst)
+print("len  size(bytes)   ← শুধু size বদলালেই print")
+print(f"{0:3}  {last:5}")
+for i in range(1, 60):
+    lst.append(i)
+    sz = sys.getsizeof(lst)
+    if sz != last:                 # resize হয়েছে
+        print(f"{len(lst):3}  {sz:5}   (+{sz - last} bytes = {(sz - last)//8} slot)")
+        last = sz
+
+# preallocation: আগে থেকে জানলে [None]*n
+pre = [None] * 10
+print("\n[None]*10 size:", sys.getsizeof(pre), "bytes")
+# list comprehension থেকে বানালে exact-fit হয় না, কিন্তু ছোট
+print("list(range(10)) size:", sys.getsizeof(list(range(10))), "bytes")</code></pre>
+
+  <div class="why">
+    <p><b>Amortized analysis:</b> n-টা append-এর মোট খরচ O(n) (geometric growth), তাই গড়ে প্রতিটি O(1)। কিন্তু একটি নির্দিষ্ট append কখনো O(n) হতে পারে (copy হলে) — latency-sensitive কোডে এটি spike হিসেবে দেখা যায়। <code>pop()</code> করলে list মাঝে মাঝে shrink হয় (ক্ষমতার অর্ধেকের নিচে নামলে)।
+    <br><b>Why pointer array?</b> list-এ যেকোনো type রাখা যায় (heterogeneous), আর <code>x[i]</code> = base + i × 8 — pointer arithmetic। কিন্তু cache locality খারাপ (object ছড়ানো) — এজন্য numeric কাজে <code>array</code>/<code>numpy</code> দ্রুত।</p>
+  </div>
+
+  <div class="trap">
+    <p>"<code>list.append</code> O(1)" বললে <b>amortized</b> বলুন। আর "<code>x in lst</code> O(1)" একদম ভুল — O(n)। Loop-এর ভেতরে <code>if x in big_list</code> হলো সবচেয়ে সাধারণ hidden O(n²) — সেটি set বানিয়ে সমাধান করুন।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import timeit
+
+items = list(range(5000))
+as_set = set(items)
+target = 4999                      # list-এর একদম শেষে (worst case)
+
+t_list = timeit.timeit(lambda: target in items, number=500)
+t_set  = timeit.timeit(lambda: target in as_set, number=500)
+print(f"list lookup : {t_list*1000:.2f} ms")
+print(f"set  lookup : {t_set*1000:.2f} ms")
+print(f"set প্রায় {t_list/t_set:.0f} গুণ দ্রুত (সংখ্যা আপনার মেশিনে আলাদা হবে)")</code></pre>
+
+  <div class="follow"><ul>
+    <li><code>list.insert(0, x)</code> বারবার করলে কেমন? (O(n²) — <code>collections.deque</code> ব্যবহার করুন)</li>
+    <li>Python list কি linked list? (না — array; linked list-এর মতো O(1) insert পাবেন না)</li>
+    <li><code>sys.getsizeof(list)</code> কি element-এর size ধরে? (না — শুধু list-এর pointer array)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Hash Table কী এবং Dictionary-র সাথে এর সম্পর্ক কী? (Collision, Load Factor, Compact Dict)</h2>
+  <div class="say">
+    <p><b>Hash table</b> হলো এমন structure যা key-কে <code>hash(key)</code> দিয়ে একটি পূর্ণসংখ্যায় বদলে সেটাকে array-র index বানায়, ফলে key থেকে সরাসরি slot-এ যাওয়া যায় — গড়ে O(1)। Python <code>dict</code> হলো <b>open addressing</b> hash table: collision হলে অন্য খালি slot probe করে খোঁজে (chaining নয়)। 3.6+ থেকে <b>compact dict</b>: ছোট একটি <i>indices</i> array + insertion-order <i>entries</i> array, তাই order সংরক্ষিত আর memory কম। <code>set</code>-ও একই ধরনের hash table, শুধু value নেই।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart TD
+  K["key = 'apple'"] --> H["h = hash(key)"]
+  H --> I["i = h &amp; mask<br/>(mask = size - 1)"]
+  I --> Q{"indices[i] কী?"}
+  Q -- "খালি (EMPTY)" --> NF["KeyError / insert করার জায়গা"]
+  Q -- "entry আছে" --> E{"stored hash == h<br/>এবং (key is stored_key<br/>বা key == stored_key)?"}
+  E -- "হ্যাঁ" --> FOUND["পাওয়া গেছে → value ফেরত"]
+  E -- "না (collision)" --> P["probe: i = (5*i + perturb + 1) &amp; mask<br/>perturb &gt;&gt;= 5"]
+  P --> Q
+  Q -- "DUMMY (মুছে ফেলা)" --> P
+  </pre>
+
+  <h3>ধাপে ধাপে</h3>
+  <ol>
+    <li><b>Hash:</b> <code>hash(key)</code> — একই মানের (equal) key-র hash সবসময় এক হতে হবে।</li>
+    <li><b>Index:</b> table size সবসময় ২-এর power, তাই <code>h &amp; (size-1)</code> (modulo-র সস্তা রূপ)।</li>
+    <li><b>Collision:</b> দুই আলাদা key একই slot-এ পড়লে probing। CPython-এ pseudo-random probe: <code>i = (5*i + 1 + perturb) &amp; mask</code>, <code>perturb &gt;&gt;= 5</code> — hash-এর <i>সব bit</i> ধীরে ধীরে কাজে লাগায়, ফলে clustering কমে।</li>
+    <li><b>Match যাচাই:</b> প্রথমে stored hash তুলনা (সস্তা), তারপর <code>is</code>, শেষে <code>==</code> (<code>__eq__</code>)।</li>
+    <li><b>Load factor:</b> table ২/৩ ভরলে resize (প্রায় ৩ গুণ জায়গা চেয়ে, ২-এর power-এ round up) এবং সব entry rehash — এই resize-টাই insert-কে "amortized" O(1) বানায়।</li>
+    <li><b>Delete:</b> slot খালি করা যায় না (probe chain ভেঙে যেত); তাই <code>DUMMY</code> marker রাখা হয় ("tombstone")। Entries array-তে জায়গা resize পর্যন্ত খালি থাকে।</li>
+  </ol>
+
+  <h3>Compact dict layout (3.6+)</h3>
+  <pre class="mermaid">
+flowchart LR
+  subgraph IDX["indices (ছোট int array, size 8)"]
+    i0["0: –"]
+    i1["1: 0"]
+    i2["2: –"]
+    i3["3: 2"]
+    i4["4: –"]
+    i5["5: 1"]
+    i6["6: –"]
+    i7["7: –"]
+  end
+  subgraph ENT["entries (insertion order)"]
+    e0["0: hash, 'a', 1"]
+    e1["1: hash, 'b', 2"]
+    e2["2: hash, 'c', 3"]
+  end
+  i1 --> e0
+  i5 --> e1
+  i3 --> e2
+  </pre>
+  <p>পুরোনো dict-এ প্রতিটি slot-এ পুরো (hash, key, value) triple থাকত এবং অর্ধেক slot খালি থাকত — অনেক মেমরি নষ্ট। Compact dict-এ খালি slot-এ কেবল ছোট index (1–8 byte) নষ্ট হয়, আসল data ঘন করে (dense) entries-এ সাজানো — ~২০–২৫% memory সাশ্রয় আর iteration দ্রুত, <b>এবং</b> insertion order বিনামূল্যে।</p>
+
+  <div class="widget" id="htw">
+    <p><b>Hash Table Simulator:</b> key (string বা পূর্ণসংখ্যা) insert করে দেখুন কোন slot-এ পড়ছে, কখন collision ও probing হচ্ছে, কখন resize হচ্ছে। এটি CPython-এর probing সূত্র অনুসরণ করা একটি <i>সরলীকৃত</i> মডেল (hash ফাংশন আলাদা, কিন্তু আচরণ একই)। Integer-এর hash নিজেই — তাই <code>1, 9, 17, 25</code> একই slot চায় (size 8)!</p>
+    <div class="row">
+      <input type="text" id="htwKey" placeholder="key (যেমন apple বা 17)" style="min-width:190px">
+      <button class="primary" id="htwIns">Insert</button>
+      <button id="htwGet">Lookup</button>
+      <button id="htwDel">Delete</button>
+      <button id="htwDemo1">Collision demo (1, 9, 17, 25)</button>
+      <button id="htwDemo2">Fruits</button>
+      <button id="htwReset">Reset</button>
+    </div>
+    <div class="row"><span class="pill" id="htwInfo">size 8</span><span class="pill" id="htwLoad">load</span></div>
+    <div class="stage">
+      <b>indices array</b> (slot → entry number)
+      <div id="htwIdx" style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 14px"></div>
+      <b>entries array</b> (insertion order — এভাবেই dict iterate হয়)
+      <div id="htwEnt" style="font:13.5px/1.8 var(--mono);margin-top:6px"></div>
+    </div>
+    <div class="log" id="htwLog">Insert চাপুন…</div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Open addressing (CPython dict/set)</th><th>Separate chaining (Java HashMap, ইত্যাদি)</th></tr>
+    <tr><td>Collision সামলায়</td><td>অন্য slot probe করে</td><td>প্রতি bucket-এ list/tree</td></tr>
+    <tr><td>Cache friendly</td><td>হ্যাঁ (contiguous)</td><td>কম (pointer chase)</td></tr>
+    <tr><td>Load factor</td><td>২/৩-এর নিচে রাখতেই হয়</td><td>১.০ ছাড়িয়েও চলে</td></tr>
+    <tr><td>Delete</td><td>tombstone লাগে</td><td>সহজ</td></tr>
+    <tr><td>Worst case</td><td>O(n) (সব key একই probe path)</td><td>O(n) বা O(log n) (treeify)</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Hash collision-ভিত্তিক DoS (attacker ইচ্ছা করে একই hash-এর অনেক key পাঠায়) ঠেকাতে Python <b>str/bytes-এর hash randomize</b> করে (প্রতি process-এ আলাদা seed, SipHash — ৩.৪+; <code>PYTHONHASHSEED</code> দিয়ে ঠিক করা যায়)। তাই string-key set/dict-এর <i>iteration order</i> (set-এর ক্ষেত্রে) process-ভেদে বদলায়। int-এর hash randomize হয় না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dict-এ lookup কখন O(n) হয়? (সব key-র hash এক হলে — নিচের Q4-এর demo)</li>
+    <li>Dict resize কখন হয়, আর resize চলাকালীন iterate করলে কী হয়? (<code>RuntimeError: dictionary changed size during iteration</code>)</li>
+    <li>Dict কেন memory-heavy? (hash + key ptr + value ptr per entry + sparse index)</li>
+    <li>Instance-এর <code>__dict__</code>-এ key-sharing dict কেন? (একই class-এর instance-এর key একবারই রাখে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>কেন Dictionary key / Set element hashable হতে হয়? (<code>__hash__</code> ও <code>__eq__</code> contract)</h2>
+  <div class="say">
+    <p>Hash table key-র hash দিয়ে slot ঠিক করে; key যদি পরে বদলে যায় তাহলে তার hash বদলাবে, object ভুল slot-এ পড়ে থাকবে এবং আর কখনো খুঁজে পাওয়া যাবে না। তাই key এমন হতে হবে যার <b>hash জীবদ্দশায় অপরিবর্তিত</b> — সাধারণত immutable। <b>Contract:</b> <code>a == b</code> হলে অবশ্যই <code>hash(a) == hash(b)</code> (উল্টোটা বাধ্যতামূলক নয় — collision বৈধ)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>try:
+    hash([1, 2])
+except TypeError as e:
+    print("list :", e)
+
+print("tuple of ints  :", hash((1, 2)) == hash((1, 2)))
+try:
+    hash(([1], 2))
+except TypeError as e:
+    print("tuple + list  :", e)
+
+# 1, 1.0, True — equal তাই hash এক, তাই dict-এ একই key!
+print("\nhash(1)==hash(1.0)==hash(True):", hash(1) == hash(1.0) == hash(True))
+d = {}
+d[1] = "int"; d[1.0] = "float"; d[True] = "bool"
+print("d =", d, "(এক key, প্রথম key বজায়, শেষ value)")
+
+# কাস্টম class: __eq__ দিলে __hash__ নিজে None হয়ে যায়
+class P:
+    def __init__(self, x): self.x = x
+    def __eq__(self, o): return isinstance(o, P) and self.x == o.x
+try:
+    {P(1)}
+except TypeError as e:
+    print("\nP (শুধু __eq__):", e)
+
+class Q(P):
+    def __hash__(self): return hash(self.x)     # eq-তে যা ব্যবহার করেছি, hash-এও তা-ই
+print("Q set size (ডুপ্লিকেট এক হলো):", len({Q(1), Q(1), Q(2)}))</code></pre>
+
+  <h3>খারাপ hash → O(n) lookup</h3>
+<pre><code class="language-python" data-run>import time
+
+class Bad:
+    eq_calls = 0
+    def __init__(self, v): self.v = v
+    def __hash__(self): return 42                  # সবাই একই hash!
+    def __eq__(self, o):
+        Bad.eq_calls += 1
+        return self.v == o.v
+
+class Good(Bad):
+    def __hash__(self): return hash(self.v)
+
+for cls in (Good, Bad):
+    cls.eq_calls = 0
+    n = 300
+    t0 = time.perf_counter()
+    d = {cls(i): i for i in range(n)}
+    for i in range(n):
+        d[cls(i)]
+    dt = (time.perf_counter() - t0) * 1000
+    print(f"{cls.__name__:5}: {dt:7.1f} ms, __eq__ calls = {Bad.eq_calls}")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Type</th><th>Hashable?</th><th>কারণ</th></tr>
+    <tr><td><code>int, float, str, bytes, bool, None</code></td><td>হ্যাঁ</td><td>immutable</td></tr>
+    <tr><td><code>tuple</code></td><td>যদি সব element hashable</td><td>hash = element-গুলোর hash-এর সমন্বয়</td></tr>
+    <tr><td><code>frozenset</code></td><td>হ্যাঁ</td><td>immutable set</td></tr>
+    <tr><td><code>list, dict, set, bytearray</code></td><td>না (<code>__hash__ = None</code>)</td><td>mutable</td></tr>
+    <tr><td>user class</td><td>default হ্যাঁ (<code>id</code>-ভিত্তিক)</td><td><code>__eq__</code> override করলে <code>__hash__</code> ও লিখতে হবে, নইলে unhashable</td></tr>
+    <tr><td><code>@dataclass</code></td><td><code>eq=True</code> (default) ও <code>frozen=False</code> হলে <b>unhashable</b></td><td><code>frozen=True</code> বা <code>unsafe_hash=True</code> দিন</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"Immutable মানেই hashable" — ভুল: <code>([1],)</code> immutable tuple কিন্তু unhashable। আর "mutable object-কে hashable করা যাবে না" — যাবে (user class), কিন্তু hash-এর অংশ <i>mutable field</i> হলে বিপদ: object dict-এ ঢুকিয়ে field বদলালে সে "হারিয়ে যায়"।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>hash(-1)</code> কত? (<code>-2</code> — C-তে <code>-1</code> error code, তাই বিশেষ ব্যবস্থা)</li>
+    <li>দুটি আলাদা object-এর hash একই হলে কী হয়? (collision — <code>==</code> দিয়ে যাচাই, probing)</li>
+    <li><code>id(obj)</code>-ভিত্তিক default hash — কেন equality ও identity-ভিত্তিক?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Tuple কী? List থেকে কীভাবে আলাদা? (কখন tuple hashable, memory)</h2>
+  <div class="say">
+    <p>Tuple হলো <b>immutable ordered sequence</b>। বানানোর পর তার <i>element-এর সংখ্যা ও কোন object-গুলোকে ধরে আছে</i> তা বদলানো যায় না। List-এর তুলনায় tuple: (১) সামান্য কম memory ও দ্রুত তৈরি, (২) hashable হতে পারে (সব element hashable হলে) — তাই dict key/set element হয়, (৩) "fixed structure/record"-এর semantic (যেমন <code>(lat, lon)</code>)। List: homogeneous, বাড়ে/কমে এমন collection।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys, timeit
+
+print("size  tuple (1,2,3):", sys.getsizeof((1, 2, 3)), "bytes")
+print("size  list  [1,2,3]:", sys.getsizeof([1, 2, 3]), "bytes")
+
+print("\nতৈরি করার সময় (১০ লক্ষ বার):")
+print("  tuple literal:", round(timeit.timeit("(1, 2, 3)", number=1_000_000), 3), "s")
+print("  list  literal:", round(timeit.timeit("[1, 2, 3]", number=1_000_000), 3), "s")
+
+# key হিসেবে tuple — grid/coordinate/memoization
+grid = {(0, 0): "start", (2, 3): "goal"}
+print("\ngrid[(2, 3)] =", grid[(2, 3)])
+
+# namedtuple: readable record
+from collections import namedtuple
+Point = namedtuple("Point", "x y")
+p = Point(3, 4)
+print("Point:", p, "| p.x =", p.x, "| p[1] =", p[1])
+
+# immutability: item assign হবে না
+t = (1, 2, 3)
+try:
+    t[0] = 9
+except TypeError as e:
+    print("\nTypeError:", e)
+
+# একটি element-এর tuple: comma লাগবে
+print(type((5)).__name__, type((5,)).__name__, type(()).__name__)</code></pre>
+
+  <h3>⚠️ Tuple immutability-র caveat</h3>
+<pre><code class="language-python" data-run>t = ([1, 2], "x")
+t[0].append(3)             # ✅ চলে — tuple বদলায়নি, ভেতরের list বদলেছে
+print(t)
+
+try:
+    t[0] += [4]            # ❌ TypeError, কিন্তু...
+except TypeError as e:
+    print("Error:", e)
+print("তবুও:", t)         # list-এ 4 ঢুকে গেছে!
+
+try:
+    hash(t)
+except TypeError as e:
+    print("hash:", e)      # mutable ধরে আছে বলে unhashable</code></pre>
+
+  <p><b>কেন <code>t[0] += [4]</code> আধা-সফল?</b> <code>+=</code> প্রথমে <code>t[0].__iadd__([4])</code> চালায় (list in-place extend হয় — সফল), তারপর ফলাফলকে <code>t[0]</code>-এ আবার assign করতে যায় — সেখানে tuple item assignment ব্যর্থ। দুই ধাপের একটা সম্পন্ন, আরেকটা না — ফলে error আসে অথচ বদল ঘটে। Interview-তে এটি জনপ্রিয় trick।</p>
+
+  <div class="why">
+    <p>Tuple-এর immutable semantic মানে compiler constant tuple একবারই বানিয়ে রাখে (<code>(1,2,3)</code> constant folding)। ছোট tuple-এর জন্য CPython free list ব্যবহার করে — তাই allocation সস্তা। List-এ অতিরিক্ত capacity (over-allocation) ও আলাদা item array থাকে; tuple-এ pointer array object-এর সাথেই inline — ফলে size ও cache-locality দুই দিকেই ভালো।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Tuple দিয়ে data সুরক্ষিত/thread-safe" — আংশিক। ভেতরে mutable object থাকলে সুরক্ষা নেই। আর tuple "list-এর চেয়ে সবসময় দ্রুত" নয়; পার্থক্য ছোট, আসল পার্থক্য <b>semantic ও hashability</b>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Tuple-এ কীভাবে value "বদলাবেন"? (নতুন tuple বানান: <code>t = t[:1] + (9,) + t[2:]</code>, বা <code>namedtuple._replace</code>)</li>
+    <li>Tuple কি সবসময় hashable? (না — নির্ভর করে element-এর উপর)</li>
+    <li><code>namedtuple</code> vs <code>dataclass</code> vs <code>typing.NamedTuple</code>?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Packing ও Unpacking (tuple-এর উদাহরণসহ)</h2>
+  <div class="say">
+    <p><b>Packing</b> = একাধিক মান একটি tuple-এ ঢোকানো (<code>t = 1, 2, 3</code> — <i>comma</i>-ই tuple বানায়, বন্ধনী নয়)। <b>Unpacking</b> = tuple/iterable-এর মান আলাদা variable-এ ভাগ করা (<code>a, b, c = t</code>)। যেকোনো iterable unpack করা যায়, সংখ্যা মিলতে হবে — অথবা <code>*</code> দিয়ে "বাকি সব" ধরা যায়। Function call-এ <code>*</code>/<code>**</code> দিয়েও unpack হয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>point = 10, 20, 30              # packing
+x, y, z = point                 # unpacking
+print(x, y, z)
+
+# swap — RHS-এর tuple আগে তৈরি হয়, তারপর assign: temp variable লাগে না
+a, b = 1, 2
+a, b = b, a
+print("swap:", a, b)
+
+# extended unpacking: * যা বাকি, সবসময় LIST পায়
+first, *middle, last = [1, 2, 3, 4, 5]
+print(first, middle, last)
+head, *tail = "hello"
+print(head, tail)
+*init, tail_ = (1, 2, 3)
+print(init, tail_)
+a, *_, z = range(10)            # _ = "দরকার নেই"
+print(a, z)
+
+# nested unpacking
+(name, (lat, lon)), age = ("Dhaka", (23.8, 90.4)), 30
+print(name, lat, lon, age)
+
+# loop-এ unpacking: enumerate/zip/dict.items
+for i, (k, v) in enumerate({"a": 1, "b": 2}.items(), start=1):
+    print(i, k, v)
+
+# সংখ্যা না মিললে
+try:
+    p, q = (1, 2, 3)
+except ValueError as e:
+    print("ValueError:", e)
+
+# function call: * (positional) আর ** (keyword) unpack
+def area(w, h, unit="cm"): return f"{w * h} {unit}²"
+args, kwargs = (3, 4), {"unit": "m"}
+print(area(*args, **kwargs))
+
+# container literal-এ unpack (PEP 448, 3.5+)
+l1, l2 = [1, 2], [3]
+print([*l1, *l2, 99], {*l1, *l2}, {**{"a": 1}, **{"b": 2}})
+
+# function return = tuple pack
+def min_max(xs): return min(xs), max(xs)
+lo, hi = min_max([4, 9, 1])
+print(lo, hi)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Syntax</th><th>মানে</th></tr>
+    <tr><td><code>a, b = b, a</code></td><td>swap (tuple pack-unpack)</td></tr>
+    <tr><td><code>first, *rest = seq</code></td><td>প্রথমটা আলাদা, বাকি list</td></tr>
+    <tr><td><code>*a, b = seq</code></td><td>শেষটা আলাদা</td></tr>
+    <tr><td><code>a, *_ , c = seq</code></td><td>মাঝেরটা ফেলে দেওয়া</td></tr>
+    <tr><td><code>f(*args)</code> / <code>f(**kw)</code></td><td>call-এ unpack</td></tr>
+    <tr><td><code>def f(*args, **kw)</code></td><td>definition-এ <i>pack</i></td></tr>
+    <tr><td><code>[*a, *b]</code>, <code>{**a, **b}</code></td><td>literal-এ merge</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>a, b = b, a</code>-তে bytecode-এ <code>ROT_TWO</code>/<code>SWAP</code> (2-3 item-এর জন্য compiler tuple বানায়ই না) — তাই দ্রুত ও readable। <code>*rest</code> সবসময় <b>list</b> তৈরি করে (iterable যাই হোক) এবং iterator কে শেষ পর্যন্ত consume করে — infinite generator-এ <code>a, *b = gen()</code> আটকে যাবে।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>x = (1)</code> tuple নয়, int। <code>x = 1,</code> (trailing comma) tuple। Function definition-এ <code>*args</code> একটি <b>tuple</b> (list নয়) — তাই immutable; <code>**kwargs</code> একটি <b>dict</b>। Source note-এর "tuple packing/unpacking" শুধু tuple-এ সীমিত নয় — এটি সব iterable-এ কাজ করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dict unpack করলে কী পাওয়া যায়? (<code>a, b = {"x":1,"y":2}</code> → key দুটি <code>"x", "y"</code>)</li>
+    <li><code>print(*lst, sep=", ")</code> কীভাবে কাজ করে?</li>
+    <li>Duplicate key-সহ <code>{**a, **b}</code>-এ কার মান জেতে? (ডানেরটা)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>sort()</code> বনাম <code>sorted()</code>, stability ও Timsort</h2>
+  <div class="say">
+    <p><code>list.sort()</code> <b>in-place</b> sort করে এবং <code>None</code> ফেরত দেয় — শুধু list-এর method। <code>sorted(iterable)</code> <b>নতুন sorted list</b> বানায় এবং যেকোনো iterable (tuple, set, dict, generator) নেয়; মূল data অক্ষত। দুটোই <b>Timsort</b> ব্যবহার করে — stable (equal element-এর আপেক্ষিক ক্রম অপরিবর্তিত), worst O(n log n), already-sorted বা আংশিক-sorted data-তে প্রায় O(n)। দুটোতেই <code>key=</code> ও <code>reverse=</code> আছে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>nums = [5, 2, 9, 1]
+out = nums.sort()                    # in-place, ফেরত None
+print("sort() ফেরত:", out, "| nums:", nums)
+
+orig = (5, 2, 9, 1)
+print("sorted:", sorted(orig), "| মূল tuple:", orig)   # tuple-এ .sort নেই
+
+# key: প্রতিটি element-এ একবার call হয়
+words = ["banana", "Apple", "cherry", "date"]
+print(sorted(words))                              # uppercase আগে (ASCII/Unicode ক্রম)
+print(sorted(words, key=str.lower))               # case-insensitive
+print(sorted(words, key=len, reverse=True))       # দৈর্ঘ্য অনুযায়ী, বড় থেকে ছোট
+
+# stability: equal key-র ক্রম অক্ষুণ্ণ
+people = [("Rahim", 25), ("Karim", 30), ("Salma", 25), ("Nila", 30)]
+print("\nবয়স অনুযায়ী:", sorted(people, key=lambda p: p[1]))   # Rahim, Salma ক্রম অটুট
+
+# multi-key: প্রথমে age দ্বিতীয়ত নাম — tuple key
+print("age ↓, name ↑:", sorted(people, key=lambda p: (-p[1], p[0])))
+
+# অথবা stability কাজে লাগিয়ে দুইবার sort (ছোট অগ্রাধিকার আগে)
+step = sorted(people, key=lambda p: p[0])               # নাম
+step = sorted(step, key=lambda p: p[1], reverse=True)   # তারপর age ↓ — নামের ক্রম stable
+print("দুইবার sort  :", step)
+
+# dict sort: value দিয়ে
+scores = {"a": 3, "b": 1, "c": 2}
+print("\nvalue অনুযায়ী:", dict(sorted(scores.items(), key=lambda kv: kv[1])))
+
+# mixed type তুলনা করা যায় না
+try:
+    sorted([3, "a", 1])
+except TypeError as e:
+    print("TypeError:", e)
+
+# operator.itemgetter — lambda-র চেয়ে দ্রুত
+from operator import itemgetter
+print(sorted(people, key=itemgetter(1, 0)))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>list.sort()</code></th><th><code>sorted()</code></th></tr>
+    <tr><td>মূল data</td><td>বদলে দেয়</td><td>অক্ষত</td></tr>
+    <tr><td>ফেরত</td><td><code>None</code></td><td>নতুন list</td></tr>
+    <tr><td>ইনপুট</td><td>শুধু list</td><td>যেকোনো iterable</td></tr>
+    <tr><td>Memory</td><td>কম (temp buffer ছাড়া)</td><td>O(n) অতিরিক্ত list</td></tr>
+    <tr><td>Algorithm</td><td colspan="2">Timsort (stable)</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>Timsort:</b> হাইব্রিড merge sort + insertion sort। Data-তে ইতিমধ্যে থাকা <b>natural run</b> (ascending/strictly-descending অংশ) চিহ্নিত করে, ছোট run-কে binary insertion sort দিয়ে minrun (৩২–৬৪) পর্যন্ত বাড়ায়, তারপর run-গুলোকে stack-এ রেখে merge করে (galloping mode-সহ)। Python 3.11+ এ merge নীতি <b>Powersort</b>-এ উন্নীত হয়েছে। <b>Best:</b> O(n) (sorted), <b>worst:</b> O(n log n), <b>space:</b> সর্বোচ্চ O(n/2)। Real-world data-তে প্রায় sorted অংশ থাকে বলে এটা দ্রুত।
+    <br><b>key function:</b> প্রতিটি element-এর জন্য একবার call হয় এবং ফলাফল cache করা হয় (decorate-sort-undecorate) — তাই <code>cmp_to_key</code> বা প্রতি তুলনায় call-এর চেয়ে দ্রুত। <b>Stability + reverse=True:</b> <code>reverse=True</code> stability বজায় রাখে (equal element-এর মূল ক্রম থাকে) — শুধু reverse করে ফেলা হয় না।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>nums = nums.sort()</code> লিখলে <code>nums</code> হয়ে যায় <code>None</code> — সবচেয়ে সাধারণ junior bug। আর <code>sorted(d)</code> dict-এর <i>key</i> sort করে, item নয়। Sort-এর সময় list mutate করলে (key function-এ) <code>ValueError: list modified during sort</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Stable sort কেন দরকার? (multi-pass multi-key sorting, UI-তে "sort by column")</li>
+    <li>পুরোনো <code>cmp=</code> কোথায় গেল? (Python 3-এ নেই; <code>functools.cmp_to_key</code>)</li>
+    <li>Top-k বের করতে পুরো sort কি দরকার? (<code>heapq.nlargest</code> — O(n log k))</li>
+    <li>Custom object sort করবেন কীভাবে? (<code>key=attrgetter("age")</code> বা <code>__lt__</code> + <code>functools.total_ordering</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>দুটি Dictionary merge করবেন কীভাবে? (<code>|</code>, <code>{**a, **b}</code>, <code>update</code>, <code>ChainMap</code>)</h2>
+  <div class="say">
+    <p>Python 3.9+ এ সবচেয়ে পরিষ্কার: <code>merged = a | b</code> (নতুন dict, <b>ডানদিকের</b> মান জেতে); in-place: <code>a |= b</code> বা <code>a.update(b)</code>। পুরোনো/সব version: <code>{**a, **b}</code> (3.5+)। Copy না করে "view" চাইলে <code>collections.ChainMap</code> — কিন্তু সেখানে <b>বামদিকের</b> mapping জেতে। সব পদ্ধতিই <b>shallow</b>; nested dict-এ deep merge নিজে লিখতে হয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import ChainMap
+
+a = {"x": 1, "y": 2, "cfg": {"debug": False}}
+b = {"y": 20, "z": 30}
+
+print("a | b          :", a | b)                 # 3.9+  → y=20 (ডান জেতে)
+print("{**a, **b}     :", {**a, **b})            # 3.5+
+print("{**b, **a}     :", {**b, **a}, " ← ক্রম উল্টালে ফল উল্টায়")
+
+m = a.copy(); m.update(b)                         # update — in-place
+print("copy + update  :", m)
+
+c = dict(a); c |= b                               # |= in-place (3.9+)
+print("|=             :", c)
+
+# dict(a, **b): শুধু string key — নইলে TypeError
+try:
+    dict({1: "x"}, **{2: "y"})
+except TypeError as e:
+    print("dict(**)     :", e)
+
+# ChainMap: copy নেই, view; lookup বাম থেকে ডানে — বামটাই অগ্রাধিকার
+defaults = {"theme": "light", "lang": "bn"}
+user     = {"theme": "dark"}
+cm = ChainMap(user, defaults)
+print("\nChainMap theme:", cm["theme"], "| lang:", cm["lang"])
+defaults["lang"] = "en"
+print("defaults বদলালে view-তে দেখা যায়:", cm["lang"])
+
+# Shallow: nested dict share হয়
+merged = a | b
+merged["cfg"]["debug"] = True
+print("\nnested শেয়ার: a['cfg'] =", a["cfg"])   # a-ও বদলে গেল!
+
+# deep merge (recursive)
+def deep_merge(d1, d2):
+    out = dict(d1)
+    for k, v in d2.items():
+        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+print(deep_merge({"cfg": {"a": 1, "b": 2}}, {"cfg": {"b": 3}}))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>পদ্ধতি</th><th>Version</th><th>নতুন dict?</th><th>Conflict-এ</th><th>নোট</th></tr>
+    <tr><td><code>a | b</code></td><td>3.9+</td><td>হ্যাঁ</td><td>b জেতে</td><td>শুধু dict-এর সাথে (দুই পাশই mapping)</td></tr>
+    <tr><td><code>a |= b</code></td><td>3.9+</td><td>না (in-place)</td><td>b জেতে</td><td>b-তে (key, value) pair-এর iterable-ও চলে</td></tr>
+    <tr><td><code>{**a, **b}</code></td><td>3.5+</td><td>হ্যাঁ</td><td>b জেতে</td><td>যেকোনো mapping, ৩+ ও একসাথে</td></tr>
+    <tr><td><code>a.update(b)</code></td><td>সব</td><td>না</td><td>b জেতে</td><td>ফেরত <code>None</code></td></tr>
+    <tr><td><code>ChainMap(a, b)</code></td><td>3.3+</td><td>না (view)</td><td><b>a জেতে</b></td><td>লেখা প্রথম map-এ যায়; config layering</td></tr>
+    <tr><td><code>dict(a, **b)</code></td><td>সব</td><td>হ্যাঁ</td><td>b জেতে</td><td>শুধু string key — এড়িয়ে চলুন</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p><code>merged = a.update(b)</code> → <code>merged</code> হবে <code>None</code>। আর <code>a + b</code> dict-এ কাজ করে না (<code>TypeError</code>)। Merge-এর পর nested mutable value উভয় dict share করে — deep merge বা <code>copy.deepcopy</code> দরকার।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Duplicate key থাকলে merge-এর সময় value যোগ করতে চাইলে? (<code>Counter</code> বা <code>defaultdict(list)</code> loop)</li>
+    <li>Order কীভাবে নির্ধারিত? (প্রথম dict-এর key আগে; conflict-এ position প্রথমটারই, value দ্বিতীয়টার)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Set operations, Set-এর internals ও কখন set ব্যবহার করবেন</h2>
+  <div class="say">
+    <p>Set হলো unique, hashable element-এর mutable collection; ভেতরে dict-এর মতোই hash table (value ছাড়া)। এর শক্তি: <b>O(1) membership</b>, <b>deduplication</b>, আর গাণিতিক operation — union <code>|</code>, intersection <code>&amp;</code>, difference <code>-</code>, symmetric difference <code>^</code>, subset <code>&lt;=</code>। Order নির্ভরযোগ্য নয়।</p>
+  </div>
+
+<pre><code class="language-python" data-run>a = {1, 2, 3, 4}
+b = {3, 4, 5}
+
+print("union        a | b :", sorted(a | b))
+print("intersection a & b :", sorted(a & b))
+print("difference   a - b :", sorted(a - b))
+print("sym diff     a ^ b :", sorted(a ^ b))
+print("subset {3,4} <= a  :", {3, 4} <= a, "| isdisjoint:", a.isdisjoint({9}))
+
+# method iterable নেয়, operator শুধু set নেয়
+print(sorted(a.union([7, 8])))
+try:
+    a | [7, 8]
+except TypeError as e:
+    print("operator:", e)
+
+# add / remove / discard
+s = {1, 2}
+s.add(3); s.discard(99)          # discard — না থাকলেও error নেই
+try:
+    s.remove(99)                 # remove — না থাকলে KeyError
+except KeyError as e:
+    print("remove KeyError:", e)
+
+# dedupe, কিন্তু ক্রম হারায়; ক্রম রাখতে dict.fromkeys
+data = [3, 1, 3, 2, 1]
+print("\nset(data)               :", sorted(set(data)), "(ক্রম গ্যারান্টি নেই)")
+print("order-preserving dedupe :", list(dict.fromkeys(data)))
+
+# set comprehension, frozenset
+print({x % 3 for x in range(10)})
+fs = frozenset([1, 2])
+print({fs: "frozenset key হতে পারে"})
+
+# দুই list-এর common — O(n+m)
+l1, l2 = [1, 2, 3, 4], [3, 4, 5]
+print("common:", sorted(set(l1) & set(l2)))</code></pre>
+
+  <div class="why">
+    <p><b>Set internals:</b> dict-এর মতো open addressing, কিন্তু set-এ <i>linear probing + perturbation</i> মিশ্রণ (cache-friendly, কয়েকটি পাশাপাশি slot দেখে তারপর লাফ), আর compact/ordered layout <b>নেই</b> — তাই order arbitrary এবং memory dict-এর চেয়ে সামান্য বেশি (খালি slot-এ পুরো entry)। Load factor ~৬০%, resize-এ ৪× (ছোট হলে) বা ২×। Intersection-এ ছোট set-টি iterate করে বড়টিতে lookup করে — O(min)।</p>
+  </div>
+
+  <div class="warn">
+    <p><code>{}</code> একটি <b>dict</b>, empty set নয় — <code>set()</code> লিখুন। Set-এ list/dict রাখা যায় না (unhashable); <code>{[1,2]}</code> → TypeError। Iterate করতে করতে set বদলালে <code>RuntimeError: Set changed size during iteration</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>List-এ duplicate আছে কি? (<code>len(lst) != len(set(lst))</code>)</li>
+    <li>দুইটা বড় list-এর intersection O(n·m) থেকে কীভাবে O(n+m)? (set বানিয়ে)</li>
+    <li>Set-এর element order কেন process-ভেদে বদলায়? (string hash randomization)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior">
+  <h2>List বনাম <code>deque</code> বনাম <code>array</code> — কখন কোনটা?</h2>
+  <div class="say">
+    <p><b>list</b> — সাধারণ-উদ্দেশ্য, random access O(1), শেষে push/pop O(1), শুরুতে O(n)। <b>collections.deque</b> — দুই প্রান্তে O(1) append/pop (queue, sliding window, BFS), মাঝে index O(n)। <b>array.array</b> — <i>একই primitive type</i>-এর compact typed array (C array), প্রচুর সংখ্যা রাখলে list-এর চেয়ে অনেক কম memory; তবে object নয়, raw value।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import sys, timeit
+from collections import deque
+from array import array
+import bisect
+
+N = 10000
+t_list = timeit.timeit("l = list(range(N))\nwhile l: l.pop(0)", globals={"N": N}, number=1)
+t_deq  = timeit.timeit("d = deque(range(N))\nwhile d: d.popleft()", globals={"N": N, "deque": deque}, number=1)
+print(f"list.pop(0) × {N}  : {t_list*1000:7.1f} ms   (O(n²) মোট)")
+print(f"deque.popleft() × {N}: {t_deq*1000:7.1f} ms   (O(n) মোট)")
+
+# deque maxlen = ring buffer (স্বয়ংক্রিয় পুরোনো ফেলা)
+last3 = deque(maxlen=3)
+for i in range(6):
+    last3.append(i)
+print("\nlast3:", list(last3))
+
+# array: typed, compact
+nums_list = list(range(1000))
+nums_arr  = array("i", range(1000))           # 'i' = signed int (সাধারণত 4 byte)
+print("\nlist of 1000 ints  :", sys.getsizeof(nums_list) + sum(sys.getsizeof(x) for x in nums_list), "bytes (আনুমানিক, ছোট int cache বাদে)")
+print("array('i') of 1000 :", sys.getsizeof(nums_arr), "bytes")
+try:
+    nums_arr.append("x")
+except TypeError as e:
+    print("array type-safe:", e)
+
+# bisect: sorted list-এ O(log n) খোঁজা; insort-এ shift তাই O(n)
+sl = [1, 3, 5, 7]
+bisect.insort(sl, 4)
+print("\nbisect.insort:", sl, "| bisect_left(5):", bisect.bisect_left(sl, 5))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>list</th><th>deque</th><th>array</th></tr>
+    <tr><td>Element type</td><td>যেকোনো</td><td>যেকোনো</td><td>একটি primitive type</td></tr>
+    <tr><td>মাঝে <code>x[i]</code></td><td>O(1)</td><td>O(n)</td><td>O(1)</td></tr>
+    <tr><td>বাম প্রান্তে push/pop</td><td>O(n)</td><td>O(1)</td><td>O(n)</td></tr>
+    <tr><td>Memory</td><td>pointer + আলাদা object</td><td>block (৬৪ slot) linked</td><td>সবচেয়ে কম</td></tr>
+    <tr><td>Slicing</td><td>হ্যাঁ</td><td>না</td><td>হ্যাঁ</td></tr>
+    <tr><td>ব্যবহার</td><td>ডিফল্ট</td><td>queue / BFS / window</td><td>বড় সংখ্যাসূচক ডেটা, binary I/O</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><code>deque</code> আসলে <b>doubly-linked list of fixed-size blocks</b> (প্রতিটিতে ৬৪টি pointer) — তাই দুই প্রান্তে O(1), কিন্তু মাঝের index-এর জন্য block-ধরে হাঁটতে হয়। <code>append</code>/<code>popleft</code> thread-safe (GIL-এ atomic)। <code>queue.Queue</code> যোগ করে lock/blocking। Heap-এর জন্য <code>heapq</code>, বিস্তারিত <a href="py-ds-stdlib.html">Advanced Data Structures</a> পেজে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>BFS-এ queue হিসেবে list না deque? কেন?</li>
+    <li>Fixed-size sliding window বানাবেন কীভাবে? (<code>deque(maxlen=k)</code>)</li>
+    <li>NumPy array vs <code>array.array</code>?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="mid">
+  <h2>Copy, iteration ও dict helper-দের সাধারণ trap (সংক্ষেপে)</h2>
+  <div class="say">
+    <p>Assignment copy নয়; shallow copy শুধু outer container; আর iterate করতে করতে collection-এর size বদলানো যায় না। এছাড়া dict-এর helper (<code>get</code>, <code>setdefault</code>, <code>defaultdict</code>, <code>Counter</code>) জানলে অনেক boilerplate কমে। Shallow/deep copy-র পূর্ণ আলোচনা <a href="py-memory.html">Memory ও Argument Passing</a> পেজে (reference graph widget-সহ) — এখানে শুধু data-structure-সংক্রান্ত কয়েকটি gotcha।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import defaultdict, Counter
+
+# ১) list iterate করতে করতে remove → element skip
+nums = [1, 2, 2, 3, 4]
+for n in nums:
+    if n % 2 == 0:
+        nums.remove(n)
+print("ভুল পদ্ধতি :", nums, "(দ্বিতীয় 2 skip হয়েছে)")
+nums = [1, 2, 2, 3, 4]
+print("ঠিক পদ্ধতি :", [n for n in nums if n % 2])     # নতুন list বানান
+
+# ২) dict iterate করতে করতে বদল
+d = {"a": 1, "b": 2}
+try:
+    for k in d:
+        d[k + "x"] = 0
+except RuntimeError as e:
+    print("\nRuntimeError:", e)
+for k in list(d):                                      # snapshot নিন
+    if d[k] == 0: del d[k]
+
+# ৩) get / setdefault / defaultdict / Counter
+words = "to be or not to be".split()
+freq = {}
+for w in words:
+    freq[w] = freq.get(w, 0) + 1                       # KeyError ছাড়া
+print("\nget      :", freq)
+
+groups = defaultdict(list)
+for w in words:
+    groups[len(w)].append(w)
+print("defaultdict:", dict(groups))
+print("Counter    :", Counter(words).most_common(2))
+
+# ৪) d[k] vs d.get(k) vs missing key
+cfg = {"debug": False}
+print("\ncfg.get('debug', True):", cfg.get("debug", True), "(False ফেরত — default শুধু key না থাকলে)")
+print("cfg.get('x')         :", cfg.get("x"))
+
+# ৫) dict equality order-অনির্ভর; OrderedDict-এ order-সংবেদী
+from collections import OrderedDict
+print("\n{'a':1,'b':2} == {'b':2,'a':1}:", {"a": 1, "b": 2} == {"b": 2, "a": 1})
+print("OrderedDict সমতা (order-সংবেদী):", OrderedDict(a=1, b=2) == OrderedDict(b=2, a=1))</code></pre>
+
+  <div class="tip">
+    <p>"List মুছতে গিয়ে element skip" — কারণ iterator index দিয়ে হাঁটে, আর <code>remove</code> element সরালে পরের element এক ঘর বামে চলে আসে। নিরাপদ উপায়: নতুন list (comprehension), উল্টো দিক থেকে iterate, বা <code>filter</code>। Dict-এর ক্ষেত্রে <code>list(d)</code> দিয়ে snapshot।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>dict.get(k, default)</code> আর <code>setdefault</code>-এ পার্থক্য? (<code>setdefault</code> key না থাকলে insert-ও করে)</li>
+    <li><code>dict.keys()</code>, <code>.values()</code>, <code>.items()</code> কী ফেরত দেয়? (live <i>view</i>, list নয় — dict বদলালে view-ও বদলায়)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>t = ([1], 2); t[0].append(3)</code> — কী ঘটে?</p>
+  <ul>
+    <li><code>TypeError</code>, কারণ tuple immutable</li>
+    <li data-correct><code>t</code> হয় <code>([1, 3], 2)</code> — error নেই</li>
+    <li><code>t</code> অপরিবর্তিত থাকে</li>
+    <li><code>t</code> list হয়ে যায়</li>
+  </ul>
+  <div class="explain">Tuple শুধু তার slot-গুলোতে <i>কোন object আছে</i> সেটা স্থির রাখে। Slot-এর list নিজে mutable, তাই তার ভেতরে append চলে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>len({1, 1.0, True, "1"})</code> কত?</p>
+  <ul>
+    <li>4</li>
+    <li>3</li>
+    <li data-correct>2</li>
+    <li>1</li>
+  </ul>
+  <div class="explain"><code>1 == 1.0 == True</code> এবং তাদের hash সমান — একটি element। <code>"1"</code> আলাদা। মোট ২।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>nums = [3, 1, 2]; nums = nums.sort(); print(nums)</code> কী ছাপে?</p>
+  <ul>
+    <li><code>[1, 2, 3]</code></li>
+    <li><code>[3, 1, 2]</code></li>
+    <li data-correct><code>None</code></li>
+    <li><code>TypeError</code></li>
+  </ul>
+  <div class="explain"><code>list.sort()</code> in-place, ফেরত <code>None</code>। Assign করলে হারিয়ে যায়। নতুন list চাইলে <code>sorted()</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>{**{"a": 1, "b": 2}, **{"b": 3}}</code> আর <code>dict(ChainMap({"b": 3}, {"a": 1, "b": 2}))</code> — b-এর মান যথাক্রমে?</p>
+  <ul>
+    <li>2 এবং 2</li>
+    <li>3 এবং 2</li>
+    <li data-correct>3 এবং 3</li>
+    <li>2 এবং 3</li>
+  </ul>
+  <div class="explain"><code>{**a, **b}</code>-এ ডানের (b) মান জেতে। ChainMap-এ <i>বামের</i> mapping জেতে — প্রথম আর্গুমেন্টে <code>{"b": 3}</code> থাকায় এখানেও 3। দুই মডেলের precedence উল্টো — সতর্ক থাকুন।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) নিচের কোনটি <code>TypeError</code> দেয়?</p>
+  <ul>
+    <li><code>{(1, 2): "a"}</code></li>
+    <li><code>{frozenset([1]): "a"}</code></li>
+    <li data-correct><code>{(1, [2]): "a"}</code></li>
+    <li><code>{"k": [1, 2]}</code></li>
+  </ul>
+  <div class="explain">Key-তে <code>(1, [2])</code> tuple-এর ভেতরে unhashable list আছে, তাই tuple unhashable। <i>Value</i> হিসেবে list চলে — শুধু key hashable হতে হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>a, *b, c = range(5)</code> এর পর <code>b</code> কী?</p>
+  <ul>
+    <li><code>(1, 2, 3)</code></li>
+    <li><code>range(1, 4)</code></li>
+    <li data-correct><code>[1, 2, 3]</code></li>
+    <li><code>ValueError</code></li>
+  </ul>
+  <div class="explain"><code>*</code> দিয়ে ধরা অংশ সবসময় <b>list</b> হয়, মূল iterable যাই হোক।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) ১০ লক্ষ item-এর list-এ প্রতি loop iteration-এ <code>if x in big_list</code> আছে। সবচেয়ে কার্যকর সংশোধন?</p>
+  <ul>
+    <li><code>big_list.sort()</code> করে নেওয়া</li>
+    <li data-correct>loop-এর আগে <code>big_set = set(big_list)</code> বানিয়ে <code>in big_set</code> ব্যবহার করা</li>
+    <li><code>tuple(big_list)</code> বানানো</li>
+    <li>list-কে deque বানানো</li>
+  </ul>
+  <div class="explain">List/tuple/deque-এ <code>in</code> O(n); set-এ গড়ে O(1)। মোট O(n·m) → O(n+m)। (Sorted হলে <code>bisect</code>-ও চলে, কিন্তু set সরলতম।)</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">Dict lookup O(1) কেন?</div><div class="b"><code>hash(key) &amp; mask</code> দিয়ে সরাসরি slot-এ যায়; collision কম রাখতে load factor ২/৩-এর নিচে রাখে ও resize করে। Worst case O(n)।</div></div>
+  <div class="fcard"><div class="f">Dict collision কীভাবে সামলায়?</div><div class="b">Open addressing — pseudo-random probing (<code>i = 5*i + 1 + perturb</code>), chaining নয়।</div></div>
+  <div class="fcard"><div class="f">Compact dict কী?</div><div class="b">ছোট indices array + dense entries array (3.6+)। Memory কম, insertion order বজায়। 3.7+ এ order language guarantee।</div></div>
+  <div class="fcard"><div class="f">Hash/eq contract?</div><div class="b"><code>a == b</code> ⇒ <code>hash(a) == hash(b)</code>। Key-র hash জীবদ্দশায় বদলাতে পারবে না।</div></div>
+  <div class="fcard"><div class="f">List-এর <code>append</code> amortized O(1) কেন?</div><div class="b">Over-allocation (~১২.৫% + ৬) — resize O(log n) বার, মোট খরচ O(n)।</div></div>
+  <div class="fcard"><div class="f">Tuple কখন hashable?</div><div class="b">সব element hashable হলে। <code>([1],)</code> unhashable।</div></div>
+  <div class="fcard"><div class="f"><code>sort()</code> vs <code>sorted()</code>?</div><div class="b"><code>sort</code>: in-place, None, শুধু list। <code>sorted</code>: নতুন list, যেকোনো iterable। দুটোই Timsort (stable)।</div></div>
+  <div class="fcard"><div class="f">Dict merge 3.9+?</div><div class="b"><code>a | b</code> (নতুন), <code>a |= b</code> (in-place); ডানের মান জেতে। পুরোনো: <code>{**a, **b}</code>।</div></div>
+  <div class="fcard"><div class="f"><code>*rest</code> কী type?</div><div class="b">সবসময় list। কিন্তু function-এর <code>*args</code> হলো tuple।</div></div>
+  <div class="fcard"><div class="f">Queue-র জন্য কী?</div><div class="b"><code>collections.deque</code> — দুই প্রান্তে O(1)। <code>list.pop(0)</code> O(n)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>list/dict/set mutable; tuple/str/frozenset immutable। Hashable ≠ শুধু immutable — সব ভেতরের element-ও hashable হতে হয়।</li>
+  <li>list = dynamic array (index O(1), append amortized O(1), insert/pop(0) O(n), <code>in</code> O(n))।</li>
+  <li>dict/set = hash table (get/set/in avg O(1), worst O(n)); dict insertion-ordered 3.7+; set unordered।</li>
+  <li>Open addressing + perturb probing; load factor ২/৩ resize; delete = DUMMY tombstone; str hash randomized।</li>
+  <li><code>a == b ⇒ hash(a) == hash(b)</code>; <code>__eq__</code> লিখলে <code>__hash__</code> লিখুন; dataclass-এ <code>frozen=True</code>।</li>
+  <li><code>list.sort()</code> in-place/None; <code>sorted()</code> নতুন/যেকোনো iterable; Timsort stable; <code>key=</code>, <code>reverse=</code>।</li>
+  <li>Merge: <code>a | b</code> (3.9+), <code>{**a, **b}</code>, <code>update</code>, <code>ChainMap</code> (বাম জেতে)। সব shallow।</li>
+  <li>Unpacking: <code>a, b = b, a</code>; <code>first, *rest = x</code> (rest = list); <code>f(*args, **kw)</code>; <code>[*a, *b]</code>।</li>
+  <li><code>{}</code> = dict, <code>set()</code> = empty set, <code>(1,)</code> = এক-element tuple।</li>
+  <li>Queue → deque; typed numbers → array/numpy; dedupe with order → <code>dict.fromkeys</code>; membership → set।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var T, lastTrace=[], lastSlot=-1;
+  var $=function(i){return document.getElementById(i);};
+  function newT(sz){return {size:sz, idx:new Array(sz).fill(-1), ent:[]};}
+  function live(){return T.ent.filter(function(e){return e.alive;}).length;}
+  function usable(sz){return Math.floor(sz*2/3);}
+  function hashOf(k){
+    if(/^-?\d+$/.test(k)){var n=parseInt(k,10); n=n>>>0; return n;}  // unsigned 32-bit
+    var h=5381; for(var i=0;i<k.length;i++){h=(Math.imul(h,33)+k.charCodeAt(i))>>>0;} return h;
+  }
+  function find(k,h){
+    // returns {slot, found:entryIndex|-1, trace:[...], firstDummy}
+    var mask=T.size-1, i=h&mask, perturb=h, trace=[], firstDummy=-1, guard=0;
+    while(guard++<64){
+      var v=T.idx[i];
+      if(v===-1){trace.push({s:i,t:"empty"}); return {slot:(firstDummy>=0?firstDummy:i), found:-1, trace:trace};}
+      if(v===-2){trace.push({s:i,t:"dummy"}); if(firstDummy<0) firstDummy=i;}
+      else {
+        var e=T.ent[v];
+        if(e.h===h && e.k===k){trace.push({s:i,t:"hit"}); return {slot:i, found:v, trace:trace};}
+        trace.push({s:i,t:"collision",k:e.k});
+      }
+      i=(Math.imul(i,5)+perturb+1)&mask; perturb=perturb>>>5;
+    }
+    return {slot:-1,found:-1,trace:trace};
+  }
+  function traceStr(tr, h){
+    var mask=T.size-1;
+    var out=["hash = "+h+"  →  h & "+mask+" = "+(h&mask)];
+    tr.forEach(function(x,n){
+      if(x.t==="collision") out.push("slot "+x.s+" দখল করা ('"+x.k+"') → collision, probe চালিয়ে যাই");
+      else if(x.t==="dummy") out.push("slot "+x.s+" DUMMY (মুছে ফেলা) → probe চালিয়ে যাই");
+      else if(x.t==="empty") out.push("slot "+x.s+" খালি");
+      else out.push("slot "+x.s+" এ key মিলেছে");
+    });
+    return out;
+  }
+  function resize(){
+    var lv=T.ent.filter(function(e){return e.alive;});
+    var p=8; while(p<=lv.length*3) p*=2;
+    var old=T.size, nt=newT(p);
+    lv.forEach(function(e,n){
+      var mask=p-1,i=e.h&mask,perturb=e.h;
+      while(nt.idx[i]!==-1){i=(Math.imul(i,5)+perturb+1)&mask; perturb=perturb>>>5;}
+      nt.idx[i]=nt.ent.length; nt.ent.push({k:e.k,h:e.h,alive:true});
+    });
+    T=nt;
+    return "RESIZE: load factor ২/৩ ছাড়াল → table "+old+" থেকে "+p+" slot, সবাইকে rehash (entries compact হলো)।";
+  }
+  function insert(k){
+    var h=hashOf(k), msg=[];
+    var r=find(k,h);
+    if(r.found>=0){msg=traceStr(r.trace,h); msg.push("key আগেই আছে → শুধু value update হতো (নতুন entry নয়)"); lastTrace=r.trace; lastSlot=r.slot; return msg;}
+    if(T.ent.length+1>usable(T.size)){
+      var m=resize(); r=find(k,h); msg.push(m);
+    }
+    msg=msg.concat(traceStr(r.trace,h));
+    T.idx[r.slot]=T.ent.length; T.ent.push({k:k,h:h,alive:true});
+    var coll=r.trace.filter(function(x){return x.t==="collision";}).length;
+    msg.push("→ slot "+r.slot+"-এ বসল (entry #"+(T.ent.length-1)+")"+(coll?" — "+coll+"টি collision সামলে":""));
+    lastTrace=r.trace; lastSlot=r.slot; return msg;
+  }
+  function render(){
+    var h="";
+    for(var i=0;i<T.size;i++){
+      var v=T.idx[i], cls="pill", txt;
+      if(v===-1){txt="·";}
+      else if(v===-2){txt="DUMMY"; cls+=" y";}
+      else {txt="→e"+v; cls+=" b";}
+      var visited=lastTrace.some(function(x){return x.s===i;});
+      var st="min-width:62px;text-align:center;"+(i===lastSlot?"outline:2px solid var(--accent);":(visited?"outline:2px dashed var(--ink-3);":""));
+      h+='<div style="display:flex;flex-direction:column;align-items:center;gap:2px"><span style="font:11px var(--mono);color:var(--ink-3)">'+i+'</span><span class="'+cls+'" style="'+st+'">'+txt+'</span></div>';
+    }
+    $("htwIdx").innerHTML=h;
+    var eh=T.ent.map(function(e,n){
+      return '<div style="'+(e.alive?'':'text-decoration:line-through;opacity:.5')+'">e'+n+': key=<b>'+e.k.replace(/</g,"&lt;")+'</b>, hash='+e.h+', h&amp;mask='+(e.h&(T.size-1))+(e.alive?'':' (deleted)')+'</div>';
+    }).join("");
+    $("htwEnt").innerHTML=eh||'<span style="color:var(--ink-3)">খালি</span>';
+    var lv=live();
+    $("htwInfo").textContent="size "+T.size+" · mask "+(T.size-1);
+    var ratio=T.ent.length/T.size;
+    var el=$("htwLoad"); el.textContent="entries "+T.ent.length+"/"+usable(T.size)+" usable · load "+ratio.toFixed(2);
+    el.className="pill "+(T.ent.length>=usable(T.size)?"r":(ratio>0.5?"y":"g"));
+  }
+  function log(lines){$("htwLog").textContent=(Array.isArray(lines)?lines.join("\n"):lines);}
+  function getKey(){var k=$("htwKey").value.trim(); return k;}
+  $("htwIns").onclick=function(){var k=getKey(); if(!k){log("আগে একটি key লিখুন।");return;} var m=insert(k); render(); log(m); $("htwKey").value="";};
+  $("htwGet").onclick=function(){
+    var k=getKey(); if(!k){log("আগে একটি key লিখুন।");return;}
+    var h=hashOf(k), r=find(k,h); lastTrace=r.trace; lastSlot=r.found>=0?r.slot:-1;
+    var m=traceStr(r.trace,h); m.push(r.found>=0?"→ পাওয়া গেছে: entry #"+r.found:"→ KeyError (probe খালি slot-এ গিয়ে থামল)");
+    render(); log(m);
+  };
+  $("htwDel").onclick=function(){
+    var k=getKey(); if(!k){log("আগে একটি key লিখুন।");return;}
+    var h=hashOf(k), r=find(k,h); lastTrace=r.trace; lastSlot=-1;
+    var m=traceStr(r.trace,h);
+    if(r.found>=0){T.idx[r.slot]=-2; T.ent[r.found].alive=false; lastSlot=r.slot; m.push("→ slot "+r.slot+"-এ DUMMY (tombstone) বসল। খালি (·) করলে অন্য key-র probe chain ভেঙে যেত!");}
+    else m.push("→ key নেই");
+    render(); log(m);
+  };
+  function reset(){T=newT(8);lastTrace=[];lastSlot=-1;render();log("Insert চাপুন…");}
+  $("htwReset").onclick=reset;
+  $("htwDemo1").onclick=function(){reset(); var m=[]; ["1","9","17","25"].forEach(function(k){m.push("— insert "+k); m=m.concat(insert(k));}); render(); log(m);};
+  $("htwDemo2").onclick=function(){reset(); var m=[]; ["apple","banana","cherry","date","elder","fig","grape"].forEach(function(k){m.push("— insert "+k); m=m.concat(insert(k));}); render(); log(m);};
+  $("htwKey").addEventListener("keydown",function(ev){if(ev.key==="Enter"){$("htwIns").onclick();}});
+  reset();
+})();
+</script>
+</body>
+</html>

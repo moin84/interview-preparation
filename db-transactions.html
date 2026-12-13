@@ -1,0 +1,1074 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Transactions, ACID ও Concurrency — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-transactions">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · Transactions ও Concurrency</span>
+  <h1>Transactions, ACID ও Concurrency</h1>
+  <p class="lead">টাকা পাঠানোর সময় বিদ্যুৎ গেলে কী হবে? দুজন একসাথে শেষ টিকিট কিনলে কে পাবে? Senior backend interview-এ transaction প্রশ্ন মানে শুধু "ACID-এর full form" নয় — isolation level, anomaly, MVCC, locking, deadlock, optimistic বনাম pessimistic, আর Django/SQLAlchemy-তে transaction boundary — সব। এই পেজের দুটি simulator (isolation anomaly ও deadlock) নিজে হাতে চালিয়ে দেখুন।</p>
+  <div class="meta-row"><span>⏱ ~৬০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + ২টি Simulator + Runnable SQL + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Transaction-এর ACID property আর সেগুলো <i>কোন internal mechanism</i> দিয়ে নিশ্চিত হয় — এই ম্যাপটা মুখস্থ থাকলে বাকি সব প্রশ্নের উত্তর এর উপর দাঁড় করানো যায়।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  T["Transaction<br/>(কাজের একক)"] --> A["Atomicity<br/>সব নয়তো কিছুই নয়"]
+  T --> C["Consistency<br/>constraint ও invariant বজায়"]
+  T --> I["Isolation<br/>একসাথে চললেও আলাদা মনে হয়"]
+  T --> D["Durability<br/>commit মানে চিরস্থায়ী"]
+  A --- A2["Undo log / rollback"]
+  D --- D2["WAL + fsync"]
+  I --- I2["Locks / MVCC"]
+  C --- C2["Constraints + app logic"]
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Transaction কী? ACID property গুলো কী — বাস্তব failure scenario সহ</h2>
+  <div class="say">
+    <p><b>Transaction</b> হলো একটি বা একাধিক database operation-এর একটি <b>logical কাজের একক</b> যা হয় পুরোপুরি সফল হয়, নয়তো কিছুই হয় না। <b>ACID</b>: <b>Atomicity</b> (সব বা কিছুই না), <b>Consistency</b> (valid state থেকে valid state-এ), <b>Isolation</b> (concurrent transaction একে অপরকে বিরক্ত করে না), <b>Durability</b> (commit হলে crash-এও data থাকে)।</p>
+  </div>
+
+  <h3>ব্যাংক transfer — ৳৫০০ A থেকে B-তে</h3>
+<pre><code class="language-sql">BEGIN;
+UPDATE accounts SET balance = balance - 500 WHERE id = 'A';   -- (১)
+UPDATE accounts SET balance = balance + 500 WHERE id = 'B';   -- (২)
+COMMIT;</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Property</th><th>না থাকলে কী ঘটবে</th><th>কীভাবে নিশ্চিত হয় (internal)</th></tr>
+    <tr><td><b>Atomicity</b></td><td>(১) হয়ে crash → A-র ৫০০ গায়েব, B পায়নি। টাকা উধাও!</td><td><b>Undo log</b> (InnoDB undo, PostgreSQL-এ MVCC-র পুরনো tuple version + rollback)। Crash recovery-তে uncommitted কাজ undo।</td></tr>
+    <tr><td><b>Consistency</b></td><td>Balance ঋণাত্মক হয়ে গেল, বা মোট টাকা বদলে গেল</td><td><b>Constraint</b> (<code>CHECK(balance&gt;=0)</code>, FK, UNIQUE) + trigger + <b>application invariant</b> ("মোট টাকা অপরিবর্তিত")। DB শুধু যা বলে দেওয়া হয়েছে তা-ই জানে।</td></tr>
+    <tr><td><b>Isolation</b></td><td>দুটি transfer একসাথে একই balance পড়ে ভুল হিসাব (lost update)</td><td><b>Locking</b> বা <b>MVCC</b> (snapshot)। Isolation level দিয়ে মাত্রা নির্ধারণ।</td></tr>
+    <tr><td><b>Durability</b></td><td>"Commit সফল" বলার পর power যেতেই data নেই</td><td><b>WAL (Write-Ahead Log)</b> — commit-এর আগে log disk-এ <code>fsync</code>; data page পরে flush। Crash-এ log replay (redo)।</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p><b>WAL-এর মূল ধারণা:</b> data file-এ random জায়গায় লেখা ধীর ও crash-এ আধা-লেখা হতে পারে। তাই আগে একটি <i>sequential append-only log</i>-এ পরিবর্তনের বিবরণ লিখে disk-এ নিশ্চিত (<code>fsync</code>) করা হয় — তারপরই "COMMIT OK"। আসল data page পরে background-এ (checkpoint) লেখা হয়। Crash হলে restart-এ log replay করে committed কাজ ফেরত আনা (redo) এবং uncommitted কাজ undo করা হয় (ARIES-ধাঁচ)। এটাই PostgreSQL, InnoDB (redo log), SQL Server (transaction log) সবার ভিত্তি।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>"ACID-এর C আর CAP-এর C একই"</b> — না। ACID-এর Consistency = <i>constraint/invariant বজায়</i> (application-সংজ্ঞায়িত); CAP-এর Consistency = <i>linearizability</i> (সব node একই সর্বশেষ value দেখে)। এই গুলিয়ে ফেলা খুব পরিচিত trap (<a href="db-nosql-distributed.html">CAP</a>)। আরও সূক্ষ্ম: Consistency আসলে "application-এর দায়িত্ব"; A, I, D হলো DB-র গ্যারান্টি।</p>
+  </div>
+
+  <div class="warn">
+    <p><code>fsync</code> বন্ধ (<code>synchronous_commit=off</code>, <code>innodb_flush_log_at_trx_commit=2</code>, <code>fsync=off</code>) করলে speed বাড়ে কিন্তু crash-এ সম্প্রতি commit হওয়া data হারাতে পারে — Durability ত্যাগ। Cache/analytics-এ ঠিক; টাকা-পয়সায় নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Durability-র জন্য কি WAL একাই যথেষ্ট? (না — storage সত্যিই fsync মানে কি না, disk write cache, replication-ও লাগে)</li>
+    <li>Atomicity আর Isolation-এর পার্থক্য? (rollback বনাম অন্য transaction থেকে লুকানো)</li>
+    <li>NoSQL-এ কি transaction থাকে? (MongoDB 4.0+ multi-doc, DynamoDB TransactWriteItems — সীমিত)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>COMMIT, ROLLBACK, SAVEPOINT ও Autocommit কীভাবে কাজ করে?</h2>
+  <div class="say">
+    <p><code>BEGIN</code> transaction শুরু করে; <code>COMMIT</code> পরিবর্তনগুলো স্থায়ী ও অন্যদের কাছে দৃশ্যমান করে; <code>ROLLBACK</code> সব পরিবর্তন বাতিল করে; <code>SAVEPOINT</code> transaction-এর ভেতরে একটি "অর্ধেক ফেরার বিন্দু" — <code>ROLLBACK TO sp</code> শুধু সেখান পর্যন্ত ফেরে, পুরো transaction জীবিত থাকে। <b>Autocommit</b> চালু থাকলে (ডিফল্ট) প্রতিটি statement নিজেই একটি transaction।</p>
+  </div>
+
+  <h3>Runnable — ৩টি রূপ</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE acct(id INTEGER PRIMARY KEY, owner TEXT, bal INTEGER CHECK (bal &gt;= 0));
+INSERT INTO acct VALUES (1,'A',1000),(2,'B',200);
+
+-- ১) ROLLBACK: transfer বাতিল, কিছুই বদলায়নি
+BEGIN;
+UPDATE acct SET bal = bal - 300 WHERE id = 1;
+UPDATE acct SET bal = bal + 300 WHERE id = 2;
+SELECT 'transaction-এর ভেতরে' AS stage, id, bal FROM acct;
+ROLLBACK;
+SELECT 'ROLLBACK-এর পরে' AS stage, id, bal FROM acct;
+
+-- ২) SAVEPOINT: আংশিক rollback
+BEGIN;
+UPDATE acct SET bal = bal - 100 WHERE id = 1;     -- রাখব
+SAVEPOINT sp1;
+UPDATE acct SET bal = bal - 500 WHERE id = 1;     -- ভুল ছিল
+ROLLBACK TO sp1;                                  -- শুধু শেষেরটি বাতিল
+UPDATE acct SET bal = bal + 100 WHERE id = 2;
+COMMIT;
+SELECT 'COMMIT-এর পরে' AS stage, id, bal FROM acct;</code></pre>
+  <p>নিজে চেষ্টা করুন: ২য় অংশের শুরুতে <code>UPDATE acct SET bal = bal - 5000 WHERE id = 2;</code> দিন — <code>CHECK</code> constraint ভেঙে statement fail করবে। (PostgreSQL-এ error-এর পর পুরো transaction "aborted" অবস্থায় যায় — <code>ROLLBACK</code> বা <code>ROLLBACK TO SAVEPOINT</code> ছাড়া আর কিছু চলে না; SQLite/MySQL-এ শুধু ঐ statement বাতিল হয়।)</p>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>বিস্তারিত</th></tr>
+    <tr><td>Autocommit</td><td>Driver/client-এর ডিফল্ট। <code>BEGIN</code> দিলে বন্ধ হয়, <code>COMMIT/ROLLBACK</code>-এ আবার চালু। Python DB-API (psycopg2, sqlite3) ডিফল্টে implicit transaction খোলে (commit না দিলে data যায় না!)। Django ডিফল্ট autocommit, <code>ATOMIC_REQUESTS</code> optional।</td></tr>
+    <tr><td>DDL ও transaction</td><td>PostgreSQL, SQL Server, SQLite — DDL transactional (rollback করা যায়)। MySQL/Oracle — DDL implicit commit করে!</td></tr>
+    <tr><td>Nested transaction</td><td>Real nested নেই — <code>SAVEPOINT</code> দিয়ে অনুকরণ (Django <code>atomic</code> nested = savepoint)।</td></tr>
+    <tr><td>Connection drop</td><td>Commit না হওয়া transaction স্বয়ংক্রিয়ভাবে rollback।</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p><b>"COMMIT করার সময় error এলে কী হবে?"</b> — Commit নিজেও fail করতে পারে (serialization failure, deferred constraint, connection কাটা, disk full)। Network কেটে গেলে client জানে না commit হয়েছে কি না (<b>"commit uncertainty"</b>)! তাই retry করলে <b>idempotency</b> লাগে — এই প্রশ্নটি senior-দের আলাদা করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Psycopg2-তে <code>conn.commit()</code> না দিলে কী হয়? (connection close-এ rollback)</li>
+    <li>Savepoint-এর বাস্তব ব্যবহার? (batch import-এ একটি row fail হলে শুধু সেটি বাদ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Isolation Levels ও Anomaly — Dirty, Non-repeatable, Phantom, Lost Update, Write Skew</h2>
+  <div class="say">
+    <p>Isolation level ঠিক করে concurrent transaction একে অপরের পরিবর্তন কতটা দেখতে পাবে। SQL standard-এর চারটি level: <b>READ UNCOMMITTED → READ COMMITTED → REPEATABLE READ → SERIALIZABLE</b>; যত উপরে তত কম anomaly, তত বেশি খরচ (blocking/abort/retry)। Standard শুধু ৩টি anomaly (dirty, non-repeatable, phantom) সংজ্ঞায়িত করে; বাস্তবে <b>lost update</b> ও <b>write skew</b> ও সমান গুরুত্বপূর্ণ।</p>
+  </div>
+
+  <h3>Anomaly-গুলো</h3>
+  <ul>
+    <li><b>Dirty read:</b> অন্য transaction-এর <i>uncommitted</i> value পড়া; সে rollback করলে আপনি এমন data দেখেছেন যা কখনো ছিলই না।</li>
+    <li><b>Non-repeatable read:</b> একই row দুইবার পড়লে ভিন্ন value (মাঝে অন্য transaction commit করেছে)।</li>
+    <li><b>Phantom read:</b> একই <i>condition-এর query</i> দুইবার চালালে নতুন/অদৃশ্য row (মাঝে অন্য কেউ insert/delete করেছে)।</li>
+    <li><b>Lost update:</b> দুজনই পুরনো value পড়ে নতুন value লেখে — একজনের update হারিয়ে যায়।</li>
+    <li><b>Write skew:</b> দুজন একই data পড়ে সিদ্ধান্ত নিয়ে <i>আলাদা row</i> বদলায়; আলাদাভাবে ঠিক, একসাথে invariant ভাঙে (দুজন ডাক্তার একসাথে on-call ছাড়লে কেউ থাকে না)।</li>
+  </ul>
+
+  <div class="tablewrap"><table>
+    <tr><th>Level</th><th>Dirty read</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update*</th><th>Write skew</th></tr>
+    <tr><td><b>READ UNCOMMITTED</b></td><td>সম্ভব</td><td>সম্ভব</td><td>সম্ভব</td><td>সম্ভব</td><td>সম্ভব</td></tr>
+    <tr><td><b>READ COMMITTED</b></td><td>না</td><td>সম্ভব</td><td>সম্ভব</td><td>সম্ভব</td><td>সম্ভব</td></tr>
+    <tr><td><b>REPEATABLE READ</b> (standard)</td><td>না</td><td>না</td><td>standard-এ সম্ভব; PostgreSQL/InnoDB MVCC-তে সাধারণ read-এ না</td><td>PostgreSQL: না (error); InnoDB: সম্ভব**</td><td>সম্ভব</td></tr>
+    <tr><td><b>SERIALIZABLE</b></td><td>না</td><td>না</td><td>না</td><td>না</td><td>না (PG-তে abort করে)</td></tr>
+  </table></div>
+  <p style="font-size:14px">* app-এ read-modify-write ধরনে (<code>SELECT</code> → গণনা → <code>UPDATE SET x = :নতুন</code>)। <code>UPDATE SET x = x + 10</code> atomic, তাই READ COMMITTED-এও নিরাপদ। ** InnoDB-তে plain UPDATE-এ blocking হয় কিন্তু শেষে stale-based value লিখে দেয়; <code>SELECT … FOR UPDATE</code> দিয়ে ঠেকাতে হয়।</p>
+
+  <h3>Sequence diagram — দুটি ক্লাসিক</h3>
+  <pre class="mermaid">
+sequenceDiagram
+  participant T1
+  participant DB
+  participant T2
+  Note over T1,T2: Dirty read (READ UNCOMMITTED)
+  T1->>DB: UPDATE balance = 50 (uncommitted)
+  T2->>DB: SELECT balance
+  DB-->>T2: 50 (dirty)
+  T1->>DB: ROLLBACK
+  Note over T2: T2 এমন value দেখল যা কখনো ছিলই না
+  </pre>
+  <pre class="mermaid">
+sequenceDiagram
+  participant T1
+  participant DB
+  participant T2
+  Note over T1,T2: Lost update (app-computed)
+  T1->>DB: SELECT qty returns 100
+  T2->>DB: SELECT qty returns 100
+  T1->>DB: UPDATE qty = 100 + 50 then COMMIT
+  T2->>DB: UPDATE qty = 100 + 30 then COMMIT
+  Note over DB: ফল 130, T1-এর +50 হারিয়ে গেল
+  </pre>
+  <pre class="mermaid">
+sequenceDiagram
+  participant T1 as T1 (Alice)
+  participant DB
+  participant T2 as T2 (Bob)
+  Note over T1,T2: Write skew, rule: কমপক্ষে ১ জন on-call
+  T1->>DB: SELECT count of on-call returns 2
+  T2->>DB: SELECT count of on-call returns 2
+  T1->>DB: UPDATE alice off-call then COMMIT
+  T2->>DB: UPDATE bob off-call then COMMIT
+  Note over DB: on-call = 0, invariant ভঙ্গ
+  </pre>
+
+  <h3>নিজে চালিয়ে দেখুন — Isolation Anomaly Simulator</h3>
+  <div class="widget" id="isw">
+    <p><b>দুটি session T1 / T2:</b> scenario ও isolation level বেছে "Next step" চাপুন। ধাপগুলো ক্রমানুযায়ী চলবে; কোনো write অন্যের lock-এ আটকালে সেটি <i>BLOCKED</i> হবে এবং অন্য session এগোবে। শেষে কোন anomaly ঘটল তার verdict আসবে। (Engine সরলীকৃত: PostgreSQL-ধাঁচের snapshot ও SSI-এর কাছাকাছি।)</p>
+    <div class="row">
+      <label>Scenario <select id="isSc">
+        <option value="dirty">১) Dirty read</option>
+        <option value="nonrep">২) Non-repeatable read</option>
+        <option value="phantom">৩) Phantom read</option>
+        <option value="lost" selected>৪) Lost update</option>
+        <option value="skew">৫) Write skew</option></select></label>
+      <label>Isolation <select id="isLv">
+        <option value="ru">READ UNCOMMITTED</option>
+        <option value="rc">READ COMMITTED</option>
+        <option value="rrpg">REPEATABLE READ (PostgreSQL / snapshot)</option>
+        <option value="rrmy">REPEATABLE READ (MySQL InnoDB)</option>
+        <option value="ser">SERIALIZABLE</option></select></label>
+    </div>
+    <div class="row"><button class="primary" id="isNext">Next step ▶</button><button id="isAll">Run all</button><button id="isReset">Reset</button><span class="pill b" id="isDb">DB: —</span></div>
+    <div class="stage" id="isStage" style="display:grid;grid-template-columns:1fr 1fr;gap:14px"></div>
+    <div class="log" id="isLog"></div>
+    <div id="isVerdict" style="margin-top:8px"></div>
+  </div>
+
+  <div class="why">
+    <p>এই simulator-এর আসল শিক্ষা: <b>একই scenario, ভিন্ন level → ভিন্ন ফল</b>। আরও লক্ষ করুন — Lost update-এ REPEATABLE READ (PostgreSQL) T2-কে <i>abort</i> করে (application-কে retry করতে হবে), অথচ InnoDB lost update করতে দেয়। আর Write skew কেবল SERIALIZABLE-এ আটকায়, কারণ দুই transaction আলাদা row লিখছে, কোনো write-write conflict নেই।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Serializable মানে transaction একটার পর একটা চলে" — আসলে মানে <i>ফল এমন যেন একটার পর একটা চলেছে</i>; ভেতরে concurrent চলতে পারে। আর Serializable ব্যবহার করলে application-কে <b>serialization failure (SQLSTATE 40001) retry</b> করতে প্রস্তুত থাকতে হবে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কোন level কখন বেছে নেবেন? (বেশির ভাগ OLTP: READ COMMITTED + explicit lock/atomic update; critical invariant: SERIALIZABLE + retry)</li>
+    <li>Snapshot isolation আর Serializable-এর পার্থক্য? (SI-তে write skew সম্ভব)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Real DB-তে default isolation ও আচরণ — PostgreSQL, MySQL InnoDB, SQL Server</h2>
+  <div class="say">
+    <p>নাম এক হলেও আচরণ আলাদা। <b>PostgreSQL:</b> default READ COMMITTED; REPEATABLE READ = snapshot isolation; SERIALIZABLE = SSI (predicate lock + abort); READ UNCOMMITTED = READ COMMITTED (dirty read কখনো নেই)। <b>MySQL InnoDB:</b> default REPEATABLE READ — consistent read snapshot, আর locking read/UPDATE-এ <b>next-key lock (record + gap lock)</b> দিয়ে phantom আটকায়। <b>SQL Server:</b> default READ COMMITTED (locking-based; <code>READ_COMMITTED_SNAPSHOT</code> ON করলে row-versioning)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>PostgreSQL</th><th>MySQL InnoDB</th><th>SQL Server</th><th>Oracle</th></tr>
+    <tr><td>Default</td><td>READ COMMITTED</td><td>REPEATABLE READ</td><td>READ COMMITTED (locking); Azure SQL-এ RCSI ডিফল্ট</td><td>READ COMMITTED</td></tr>
+    <tr><td>READ UNCOMMITTED</td><td>= READ COMMITTED</td><td>সত্যিকারের dirty read</td><td>সত্যিকারের (<code>NOLOCK</code> hint একই)</td><td>নেই</td></tr>
+    <tr><td>REPEATABLE READ</td><td>Snapshot (কোনো phantom নেই), write-write conflict-এ error</td><td>Snapshot + gap lock (locking read)। Lost update সম্ভব</td><td>Shared lock ধরে রাখে (blocking), phantom সম্ভব</td><td>নেই</td></tr>
+    <tr><td>SERIALIZABLE</td><td>SSI — কোনো read lock নেই, abort করে (40001)</td><td>সব plain SELECT হয় <code>LOCK IN SHARE MODE</code> — blocking, deadlock বাড়ে</td><td>Range lock (blocking)</td><td>Snapshot-ধাঁচ, ORA-08177</td></tr>
+    <tr><td>Snapshot level</td><td>REPEATABLE READ-ই</td><td>—</td><td><code>SNAPSHOT</code> আলাদা level</td><td>—</td></tr>
+  </table></div>
+
+<pre><code class="language-sql">-- PostgreSQL
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+-- ... কাজ ...
+COMMIT;   -- ERROR: could not serialize access ... হলে পুরো transaction আবার চালাতে হবে
+
+-- MySQL
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;   -- বহু কোম্পানি RR থেকে RC-তে যায় (gap lock কম, deadlock কম)
+SELECT @@transaction_isolation;
+
+-- SQL Server
+ALTER DATABASE shop SET READ_COMMITTED_SNAPSHOT ON;   -- reader-কে writer থেকে আলাদা করে</code></pre>
+
+  <h3>InnoDB gap lock — কেন deadlock-এর অপ্রত্যাশিত উৎস</h3>
+  <p>InnoDB RR-এ <code>SELECT … WHERE id BETWEEN 10 AND 20 FOR UPDATE</code> শুধু বিদ্যমান row নয়, মাঝের <i>ফাঁকগুলোতেও</i> lock বসায় (next-key lock), যাতে কেউ ১৫ insert করে phantom বানাতে না পারে। ফলে দুই transaction একই gap-এ lock ধরে insert করতে গিয়ে deadlock করে — এই কারণে অনেক প্রোডাকশনে MySQL-কে READ COMMITTED-এ চালানো হয় (কিন্তু তখন statement-based replication নিরাপদ নয়; row-based binlog লাগে)।</p>
+
+  <div class="warn">
+    <p>"PostgreSQL REPEATABLE READ-এ phantom হয়" — standard অনুযায়ী পারত, কিন্তু PostgreSQL-এর snapshot-এ হয় না। উল্টো দিকে "snapshot মানে serializable" — ভুল; write skew সম্ভব। Interview-তে "<i>আমি যে DB ব্যবহার করি তার সংজ্ঞা অনুযায়ী</i>" বলে শুরু করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>PostgreSQL-এ <code>SELECT … FOR UPDATE</code> আর SERIALIZABLE — কোনটা কখন?</li>
+    <li>RCSI চালু করলে SQL Server-এর কী বদলায়? (tempdb version store, reader-writer blocking কমে)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>MVCC কী? Readers কীভাবে writers-কে block করে না?</h2>
+  <div class="say">
+    <p><b>MVCC (Multi-Version Concurrency Control)</b>-এ update পুরনো row overwrite করে না; <b>নতুন version</b> বানায়। প্রতিটি transaction একটি <b>snapshot</b> দেখে — কোন version তার কাছে visible তা transaction id/timestamp দিয়ে ঠিক হয়। ফলে <b>reader writer-কে block করে না, writer reader-কে block করে না</b>; শুধু write-write conflict-এ অপেক্ষা। দাম: পুরনো version জমে — তাদের পরিষ্কার করতে <b>VACUUM (PostgreSQL) / purge (InnoDB)</b>।</p>
+  </div>
+
+  <h3>PostgreSQL বনাম InnoDB-র বাস্তবায়ন</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>PostgreSQL</th><th>InnoDB</th></tr>
+    <tr><td>পুরনো version কোথায়</td><td>একই heap-এ (নতুন tuple, পুরনোটির <code>xmax</code> সেট)</td><td>Undo log-এ; table-এ latest version</td></tr>
+    <tr><td>Row header</td><td><code>xmin</code> (সৃষ্টি-txid), <code>xmax</code> (মুছে ফেলা/বদলের txid)</td><td><code>DB_TRX_ID</code>, rollback pointer</td></tr>
+    <tr><td>পরিষ্কার</td><td><code>VACUUM</code>/autovacuum — dead tuple সরায়; না হলে <b>table bloat</b></td><td>Purge thread; দীর্ঘ transaction undo বাড়ায় (history list length)</td></tr>
+    <tr><td>Update-এর খরচ</td><td>Index-ও update (HOT ছাড়া)</td><td>In-place + undo</td></tr>
+  </table></div>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant W as Writer (txid 105)
+  participant H as Heap (row versions)
+  participant R as Reader (snapshot txid 100)
+  Note over H: v1 qty=10 (xmin=90)
+  W->>H: UPDATE qty = 7
+  Note over H: v1 xmax=105 / v2 qty=7 (xmin=105)
+  R->>H: SELECT qty
+  H-->>R: 10 (v2 snapshot-এর পরে, তাই v1)
+  W->>H: COMMIT
+  R->>H: SELECT qty (REPEATABLE READ)
+  H-->>R: 10 (একই snapshot)
+  </pre>
+
+  <div class="why">
+    <p>এর ফলে "long-running transaction" MVCC-র সবচেয়ে বড় শত্রু: পুরনো snapshot ধরে রাখলে vacuum কোনো dead version সরাতে পারে না → bloat, disk ভরা, query ধীর। <code>idle in transaction</code> session production-এর নীরব ঘাতক। সমাধান: <code>idle_in_transaction_session_timeout</code>, <code>statement_timeout</code>, ছোট transaction।</p>
+  </div>
+
+  <div class="trap">
+    <p>MVCC মানে lock-হীন নয়। Write-write conflict-এ row lock, DDL-এ table lock (<code>ACCESS EXCLUSIVE</code>), আর <code>SELECT … FOR UPDATE</code> স্পষ্ট lock — সবই আছে। MVCC শুধু <i>readers-এর</i> জন্য blocking দূর করে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Transaction ID wraparound কী? (PostgreSQL 32-bit txid; freeze না হলে DB read-only হয়ে যেতে পারে)</li>
+    <li><code>VACUUM</code> আর <code>VACUUM FULL</code> পার্থক্য?</li>
+    <li>Snapshot isolation কীভাবে first-committer-wins বাস্তবায়ন করে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Locking: Shared/Exclusive, Row vs Table, Intent lock, FOR UPDATE, SKIP LOCKED, Advisory lock</h2>
+  <div class="say">
+    <p>Lock হলো resource-এ concurrent access নিয়ন্ত্রণ। মূল mode: <b>Shared (S)</b> — অনেকে একসাথে পড়তে পারে; <b>Exclusive (X)</b> — একজন লেখে, বাকিরা অপেক্ষা। Granularity: row, page, table (বড় = কম overhead কিন্তু বেশি contention)। <b>Intent lock (IS/IX)</b> table-level-এ জানান দেয় যে ভেতরে row-lock আছে, যাতে table-lock চাইলে প্রতিটি row ঘেঁটে দেখতে না হয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Held ↓ / Request →</th><th>S</th><th>X</th></tr>
+    <tr><td><b>S</b></td><td>✅ সামঞ্জস্যপূর্ণ</td><td>❌ অপেক্ষা</td></tr>
+    <tr><td><b>X</b></td><td>❌ অপেক্ষা</td><td>❌ অপেক্ষা</td></tr>
+  </table></div>
+
+  <h3>Explicit locking commands</h3>
+<pre><code class="language-sql">-- Pessimistic: row-এ exclusive lock, commit পর্যন্ত ধরে
+BEGIN;
+SELECT qty FROM inventory WHERE product_id = 7 FOR UPDATE;   -- অন্য কেউ এই row লিখতে/FOR UPDATE করতে পারবে না
+UPDATE inventory SET qty = qty - 1 WHERE product_id = 7;
+COMMIT;
+
+-- অপেক্ষা না করে ব্যর্থ হও
+SELECT ... FOR UPDATE NOWAIT;
+
+-- কাজের queue: যে row অন্যে ধরেছে তা বাদ দিয়ে পরেরটি নাও
+BEGIN;
+SELECT id, payload FROM jobs
+WHERE status = 'pending'
+ORDER BY id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;           -- PostgreSQL 9.5+, MySQL 8.0+, SQL Server (READPAST)
+-- ... কাজ করে status = 'done' ...
+COMMIT;
+
+-- PostgreSQL advisory lock: application-নির্ধারিত নামে lock (row-এর বাইরে)
+SELECT pg_advisory_xact_lock(hashtext('daily-report'));   -- transaction শেষে স্বয়ংক্রিয় মুক্ত</code></pre>
+
+  <h3>SKIP LOCKED queue pattern</h3>
+  <p>একাধিক worker একই <code>jobs</code> table থেকে কাজ তুলতে চায়। সাধারণ <code>FOR UPDATE</code> হলে সবাই প্রথম row-তে আটকে লাইন ধরে; <code>SKIP LOCKED</code>-এ প্রতিটি worker ভিন্ন row পায় — লাইন ছাড়াই parallel। ছোট–মাঝারি scale-এ আলাদা message broker ছাড়াই job queue (Celery/RQ-র বিকল্প, বা <code>procrastinate</code>, <code>django-q</code> ধাঁচ)।</p>
+
+  <div class="tablewrap"><table>
+    <tr><th>কিসের জন্য</th><th>Lock</th></tr>
+    <tr><td>Row পড়ে বদলাব, অন্য কেউ যেন না বদলায়</td><td><code>SELECT … FOR UPDATE</code></td></tr>
+    <tr><td>Row রেফারেন্স করব (FK), বদলাব না</td><td><code>FOR SHARE</code> / <code>FOR KEY SHARE</code> (PG)</td></tr>
+    <tr><td>Job queue</td><td><code>FOR UPDATE SKIP LOCKED</code></td></tr>
+    <tr><td>"আগে ব্যর্থ হও"</td><td><code>NOWAIT</code>, <code>lock_timeout</code></td></tr>
+    <tr><td>Row নেই (শুধু logical resource: "report চলছে")</td><td>Advisory lock</td></tr>
+    <tr><td>Schema change</td><td>DDL lock — বিশেষ সতর্কতা (<a href="db-ops.html">schema change</a>)</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><b>Lock queue-র প্যাঁচ:</b> একটি <code>ALTER TABLE</code> (ACCESS EXCLUSIVE) অপেক্ষায় থাকলে তার পেছনের সব নতুন query-ও লাইনে আটকে যায় — একটি দীর্ঘ transaction + একটি DDL = পুরো সার্ভিস ডাউন। <code>SET lock_timeout = '3s'</code> দিয়ে DDL চালান।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Lock escalation কী? (SQL Server: অনেক row-lock → table-lock)</li>
+    <li>InnoDB-তে index না থাকা column-এ <code>UPDATE … WHERE</code> কেন সব row lock করে ফেলে? (scan করা প্রতিটি row-তে lock)</li>
+    <li>Advisory lock কখন ব্যবহার করবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Deadlock কী? কীভাবে detect, prevent ও resolve করবেন?</h2>
+  <div class="say">
+    <p><b>Deadlock</b> হলো দুই বা ততোধিক transaction একে অপরের ধরা lock-এর জন্য চক্রাকারে অপেক্ষা করা — কেউই এগোতে পারে না। Database <b>wait-for graph</b>-এ cycle খুঁজে (periodically বা lock-wait-এ) detect করে, একজনকে <b>victim</b> বানিয়ে rollback করে (error — PostgreSQL <code>40P01</code>, MySQL 1213, SQL Server 1205)। Prevention: <b>সবসময় একই ক্রমে lock নেওয়া, transaction ছোট রাখা, ঠিক index, কম isolation, retry</b>।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart LR
+  T1(("T1")) -- "holds row A" --> A[("Row A")]
+  T2(("T2")) -- "holds row B" --> B[("Row B")]
+  T1 -. "waits for B" .-> B
+  T2 -. "waits for A" .-> A
+  </pre>
+
+  <h3>কীভাবে ঘটে</h3>
+<pre><code class="language-text">T1: BEGIN; UPDATE accounts SET bal=bal-10 WHERE id=1;   -- row 1 lock
+T2: BEGIN; UPDATE accounts SET bal=bal-10 WHERE id=2;   -- row 2 lock
+T1: UPDATE accounts SET bal=bal+10 WHERE id=2;          -- row 2-এর জন্য অপেক্ষা
+T2: UPDATE accounts SET bal=bal+10 WHERE id=1;          -- row 1-এর জন্য অপেক্ষা  → DEADLOCK
+-- DB একটিকে kill করে: ERROR: deadlock detected</code></pre>
+  <p>বাস্তবে: A→B ও B→A দুই দিকের transfer একসাথে; দুই order একই product-এর ভিন্ন ক্রমে update; foreign key + parent/child দুই দিক থেকে update; index-হীন <code>UPDATE</code> অনেক row lock; InnoDB gap lock।</p>
+
+  <h3>Deadlock Simulator</h3>
+  <div class="widget" id="dlw">
+    <p><b>Wait-for graph:</b> scenario বেছে "Next" চাপুন। প্রতিটি ধাপে একটি transaction পরের lock চায়। Wait-for graph-এ cycle হলেই deadlock — DB সবচেয়ে "সস্তা" (কম lock ধরা) transaction-কে victim করে। "সঙ্গত ক্রম (consistent order)" বেছে দেখুন deadlock আর হয় না।</p>
+    <div class="row">
+      <label>Scenario <select id="dlSc">
+        <option value="2bad">২ txn — উল্টো ক্রম (deadlock)</option>
+        <option value="2ok">২ txn — একই ক্রম (নিরাপদ)</option>
+        <option value="3bad">৩ txn — চক্র (T1→T2→T3→T1)</option></select></label>
+      <button class="primary" id="dlNext">Next ▶</button><button id="dlAll">Run all</button><button id="dlReset">Reset</button>
+    </div>
+    <div class="stage"><svg id="dlSvg" viewBox="0 0 620 250" style="width:100%;max-height:260px"></svg></div>
+    <div class="log" id="dlLog"></div>
+  </div>
+
+  <h3>Prevention ও handling</h3>
+  <ul>
+    <li><b>Consistent lock ordering:</b> সবাই আগে ছোট id-র row, পরে বড় id। Transfer-এ <code>ORDER BY id FOR UPDATE</code> দিয়ে দুটি account একসাথে lock। (সবচেয়ে কার্যকর)</li>
+    <li><b>Transaction ছোট ও দ্রুত:</b> ভেতরে HTTP call/user input নয়।</li>
+    <li><b>ঠিক index:</b> index না থাকলে বেশি row lock → deadlock সম্ভাবনা বাড়ে।</li>
+    <li><b>Atomic statement:</b> <code>UPDATE … SET x = x + 1</code> — read-then-write lock upgrade (S→X) deadlock-এর সাধারণ উৎস।</li>
+    <li><b>নিচু isolation level</b> (RC) — gap lock কম।</li>
+    <li><b>Timeout:</b> <code>lock_timeout</code>, <code>innodb_lock_wait_timeout</code> (এটা deadlock detection নয়, সাধারণ wait ব্যর্থতা)।</li>
+    <li><b>Retry with backoff:</b> deadlock <i>স্বাভাবিক</i> — application-কে পুরো transaction retry করতে হবে।</li>
+  </ul>
+
+<pre><code class="language-python">import random, time
+from psycopg2 import errors, OperationalError
+
+RETRYABLE = (errors.DeadlockDetected, errors.SerializationFailure)
+
+def run_in_tx(fn, retries=5):
+    for attempt in range(retries):
+        try:
+            with conn:                      # commit/rollback স্বয়ংক্রিয়
+                return fn(conn)
+        except RETRYABLE:
+            if attempt == retries - 1:
+                raise
+            time.sleep((2 ** attempt) * 0.05 + random.random() * 0.05)   # exponential backoff + jitter</code></pre>
+
+  <h3>Deadlock log কীভাবে পড়বেন</h3>
+<pre><code class="language-text"># PostgreSQL server log
+ERROR:  deadlock detected
+DETAIL:  Process 8123 waits for ShareLock on transaction 5521; blocked by process 8130.
+         Process 8130 waits for ShareLock on transaction 5520; blocked by process 8123.
+         Process 8123: UPDATE accounts SET bal = bal + 10 WHERE id = 2
+         Process 8130: UPDATE accounts SET bal = bal + 10 WHERE id = 1
+HINT:  See server log for query details.
+
+# MySQL InnoDB:  SHOW ENGINE INNODB STATUS\G  →  "LATEST DETECTED DEADLOCK"
+# (TRANSACTION 1) HOLDS THE LOCK(S)... WAITING FOR THIS LOCK TO BE GRANTED...
+# (TRANSACTION 2) ... *** WE ROLL BACK TRANSACTION (2)
+# চালু রাখুন: innodb_print_all_deadlocks=ON   (error log-এ সব deadlock)</code></pre>
+  <p>পড়ার কৌশল: (১) কোন দুটি query? (২) কোন table/index/row? (৩) প্রত্যেকে কোন lock ধরে ও কোনটির জন্য অপেক্ষা? (৪) lock ordering কোথায় ভিন্ন? তারপর code-এ সেই দুটি path খুঁজে একই ক্রমে আনুন।</p>
+
+  <div class="trap">
+    <p>Deadlock আর <b>lock wait timeout</b> এক জিনিস নয়: deadlock = cycle, DB নিজে অবিলম্বে ভাঙে; lock wait = শুধু দীর্ঘ অপেক্ষা (কারো long transaction)। আর Deadlock "bug" না হয়ে "প্রত্যাশিত event" — retry না থাকাটাই bug।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Victim কীভাবে বাছা হয়? (PostgreSQL: যে detection চালায় তাকে; InnoDB: কম row modify করা; SQL Server: <code>DEADLOCK_PRIORITY</code> ও rollback cost)</li>
+    <li>Livelock/starvation কী?</li>
+    <li>Application-level deadlock (distributed lock / thread lock + DB lock মিশ্রণ) কীভাবে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Optimistic বনাম Pessimistic Concurrency Control</h2>
+  <div class="say">
+    <p><b>Pessimistic:</b> "conflict হবেই" ধরে আগেই lock নেয় (<code>SELECT … FOR UPDATE</code>) — অন্যরা অপেক্ষা করে। <b>Optimistic:</b> "conflict বিরল" ধরে lock ছাড়া কাজ করে, <b>লেখার সময় যাচাই করে</b> কেউ বদলেছে কি না (<b>version column</b>: <code>UPDATE … WHERE id=? AND version=?</code>); affected rows = 0 হলে conflict → retry/error। কম contention-এ optimistic দ্রুত ও scalable; বেশি contention-এ pessimistic (retry-র ঝড় এড়াতে)।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Optimistic</th><th>Pessimistic</th></tr>
+    <tr><td>Lock</td><td>নেই (read-এর সময়)</td><td>আগেই row lock</td></tr>
+    <tr><td>Conflict সনাক্ত</td><td>Write-এ version mismatch</td><td>অপেক্ষা করে এড়ানো</td></tr>
+    <tr><td>Contention কম হলে</td><td>চমৎকার throughput</td><td>অযথা blocking</td></tr>
+    <tr><td>Contention বেশি হলে</td><td>retry ঝড়, wasted work</td><td>queue হয়ে যায়, কিন্তু নির্ভরযোগ্য</td></tr>
+    <tr><td>Long "user think time"</td><td>উপযুক্ত (form edit; ETag)</td><td>বিপজ্জনক (lock ধরে user বসে থাকে)</td></tr>
+    <tr><td>Deadlock</td><td>নেই</td><td>সম্ভব</td></tr>
+    <tr><td>Use case</td><td>Profile edit, document edit, REST <code>If-Match</code>/ETag</td><td>Inventory শেষ item, bank balance, ticket seat, job queue</td></tr>
+  </table></div>
+
+  <h3>Runnable — version column</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE product(id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, version INTEGER NOT NULL DEFAULT 1);
+INSERT INTO product VALUES (1,'Keyboard',10,1);
+
+-- দুজন একসাথে version=1 দেখেছে।
+-- User A আগে লিখল (expected version = 1):
+UPDATE product SET qty = 7, version = version + 1 WHERE id = 1 AND version = 1;
+SELECT changes() AS rows_affected_A;     -- 1 → সফল
+
+-- User B পুরনো version=1 নিয়ে লিখতে গেল:
+UPDATE product SET qty = 5, version = version + 1 WHERE id = 1 AND version = 1;
+SELECT changes() AS rows_affected_B;     -- 0 → conflict! B-কে আবার পড়ে retry করতে হবে
+
+SELECT * FROM product;
+
+-- আরও ভালো: atomic conditional update (overselling ঠেকায়, lock/version ছাড়াই)
+UPDATE product SET qty = qty - 8 WHERE id = 1 AND qty &gt;= 8;
+SELECT changes() AS rows_affected_C, qty FROM product;   -- qty ৭ ছিল, তাই 0 — oversell হলো না</code></pre>
+
+  <h3>Python-এ simulation ও retry loop</h3>
+<pre><code class="language-python" data-run>store = {"qty": 10, "version": 1}
+
+def read():
+    return dict(store)
+
+def update(expected_version, new_qty):
+    """UPDATE ... WHERE version = expected — rows affected সত্য/মিথ্যা"""
+    if store["version"] != expected_version:
+        return False
+    store["qty"] = new_qty
+    store["version"] += 1
+    return True
+
+a = read(); b = read()                       # দুজনই version 1 দেখল
+print("A:", update(a["version"], a["qty"] - 3))   # True
+print("B:", update(b["version"], b["qty"] - 5))   # False (stale)
+
+def decrement_with_retry(n, retries=3):
+    for attempt in range(1, retries + 1):
+        cur = read()
+        if update(cur["version"], cur["qty"] - n):
+            return f"সফল (attempt {attempt}), qty={store['qty']}"
+    return "ব্যর্থ"
+
+print("B retry:", decrement_with_retry(5))</code></pre>
+
+<pre><code class="language-python"># Django: optimistic (F expression atomic) + pessimistic (select_for_update)
+from django.db import transaction
+from django.db.models import F
+
+# atomic DB-side update — lost update ঠেকায়, race-free
+Product.objects.filter(pk=7, qty__gte=1).update(qty=F("qty") - 1)
+
+# pessimistic
+with transaction.atomic():
+    p = Product.objects.select_for_update().get(pk=7)
+    p.qty -= 1
+    p.save()
+
+# optimistic version check
+updated = Product.objects.filter(pk=7, version=v).update(qty=new_qty, version=F("version") + 1)
+if updated == 0:
+    raise ConflictError("অন্য কেউ আগে বদলেছে, আবার চেষ্টা করুন")</code></pre>
+
+  <div class="tip">
+    <p>HTTP API-তে optimistic: <code>ETag</code> + <code>If-Match</code> header; mismatch হলে <code>412 Precondition Failed</code> (বা <code>409</code>)। ORM-এ: Hibernate <code>@Version</code>, Django-তে <code>django-concurrency</code>/manual, SQLAlchemy <code>version_id_col</code> (conflict-এ <code>StaleDataError</code>)।</p>
+  </div>
+
+  <div class="trap">
+    <p>সবচেয়ে সাধারণ ভুল: <code>SELECT qty</code> → Python-এ কমানো → <code>UPDATE SET qty=:নতুন</code>। দুই request একসাথে এলে lost update। সমাধান — DB-র ভেতরে atomic (<code>qty = qty - 1 WHERE qty &gt;= 1</code>), বা <code>FOR UPDATE</code>, বা version check। ("সার্ভারে lock রাখব" বা "Python threading lock" কাজ করে না — একাধিক process/server।)</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Hot row (একটি flash-sale product)-এ optimistic না pessimistic? (দুটোই সমস্যা — queue/Redis atomic decrement/shard counter)</li>
+    <li>Optimistic-এ ABA problem? (version monotonic হলে নেই)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Django ও SQLAlchemy-তে transaction boundary, idempotency ও <code>on_commit</code></h2>
+  <div class="say">
+    <p>Transaction boundary হলো "কোন কাজগুলো একসাথে atomic?" সেই সীমা। Django: <code>transaction.atomic()</code> (nested = savepoint), <code>select_for_update()</code>, <code>transaction.on_commit()</code> (commit-এর পরে side effect — email, Celery task)। SQLAlchemy: <code>Session</code> একটি unit of work; <code>with Session.begin():</code> বা <code>session.commit()/rollback()</code>। মূল নীতি: <b>DB কাজ atomic, বাইরের side effect commit-এর পরে ও idempotent</b>।</p>
+  </div>
+
+<pre><code class="language-python"># ---------- Django ----------
+from django.db import transaction, IntegrityError
+
+@transaction.atomic                         # decorator বা context manager
+def place_order(user, cart):
+    order = Order.objects.create(user=user, status="pending")
+    for line in cart.lines():
+        # row lock নিয়ে stock চেক ও কমানো
+        inv = Inventory.objects.select_for_update().get(product_id=line.product_id)
+        if inv.qty &lt; line.qty:
+            raise OutOfStock(line.product_id)       # exception → পুরো atomic block rollback
+        inv.qty -= line.qty
+        inv.save(update_fields=["qty"])
+        OrderItem.objects.create(order=order, product_id=line.product_id,
+                                 qty=line.qty, unit_price_minor=line.price_minor)
+    # ভুল: এখানে সরাসরি send_email() — transaction rollback হলেও email চলে যেত!
+    transaction.on_commit(lambda: send_confirmation_email.delay(order.id))   # commit-এর পরে
+    return order
+
+# savepoint (nested atomic): একটি item fail হলেও বাকি import চলুক
+for row in rows:
+    try:
+        with transaction.atomic():
+            Item.objects.create(**row)
+    except IntegrityError:
+        skipped.append(row)
+
+# settings: DATABASES["default"]["ATOMIC_REQUESTS"] = True  → প্রতি request এক transaction
+# isolation: DATABASES["default"]["OPTIONS"] = {"isolation_level": IsolationLevel.SERIALIZABLE}  (psycopg2/3)</code></pre>
+
+<pre><code class="language-python"># ---------- SQLAlchemy 2.x ----------
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
+
+with Session(engine) as session:
+    with session.begin():                           # commit/rollback স্বয়ংক্রিয়
+        acct = session.execute(
+            select(Account).where(Account.id == 1).with_for_update()   # SELECT ... FOR UPDATE
+        ).scalar_one()
+        acct.balance -= 500
+    # block শেষে commit; exception হলে rollback
+
+# per-transaction isolation level
+engine2 = engine.execution_options(isolation_level="SERIALIZABLE")
+
+# idempotent insert (PostgreSQL)
+from sqlalchemy.dialects.postgresql import insert
+stmt = insert(Payment).values(idempotency_key=key, ...).on_conflict_do_nothing(index_elements=["idempotency_key"])</code></pre>
+
+  <h3>Idempotency — retry নিরাপদ করা</h3>
+  <ul>
+    <li>Network timeout-এ client জানে না কাজ হয়েছে কি না → retry করবে। Retry দ্বিতীয় charge বানালে বিপর্যয়।</li>
+    <li><b>Idempotency key:</b> client প্রতি logical operation-এ একটি unique key পাঠায় (<code>Idempotency-Key: uuid</code>); সার্ভার <code>UNIQUE(idempotency_key)</code> + <code>INSERT … ON CONFLICT DO NOTHING</code>; দ্বিতীয়বার এলে আগের ফল ফেরত।</li>
+    <li>Natural idempotency: <code>PUT</code>, <code>UPDATE SET status='paid'</code> (একাধিকবার একই ফল), উল্টো <code>balance = balance - x</code> idempotent নয়।</li>
+    <li>Consumer-ও idempotent: message দুইবার এলে (at-least-once) ক্ষতি নেই।</li>
+  </ul>
+
+  <div class="trap">
+    <p><b>Django <code>on_commit</code> না ব্যবহার করে transaction ভেতরে Celery task পাঠানো:</b> worker task নিয়ে row খুঁজবে অথচ transaction তখনও commit হয়নি → <code>DoesNotExist</code>। উল্টো — commit-এর পরেই শুধু side effect। (Test-এ <code>TestCase</code> transaction rollback করে বলে <code>on_commit</code> চলে না; <code>captureOnCommitCallbacks</code> / <code>TransactionTestCase</code> ব্যবহার করুন।) আরও সূক্ষ্ম: <code>on_commit</code> callback commit-এর পরে crash করলে হারিয়ে যায় → নির্ভরযোগ্যতার জন্য <b>outbox pattern</b> (নিচে)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>atomic</code>-এর ভেতরে exception ধরলে (try/except) কী হয়? (atomic block-এর বাইরে ধরুন, নইলে transaction broken অবস্থায় থেকে যায়)</li>
+    <li><code>ATOMIC_REQUESTS=True</code>-এর সুবিধা/অসুবিধা? (সহজ; কিন্তু দীর্ঘ request-এ দীর্ঘ transaction)</li>
+    <li>Async Django (ASGI)-তে <code>atomic</code> কাজ করে? (sync-to-async boundary সতর্ক)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Distributed Transaction: 2PC, Saga ও Outbox pattern (সংক্ষেপে)</h2>
+  <div class="say">
+    <p>একাধিক database/service জুড়ে atomicity চাইলে <b>2PC (Two-Phase Commit)</b>: coordinator সবাইকে <i>prepare</i> জিজ্ঞেস করে, সবাই "yes" বললে <i>commit</i> — কিন্তু blocking, coordinator crash-এ participant আটকে থাকে, availability কম। Microservice-এ সাধারণত <b>Saga</b> (প্রতি ধাপ local transaction + ব্যর্থ হলে <b>compensating action</b>) এবং <b>Transactional Outbox</b> (DB-র সাথে একই transaction-এ event table-এ লিখে আলাদা relay দিয়ে broker-এ পাঠানো) ব্যবহার হয়।</p>
+  </div>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant C as Coordinator
+  participant P1 as DB 1
+  participant P2 as DB 2
+  C->>P1: PREPARE
+  C->>P2: PREPARE
+  P1-->>C: YES (log flushed)
+  P2-->>C: YES (log flushed)
+  C->>P1: COMMIT
+  C->>P2: COMMIT
+  Note over C,P2: Coordinator এখানে crash করলে P1/P2 lock ধরে অপেক্ষা (blocking)
+  </pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Pattern</th><th>গ্যারান্টি</th><th>দাম</th></tr>
+    <tr><td>2PC / XA</td><td>Atomic across resources</td><td>Blocking, ধীর, availability কম; PostgreSQL <code>PREPARE TRANSACTION</code>, XA</td></tr>
+    <tr><td>Saga (orchestration/choreography)</td><td>Eventual consistency; compensation (refund, release stock)</td><td>Isolation নেই (মাঝের অবস্থা দৃশ্যমান), compensation লেখা কঠিন</td></tr>
+    <tr><td>Outbox + CDC/relay</td><td>DB write ও event publish "dual write" সমস্যা ছাড়া, at-least-once</td><td>Consumer-কে idempotent হতে হবে</td></tr>
+    <tr><td>Idempotent consumer + inbox</td><td>Duplicate সামলানো</td><td>dedupe table</td></tr>
+  </table></div>
+
+<pre><code class="language-python"># Outbox: একই transaction-এ business data + event
+with transaction.atomic():
+    order = Order.objects.create(...)
+    OutboxEvent.objects.create(topic="order.created", payload={"order_id": order.id})
+# আলাদা relay process: SELECT ... FROM outbox WHERE sent=false FOR UPDATE SKIP LOCKED → Kafka/RabbitMQ → sent=true
+# অথবা Debezium CDC outbox table পড়ে publish করে</code></pre>
+
+  <div class="trap">
+    <p><b>Dual write সমস্যা:</b> <code>db.commit(); broker.publish()</code> — মাঝে crash হলে DB-তে আছে কিন্তু event নেই। উল্টো ক্রম করলে event গেছে কিন্তু DB-তে নেই। এর সমাধানই Outbox।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Saga-তে compensating action fail করলে? (retry, manual intervention, dead letter)</li>
+    <li>Exactly-once আসলে কী? (at-least-once + idempotent processing)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Long transaction কেন ক্ষতিকর? Transaction design-এর best practices</h2>
+  <div class="say">
+    <p>দীর্ঘ transaction: (১) <b>lock</b> ধরে রাখে → অন্যরা আটকায়, deadlock বাড়ে; (২) <b>MVCC cleanup আটকায়</b> → bloat; (৩) replication lag ও WAL/undo বাড়ায়; (৪) connection pool দখল; (৫) crash/failover-এ বেশি কাজ rollback। তাই transaction <b>ছোট, দ্রুত, শুধু DB কাজ</b> নিয়ে রাখুন।</p>
+  </div>
+
+  <ul>
+    <li><b>Transaction-এর ভেতরে:</b> HTTP/API call, email, file upload, user-এর উত্তরের অপেক্ষা নয়। প্রথমে বাইরের কাজ, পরে ছোট transaction; বা <code>on_commit</code>।</li>
+    <li><b>ক্রম:</b> শেষ মুহূর্তে hot row lock নিন (ছোট window)।</li>
+    <li><b>Batch:</b> বড় update ছোট ছোট transaction-এ (<a href="db-index-perf.html">বড় dataset</a>)।</li>
+    <li><b>Timeout:</b> <code>statement_timeout</code>, <code>idle_in_transaction_session_timeout</code>, <code>lock_timeout</code>।</li>
+    <li><b>Read-only transaction/replica:</b> শুধু পড়ার কাজ আলাদা।</li>
+    <li><b>Retry:</b> deadlock/serialization failure-এ পুরো transaction idempotent-ভাবে retry।</li>
+    <li><b>Monitoring:</b> <code>pg_stat_activity</code>-এ <code>xact_start</code> পুরনো session, InnoDB history list length, lock wait metric।</li>
+  </ul>
+
+<pre><code class="language-sql">-- PostgreSQL: দীর্ঘতম transaction খুঁজুন (vacuum আটকাচ্ছে কে?)
+SELECT pid, usename, state, now() - xact_start AS age, left(query, 60) AS q
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY age DESC LIMIT 5;
+
+-- সুরক্ষা জাল
+ALTER ROLE app_user SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE app_user SET statement_timeout = '15s';</code></pre>
+
+  <div class="why">
+    <p>বাস্তব ঘটনা: একটি analyst-এর <code>BEGIN; SELECT …</code> খুলে ছুটিতে যাওয়া — সপ্তাহখানেকের মধ্যে অন্য table-গুলো বিশাল bloat, autovacuum কিছুই পরিষ্কার করতে পারছে না। এই কারণেই timeout ও monitoring "ঐচ্ছিক" নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Web request-এ কখন transaction শুরু করবেন — middleware-এ নাকি use-case-এ?</li>
+    <li>দুটি দীর্ঘ read-only report আর OLTP একসাথে — কীভাবে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ QUIZ ============ -->
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) দুই user একই product-এর শেষ item একসাথে কিনছে। কোড: <code>qty = SELECT qty</code> → Python-এ <code>qty - 1</code> → <code>UPDATE SET qty = :qty</code>। READ COMMITTED-এ কী হতে পারে?</p>
+  <ul>
+    <li>কিছুই না, READ COMMITTED যথেষ্ট</li>
+    <li data-correct>Lost update — দুজনই qty=1 পড়ে ০ লিখবে, দুজনেই item পাবে (oversell)</li>
+    <li>Dirty read</li>
+    <li>Phantom read</li>
+  </ul>
+  <div class="explain">App-computed read-modify-write READ COMMITTED-এ নিরাপদ নয়। সমাধান: <code>UPDATE … SET qty = qty-1 WHERE qty&gt;=1</code>, <code>FOR UPDATE</code>, বা version check।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) দুজন ডাক্তার একসাথে নিজেকে on-call থেকে সরিয়ে দিল (আলাদা row)। কোন level-এ এটা আটকায়?</p>
+  <ul>
+    <li>READ COMMITTED</li>
+    <li>REPEATABLE READ (snapshot)</li>
+    <li data-correct>SERIALIZABLE (যেমন PostgreSQL SSI — একজন abort)</li>
+    <li>READ UNCOMMITTED</li>
+  </ul>
+  <div class="explain">এটা write skew — snapshot isolation-এও হয়। শুধু SERIALIZABLE (বা explicit lock/constraint) আটকায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) PostgreSQL-এ <code>READ UNCOMMITTED</code> চাইলে আসলে কী পাবেন?</p>
+  <ul>
+    <li>সত্যিকারের dirty read</li>
+    <li data-correct>READ COMMITTED-এর মতো আচরণ — PostgreSQL কখনো dirty read দেয় না</li>
+    <li>Error</li>
+    <li>SERIALIZABLE</li>
+  </ul>
+  <div class="explain">MVCC-তে uncommitted version অন্যদের দৃশ্যমান নয়; তাই RU-কে RC হিসেবে ধরা হয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) Deadlock প্রতিরোধের সবচেয়ে কার্যকর কৌশল কোনটি?</p>
+  <ul>
+    <li>Isolation level সব সময় SERIALIZABLE</li>
+    <li data-correct>সব transaction একই ক্রমে lock নেবে (যেমন id অনুযায়ী ছোট থেকে বড়) + ছোট transaction + retry</li>
+    <li>Timeout বন্ধ করে দেওয়া</li>
+    <li>Index সরিয়ে ফেলা</li>
+  </ul>
+  <div class="explain">Wait-for graph-এ cycle না হতে দেওয়াই মূল কথা। Deadlock তবুও ঘটতে পারে, তাই retry দরকার।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Django view-এ <code>atomic</code> ব্লকের ভেতরেই <code>send_email.delay(order.id)</code> চালালে কী ঝুঁকি?</p>
+  <ul>
+    <li>কোনো ঝুঁকি নেই</li>
+    <li data-correct>Worker commit-এর আগে task নিয়ে row পাবে না, বা transaction rollback হলেও email চলে যাবে; <code>transaction.on_commit</code> ব্যবহার করতে হবে</li>
+    <li>Email দুইবার যাবে</li>
+    <li>Django কোনো task চালাতে দেয় না</li>
+  </ul>
+  <div class="explain">Side effect commit-এর পরে; আরও নির্ভরযোগ্যতা চাইলে outbox।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) "PostgreSQL REPEATABLE READ-এ দুজন একই row বদলাতে গেলে" কী ঘটে?</p>
+  <ul>
+    <li>দুজনই সফল, শেষেরটি জেতে</li>
+    <li data-correct>দ্বিতীয় জন অপেক্ষা করে; প্রথম commit করলে দ্বিতীয় "could not serialize access due to concurrent update" error পায় — retry করতে হবে</li>
+    <li>Deadlock সবসময়</li>
+    <li>DB স্বয়ংক্রিয়ভাবে merge করে</li>
+  </ul>
+  <div class="explain">Snapshot isolation-এ first-committer-wins; app-কে retry লজিক রাখতে হবে।</div>
+</div>
+
+<!-- ============ FLASHCARDS ============ -->
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">ACID-এর মেকানিজম?</div><div class="b">A: undo log। C: constraint + app invariant। I: lock/MVCC। D: WAL + fsync।</div></div>
+  <div class="fcard"><div class="f">৫টি anomaly?</div><div class="b">Dirty read, non-repeatable read, phantom, lost update, write skew।</div></div>
+  <div class="fcard"><div class="f">Default isolation?</div><div class="b">PostgreSQL/Oracle/SQL Server: READ COMMITTED। MySQL InnoDB: REPEATABLE READ।</div></div>
+  <div class="fcard"><div class="f">MVCC এক লাইনে?</div><div class="b">Update-এ নতুন row version; প্রতি transaction snapshot দেখে; reader writer-কে block করে না। ঝাড়ু: VACUUM/purge।</div></div>
+  <div class="fcard"><div class="f">SKIP LOCKED কেন?</div><div class="b">Job queue-তে worker অন্যের ধরা row বাদ দিয়ে পরেরটি তোলে — লাইন নেই।</div></div>
+  <div class="fcard"><div class="f">Deadlock = ?</div><div class="b">Wait-for graph-এ cycle। DB victim rollback করে (40P01/1213/1205)। Fix: lock ordering, ছোট txn, retry।</div></div>
+  <div class="fcard"><div class="f">Optimistic লিখুন</div><div class="b"><code>UPDATE … SET …, version=version+1 WHERE id=? AND version=?</code>; rows=0 → conflict।</div></div>
+  <div class="fcard"><div class="f">on_commit কেন?</div><div class="b">Side effect (email/task) commit সফল হওয়ার পরেই; rollback হলে চলে না।</div></div>
+  <div class="fcard"><div class="f">2PC-র সমস্যা?</div><div class="b">Blocking; coordinator crash-এ participant lock ধরে আটকে। বিকল্প: saga + outbox।</div></div>
+  <div class="fcard"><div class="f">Long transaction-এর ক্ষতি?</div><div class="b">Lock ধরে রাখা, vacuum আটকে bloat, replica lag, pool দখল।</div></div>
+  <div class="fcard"><div class="f">ACID C বনাম CAP C?</div><div class="b">ACID: invariant বজায়। CAP: linearizability (সব node একই সর্বশেষ value)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Transaction = all-or-nothing কাজের একক; <code>BEGIN/COMMIT/ROLLBACK/SAVEPOINT</code>; autocommit ডিফল্ট; MySQL-এ DDL implicit commit।</li>
+  <li>ACID: A=undo, C=constraints+app, I=lock/MVCC, D=WAL+fsync।</li>
+  <li>Isolation: RU &lt; RC &lt; RR &lt; SERIALIZABLE; anomaly: dirty, non-repeatable, phantom, lost update, write skew।</li>
+  <li>PG: RC default, RR = snapshot (write-write conflict → error), SER = SSI (40001 retry)। MySQL: RR default + gap lock।</li>
+  <li>MVCC: reader/writer পরস্পরকে block করে না; long transaction vacuum আটকায়।</li>
+  <li>Lock: S/X, intent, <code>FOR UPDATE</code>, <code>NOWAIT</code>, <code>SKIP LOCKED</code>, advisory; DDL lock সতর্কতা (lock_timeout)।</li>
+  <li>Deadlock: cycle → victim; fix = consistent order + ছোট txn + retry with backoff; log পড়তে শিখুন।</li>
+  <li>Optimistic = version check (কম contention); pessimistic = <code>FOR UPDATE</code> (বেশি contention); atomic <code>UPDATE … WHERE qty&gt;=1</code> প্রায়ই সবচেয়ে ভালো।</li>
+  <li>Django: <code>atomic</code>, <code>select_for_update</code>, <code>on_commit</code>; SQLAlchemy: <code>Session.begin()</code>, <code>with_for_update</code>; idempotency key।</li>
+  <li>Distributed: 2PC blocking; saga + outbox + idempotent consumer।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id);};
+  function copy(o){var r={};for(var k in o)r[k]=o[k];return r;}
+  function has(o,k){return Object.prototype.hasOwnProperty.call(o,k);}
+  function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+  /* ================= Isolation simulator ================= */
+  var LV={
+    ru:{name:"READ UNCOMMITTED",mode:"dirty",fcw:false,ssi:false},
+    rc:{name:"READ COMMITTED",mode:"committed",fcw:false,ssi:false},
+    rrpg:{name:"REPEATABLE READ (PG snapshot)",mode:"snap",fcw:true,ssi:false},
+    rrmy:{name:"REPEATABLE READ (InnoDB)",mode:"snap",fcw:false,ssi:false},
+    ser:{name:"SERIALIZABLE (SSI)",mode:"snap",fcw:true,ssi:true}
+  };
+  var SUM=function(m){return (m.alice||0)+(m.bob||0);};
+  var SC={
+    dirty:{init:{acct:100},
+      steps:[
+        {tx:1,op:"begin",label:"BEGIN"},
+        {tx:1,op:"write",k:"acct",v:function(){return 50;},label:"UPDATE acct SET bal = 50"},
+        {tx:2,op:"begin",label:"BEGIN"},
+        {tx:2,op:"read",keys:["acct"],f:function(m){return m.acct;},label:"SELECT bal"},
+        {tx:1,op:"rollback",label:"ROLLBACK"},
+        {tx:2,op:"read",keys:["acct"],f:function(m){return m.acct;},label:"SELECT bal"},
+        {tx:2,op:"commit",label:"COMMIT"}],
+      verdict:function(S){var r=S.tx[2].results;
+        if(r[0]===50) return {bad:true,text:"DIRTY READ: T2 পড়েছে 50 — যে value T1 rollback করেছে, কখনো commit হয়নি।"};
+        return {bad:false,text:"কোনো dirty read নেই: T2 সবসময় committed value ("+r.join(", ")+") দেখেছে।"};}},
+    nonrep:{init:{acct:100},
+      steps:[
+        {tx:1,op:"begin",label:"BEGIN"},
+        {tx:1,op:"read",keys:["acct"],f:function(m){return m.acct;},label:"SELECT bal"},
+        {tx:2,op:"begin",label:"BEGIN"},
+        {tx:2,op:"write",k:"acct",v:function(){return 150;},label:"UPDATE acct SET bal = 150"},
+        {tx:2,op:"commit",label:"COMMIT"},
+        {tx:1,op:"read",keys:["acct"],f:function(m){return m.acct;},label:"SELECT bal (আবার)"},
+        {tx:1,op:"commit",label:"COMMIT"}],
+      verdict:function(S){var r=S.tx[1].results;
+        if(r[0]!==r[1]) return {bad:true,text:"NON-REPEATABLE READ: T1 একই row দুইবার পড়ে "+r[0]+" ও "+r[1]+" পেয়েছে।"};
+        return {bad:false,text:"Repeatable: T1 দুইবারই "+r[0]+" দেখেছে (snapshot)।"};}},
+    phantom:{init:{r1:120,r2:150,r3:80},
+      steps:[
+        {tx:1,op:"begin",label:"BEGIN"},
+        {tx:1,op:"read",pred:function(k,v){return k.charAt(0)==="r"&&v>100;},f:function(m){var c=0;for(var k in m){if(k.charAt(0)==="r"&&m[k]>100)c++;}return c;},label:"SELECT COUNT(*) WHERE price > 100"},
+        {tx:2,op:"begin",label:"BEGIN"},
+        {tx:2,op:"write",k:"r4",v:function(){return 130;},label:"INSERT price = 130"},
+        {tx:2,op:"commit",label:"COMMIT"},
+        {tx:1,op:"read",pred:function(k,v){return k.charAt(0)==="r"&&v>100;},f:function(m){var c=0;for(var k in m){if(k.charAt(0)==="r"&&m[k]>100)c++;}return c;},label:"SELECT COUNT(*) (আবার)"},
+        {tx:1,op:"commit",label:"COMMIT"}],
+      verdict:function(S){var r=S.tx[1].results;
+        if(r[0]!==r[1]) return {bad:true,text:"PHANTOM READ: একই condition-এ count "+r[0]+" থেকে "+r[1]+" — নতুন row 'ভূতের' মতো এসেছে।"};
+        return {bad:false,text:"Phantom নেই: count দুইবারই "+r[0]+". (SQL standard-এ RR phantom দিতে পারত; PostgreSQL/InnoDB snapshot দেয় না।)"};}},
+    lost:{init:{acct:100},
+      steps:[
+        {tx:1,op:"begin",label:"BEGIN"},
+        {tx:2,op:"begin",label:"BEGIN"},
+        {tx:1,op:"read",keys:["acct"],save:"a",f:function(m){return m.acct;},label:"SELECT bal → a"},
+        {tx:2,op:"read",keys:["acct"],save:"a",f:function(m){return m.acct;},label:"SELECT bal → a"},
+        {tx:1,op:"write",k:"acct",v:function(v){return v.a+50;},label:"UPDATE bal = a + 50"},
+        {tx:2,op:"write",k:"acct",v:function(v){return v.a+30;},label:"UPDATE bal = a + 30"},
+        {tx:1,op:"commit",label:"COMMIT"},
+        {tx:2,op:"commit",label:"COMMIT"}],
+      verdict:function(S){var t2=S.tx[2],f=S.committed.acct;
+        if(t2.aborted) return {bad:false,text:"আটকেছে: T2 abort হয়েছে (retry করতে হবে)। চূড়ান্ত bal = "+f+" — +50 সংরক্ষিত।"};
+        if(f!==180) return {bad:true,text:"LOST UPDATE: প্রত্যাশিত 180 (100+50+30), পেয়েছি "+f+". T1-এর +50 হারিয়ে গেছে।"};
+        return {bad:false,text:"চূড়ান্ত bal = "+f+" — ঠিক আছে।"};}},
+    skew:{init:{alice:1,bob:1},
+      steps:[
+        {tx:1,op:"begin",label:"BEGIN"},
+        {tx:2,op:"begin",label:"BEGIN"},
+        {tx:1,op:"read",keys:["alice","bob"],f:SUM,label:"SELECT count on-call"},
+        {tx:2,op:"read",keys:["alice","bob"],f:SUM,label:"SELECT count on-call"},
+        {tx:1,op:"write",k:"alice",v:function(){return 0;},label:"UPDATE alice off-call"},
+        {tx:2,op:"write",k:"bob",v:function(){return 0;},label:"UPDATE bob off-call"},
+        {tx:1,op:"commit",label:"COMMIT"},
+        {tx:2,op:"commit",label:"COMMIT"}],
+      verdict:function(S){var s=SUM(S.committed);
+        if(S.tx[1].aborted||S.tx[2].aborted) return {bad:false,text:"আটকেছে: একটি transaction abort (serialization failure)। on-call = "+s+" — নিয়ম বজায়।"};
+        if(s===0) return {bad:true,text:"WRITE SKEW: দুজনেই 'আরেকজন আছে' ভেবে সরে গেছে — on-call = 0, নিয়ম ভঙ্গ! (আলাদা row লিখেছে, তাই write conflict ধরা পড়েনি)।"};
+        return {bad:false,text:"on-call = "+s+" ঠিক আছে।"};}}
+  };
+  var st=null, cur={sc:"lost",lv:"rc"}, msgs=[];
+  function newTx(id){return {id:id,active:false,aborted:false,done:false,writes:{},snap:null,reads:[],vars:{},blocked:false,waitFor:0,results:[]};}
+  function reset(){
+    cur.sc=$("isSc").value; cur.lv=$("isLv").value;
+    st={committed:copy(SC[cur.sc].init),ver:0,keyVer:{},tx:{1:newTx(1),2:newTx(2)},done:[],skipped:[]};
+    msgs=[]; render();
+  }
+  function takeSnap(t){ if(!t.snap) t.snap={ver:st.ver,data:copy(st.committed)}; }
+  function view(t){
+    var lv=LV[cur.lv], base;
+    if(lv.mode==="snap"){ takeSnap(t); base=copy(t.snap.data); }
+    else { base=copy(st.committed);
+      if(lv.mode==="dirty"){ var o=st.tx[t.id===1?2:1]; if(o.active) for(var k in o.writes) base[k]=o.writes[k]; } }
+    for(var k2 in t.writes) base[k2]=t.writes[k2];
+    return base;
+  }
+  function release(t){ var o=st.tx[t.id===1?2:1]; if(o.blocked&&o.waitFor===t.id){o.blocked=false;o.waitFor=0;} }
+  function abort(t){ t.active=false;t.aborted=true;t.writes={};release(t); }
+  function doStep(i){
+    var s=SC[cur.sc].steps[i], t=st.tx[s.tx], lv=LV[cur.lv], r={msg:"",blocked:false};
+    var T="T"+s.tx;
+    if(s.op==="begin"){ t.active=true; r.msg=T+": BEGIN ("+lv.name+")"; }
+    else if(s.op==="read"){
+      var m=view(t), val=s.f(m); t.results.push(val); if(s.save) t.vars[s.save]=val;
+      t.reads.push({keys:s.keys,pred:s.pred}); s.out=val; r.msg=T+": "+s.label+"  →  "+val;
+    }
+    else if(s.op==="write"){
+      var o=st.tx[s.tx===1?2:1];
+      if(o.active&&has(o.writes,s.k)){ t.blocked=true; t.waitFor=o.id; r.blocked=true;
+        r.msg=T+": "+s.label+" — ⏳ BLOCKED, row '"+s.k+"'-এ T"+o.id+"-এর lock; T"+o.id+" শেষ হওয়া পর্যন্ত অপেক্ষা"; return r; }
+      if(lv.fcw){ takeSnap(t); if((st.keyVer[s.k]||0)>t.snap.ver){ abort(t);
+        r.msg=T+": "+s.label+" — ❌ ERROR: could not serialize access due to concurrent update ("+T+" aborted, retry লাগবে)"; r.aborted=true; return r; } }
+      t.writes[s.k]=s.v(t.vars); r.msg=T+": "+s.label+" (uncommitted, row lock ধরা)";
+    }
+    else if(s.op==="commit"){
+      if(lv.ssi&&Object.keys(t.writes).length){
+        takeSnap(t); var conflict=false;
+        for(var k in st.keyVer){ if(st.keyVer[k]>t.snap.ver){
+          var v=st.committed[k];
+          t.reads.forEach(function(rd){ if(rd.keys&&rd.keys.indexOf(k)>=0) conflict=true; if(rd.pred&&rd.pred(k,v)) conflict=true; }); } }
+        if(conflict){ abort(t); r.msg=T+": COMMIT — ❌ ERROR: could not serialize access due to read/write dependencies among transactions ("+T+" aborted, retry লাগবে)"; r.aborted=true; return r; }
+      }
+      st.ver++; for(var wk in t.writes){ st.committed[wk]=t.writes[wk]; st.keyVer[wk]=st.ver; }
+      t.writes={}; t.active=false; t.done=true; release(t); r.msg=T+": COMMIT ✓";
+    }
+    else if(s.op==="rollback"){ t.active=false; t.done=true; t.writes={}; release(t); r.msg=T+": ROLLBACK ↩"; }
+    return r;
+  }
+  function next(){
+    var steps=SC[cur.sc].steps;
+    for(var i=0;i<steps.length;i++){
+      if(st.done[i]) continue;
+      var t=st.tx[steps[i].tx];
+      if(t.aborted){ st.done[i]=true; st.skipped[i]=true; continue; }
+      if(t.blocked) continue;
+      var r=doStep(i);
+      msgs.push(r.msg);
+      if(r.blocked){ render(); return true; }
+      st.done[i]=true; render(); return true;
+    }
+    return false;
+  }
+  function render(){
+    var steps=SC[cur.sc].steps, html="", firstPending=-1;
+    for(var i=0;i<steps.length;i++){ if(!st.done[i]){firstPending=i;break;} }
+    [1,2].forEach(function(id){
+      var t=st.tx[id];
+      html+='<div><b>T'+id+'</b> '+(t.aborted?'<span class="pill r">aborted</span>':(t.done?'<span class="pill g">done</span>':(t.blocked?'<span class="pill y">waiting</span>':'<span class="pill b">active</span>')))+'<div style="margin-top:6px">';
+      steps.forEach(function(s,i){
+        if(s.tx!==id) return;
+        var mark="○", style="color:var(--ink-3)";
+        if(st.done[i]){ mark=st.skipped[i]?"⊘":"✓"; style="color:var(--ink-2)"; }
+        else if(t.blocked&&i===steps.findIndex(function(x,j){return x.tx===id&&!st.done[j];})){ mark="⏳"; style="color:var(--warn);font-weight:700"; }
+        else if(i===firstPending){ mark="▶"; style="color:var(--accent);font-weight:700"; }
+        var out=(st.done[i]&&s.op==="read"&&!st.skipped[i]&&s.out!==undefined)?' <span class="pill b">→ '+esc(s.out)+'</span>':'';
+        html+='<div style="font:13.5px/1.8 var(--mono);'+style+'">'+mark+' '+esc(s.label)+out+'</div>';
+      });
+      html+='</div></div>';
+    });
+    $("isStage").innerHTML=html;
+    $("isDb").textContent="DB (committed): "+JSON.stringify(st.committed).replace(/"/g,"");
+    $("isLog").textContent=msgs.length?msgs.join("\n"):"Next step চাপুন…";
+    var alldone=true; for(var j=0;j<steps.length;j++){ if(!st.done[j]){alldone=false;break;} }
+    var stuck=!alldone && !(function(){for(var q=0;q<steps.length;q++){if(!st.done[q]&&!st.tx[steps[q].tx].blocked)return true;}return false;})();
+    if(alldone){
+      var v=SC[cur.sc].verdict(st);
+      $("isVerdict").innerHTML='<span class="pill '+(v.bad?"r":"g")+'">'+(v.bad?"Anomaly ঘটেছে":"Anomaly আটকেছে")+'</span> '+esc(v.text);
+    } else $("isVerdict").innerHTML=stuck?'<span class="pill y">সব অপেক্ষায়</span>':"";
+  }
+  $("isNext").onclick=function(){ if(!next()) {msgs.push("— শেষ। Reset চাপুন।");render();} };
+  $("isAll").onclick=function(){ var n=0; while(n++<40 && next()){} };
+  $("isReset").onclick=reset; $("isSc").onchange=reset; $("isLv").onchange=reset;
+  reset();
+
+  /* ================= Deadlock simulator ================= */
+  var DS={
+    "2bad":{tx:[{n:"T1",plan:["A","B"]},{n:"T2",plan:["B","A"]}],res:["A","B"]},
+    "2ok":{tx:[{n:"T1",plan:["A","B"]},{n:"T2",plan:["A","B"]}],res:["A","B"]},
+    "3bad":{tx:[{n:"T1",plan:["A","B"]},{n:"T2",plan:["B","C"]},{n:"T3",plan:["C","A"]}],res:["A","B","C"]}
+  };
+  var dl=null, dlMsgs=[];
+  function dlReset(){
+    var d=DS[$("dlSc").value];
+    dl={d:d,owner:{},tx:d.tx.map(function(t){return {n:t.n,plan:t.plan,pos:0,held:[],waiting:null,state:"run"};}),turn:0,cycle:[]};
+    dlMsgs=[]; dlDraw();
+  }
+  function findCycle(){
+    // wait-for: tx i -> owner of resource it waits for
+    var n=dl.tx.length;
+    function nextOf(i){ var t=dl.tx[i]; if(t.state!=="run"||!t.waiting) return -1; var o=dl.owner[t.waiting]; if(o===undefined) return -1; return o; }
+    for(var s=0;s<n;s++){
+      var seen={}, c=s, path=[];
+      while(c!==-1 && !seen[c]){ seen[c]=1; path.push(c); c=nextOf(c); }
+      if(c!==-1 && seen[c]){ return path.slice(path.indexOf(c)); }
+    }
+    return [];
+  }
+  function dlRelease(i){ var t=dl.tx[i]; t.held.forEach(function(r){delete dl.owner[r];}); t.held=[]; t.waiting=null; }
+  function dlStep(){
+    if(dl.cycle.length){ return false; }
+    var n=dl.tx.length, tried=0, idx=-1;
+    while(tried<n){ var i=(dl.turn+tried)%n; if(dl.tx[i].state==="run"){idx=i;break;} tried++; }
+    if(idx<0) return false;
+    dl.turn=(idx+1)%n;
+    var t=dl.tx[idx];
+    if(t.pos>=t.plan.length){ dlMsgs.push(t.n+": COMMIT ✓ — সব lock ছাড়ল ("+t.held.join(", ")+")"); dlRelease(idx); t.state="done"; dlDraw(); return true; }
+    var r=t.plan[t.pos], o=dl.owner[r];
+    if(o===undefined){ dl.owner[r]=idx; t.held.push(r); t.pos++; t.waiting=null; dlMsgs.push(t.n+": lock "+r+" পেল ✓"); }
+    else if(o===idx){ t.pos++; }
+    else { t.waiting=r; dlMsgs.push(t.n+": lock "+r+" চাইল — "+dl.tx[o].n+" ধরে আছে, অপেক্ষা ⏳"); }
+    var cyc=findCycle();
+    if(cyc.length){
+      dl.cycle=cyc;
+      dlMsgs.push("🔁 Deadlock! Wait-for cycle: "+cyc.map(function(k){return dl.tx[k].n;}).join(" → ")+" → "+dl.tx[cyc[0]].n);
+      var victim=cyc[0]; cyc.forEach(function(k){ if(dl.tx[k].held.length<dl.tx[victim].held.length||(dl.tx[k].held.length===dl.tx[victim].held.length&&k>victim)) victim=k; });
+      dlMsgs.push("DB victim বাছল: "+dl.tx[victim].n+" (সবচেয়ে কম কাজ/lock) → ROLLBACK, ERROR 40P01 deadlock detected");
+      dl.tx[victim].state="aborted"; var held=dl.tx[victim].held.slice(); dlDraw(true); dlRelease(victim);
+      dlMsgs.push(dl.tx[victim].n+" এর lock ("+held.join(", ")+") ছাড়ল। বাকিরা এগোতে পারবে। Application-কে "+dl.tx[victim].n+" retry করতে হবে।");
+      dl.cycle=[];
+    }
+    dlDraw(); return true;
+  }
+  function dlDraw(showCycle){
+    var n=dl.tx.length, W=620, gap=W/(n+1), svg='<defs><marker id="dlA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>';
+    var pos={}; dl.tx.forEach(function(t,i){pos[t.n]={x:gap*(i+1),y:50};});
+    dl.d.res.forEach(function(r,i){pos[r]={x:gap*(i+1),y:195};});
+    var cycSet={}; (showCycle?dl.cycle:[]).forEach(function(k){cycSet[dl.tx[k].n]=1;});
+    // edges
+    dl.tx.forEach(function(t){
+      t.held.forEach(function(r){ var a=pos[r],b=pos[t.n];
+        svg+='<line x1="'+a.x+'" y1="'+(a.y-22)+'" x2="'+b.x+'" y2="'+(b.y+24)+'" style="stroke:var(--good);color:var(--good)" stroke-width="2.5" marker-end="url(#dlA)"/>';
+        svg+='<text x="'+((a.x+b.x)/2+6)+'" y="'+((a.y+b.y)/2)+'" fill="currentColor" font-size="11" style="color:var(--good)">holds</text>'; });
+      if(t.waiting && t.state==="run"){ var a2=pos[t.n],b2=pos[t.waiting];
+        svg+='<line x1="'+(a2.x+(b2.x>a2.x?14:(b2.x<a2.x?-14:0)))+'" y1="'+(a2.y+22)+'" x2="'+(b2.x+(b2.x>a2.x?-14:(b2.x<a2.x?14:0)))+'" y2="'+(b2.y-22)+'" style="stroke:var(--bad);color:var(--bad)" stroke-width="2.5" stroke-dasharray="6 4" marker-end="url(#dlA)"/>';
+        svg+='<text x="'+((a2.x+b2.x)/2-34)+'" y="'+((a2.y+b2.y)/2+16)+'" font-size="11" fill="currentColor" style="color:var(--bad)">waits</text>'; }
+    });
+    // nodes
+    dl.tx.forEach(function(t){ var p=pos[t.n];
+      var col=t.state==="aborted"?"var(--bad)":(t.state==="done"?"var(--good)":(cycSet[t.n]?"var(--bad)":"var(--info)"));
+      svg+='<circle cx="'+p.x+'" cy="'+p.y+'" r="24" style="fill:var(--surface-2);stroke:'+col+'" stroke-width="3"/>';
+      svg+='<text x="'+p.x+'" y="'+(p.y+5)+'" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor">'+t.n+'</text>';
+      if(t.state!=="run") svg+='<text x="'+p.x+'" y="'+(p.y-32)+'" text-anchor="middle" font-size="11" fill="currentColor" style="color:'+col+'">'+t.state+'</text>'; });
+    dl.d.res.forEach(function(r){ var p=pos[r], held=dl.owner[r]!==undefined;
+      svg+='<rect x="'+(p.x-22)+'" y="'+(p.y-20)+'" width="44" height="40" rx="8" style="fill:var(--surface-2);stroke:'+(held?"var(--good)":"var(--line)")+'" stroke-width="2.5"/>';
+      svg+='<text x="'+p.x+'" y="'+(p.y+5)+'" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor">'+r+'</text>'; });
+    $("dlSvg").innerHTML=svg;
+    $("dlLog").textContent=dlMsgs.length?dlMsgs.join("\n"):"Next চাপুন — প্রতি ধাপে একটি transaction পরের lock চায়।\nপরিকল্পনা: "+dl.tx.map(function(t){return t.n+" → "+t.plan.join(" তারপর ");}).join("   |   ");
+  }
+  $("dlNext").onclick=function(){ if(!dlStep()){ dlMsgs.push("— শেষ। Reset চাপুন বা অন্য scenario বাছুন।"); dlDraw(); } };
+  $("dlAll").onclick=function(){ var k=0; while(k++<30 && dlStep()){} };
+  $("dlReset").onclick=dlReset; $("dlSc").onchange=dlReset;
+  dlReset();
+})();
+</script>
+</body>
+</html>

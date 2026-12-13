@@ -1,0 +1,1126 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GIL, Threading, Multiprocessing, Asyncio — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-concurrency">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Concurrency</span>
+  <h1>GIL, Threading, Multiprocessing, Asyncio</h1>
+  <p class="lead">"Python-এ multi-threading কি আসলেই কাজ করে?" — এই প্রশ্নের একলাইনের উত্তর নেই। GIL কী, কেন আছে, কখন ছাড়ে, কোন কাজে thread, কোন কাজে process, কোন কাজে asyncio — এই পুরো ছবি পরিষ্কার না থাকলে senior interview-তে আটকে যাবেন। এই পেজে internals থেকে production decision পর্যন্ত সব আছে।</p>
+  <div class="meta-row"><span>⏱ ~৪৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + ২টি Interactive Widget + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Python-এ concurrency-র তিনটি model — <b>threading</b> (OS thread, কিন্তু GIL আছে), <b>asyncio</b> (এক thread, cooperative), <b>multiprocessing</b> (আলাদা process, আলাদা GIL)। কোন কাজের জন্য কোনটা — সেটাই পুরো topic।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  W["Concurrency in Python"] --> T["threading<br/>(OS threads, shared memory)"]
+  W --> A["asyncio<br/>(1 thread, event loop)"]
+  W --> M["multiprocessing<br/>(separate processes)"]
+  T --> G["GIL: একবারে ১টি thread<br/>Python bytecode চালায়"]
+  T --> TI["I/O-bound-এ ভালো<br/>(GIL I/O-তে ছাড়ে)"]
+  A --> AI["হাজার হাজার I/O connection<br/>সস্তা task, কম memory"]
+  M --> MC["CPU-bound-এ ভালো<br/>প্রতি process-এর নিজস্ব GIL"]
+  G -. "3.13 experimental<br/>free-threaded build (PEP 703)" .-> F["No-GIL"]
+</pre>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>GIL (Global Interpreter Lock) কী এবং কেন আছে?</h2>
+  <div class="say">
+    <p>GIL হলো <b>CPython-এর একটি mutex</b>, যা নিশ্চিত করে একই সময়ে <b>একটি মাত্র thread Python bytecode execute</b> করবে — মেশিনে কয়টা core আছে তাতে কিছু যায় আসে না। এটা আছে মূলত CPython-এর <b>reference counting memory management</b>-কে thread-safe রাখার সবচেয়ে সহজ ও সস্তা উপায় হিসেবে। ফলে <b>CPU-bound Python code threads দিয়ে parallel হয় না</b>, কিন্তু I/O-bound code-এ threads কাজে লাগে কারণ I/O-র সময় GIL ছেড়ে দেওয়া হয়।</p>
+  </div>
+
+  <h3>কেন GIL দরকার হলো? — Reference counting</h3>
+  <p>CPython-এ প্রতিটি object-এর ভেতরে একটা <code>ob_refcnt</code> field আছে। কেউ object-টাকে reference করলে count বাড়ে, reference চলে গেলে কমে; <code>0</code> হলে সাথে সাথে memory free হয়। এখন ধরুন GIL ছাড়া দুই thread একই সাথে <code>refcnt += 1</code> করছে — এটা non-atomic (read → add → write)। একটা update হারিয়ে গেলে count ভুল হবে:</p>
+  <ul>
+    <li>count <b>কম</b> হলে → object এখনো ব্যবহার হচ্ছে অথচ free হয়ে গেল (<b>use-after-free</b>, segfault)।</li>
+    <li>count <b>বেশি</b> হলে → কখনো free হয় না (<b>memory leak</b>)।</li>
+  </ul>
+  <p>সমাধান দুই রকম: (১) প্রতিটি object-এ আলাদা lock (অনেক lock → ধীর, deadlock-ঝুঁকি, single-thread performance কমে), অথবা (২) <b>একটি বড় global lock</b>। Guido ও core team (১৯৯০-এর দশকে) বেছে নিল (২) — কারণ single-threaded program-এ প্রায় কোনো overhead নেই, আর C extension লেখা সহজ (extension author-কে নিজে thread-safety নিয়ে ভাবতে হয় না)।</p>
+
+  <div class="tablewrap"><table>
+    <tr><th>GIL-এর সুবিধা</th><th>GIL-এর অসুবিধা</th></tr>
+    <tr><td>Reference counting সহজ ও দ্রুত (single thread-এ)</td><td>CPU-bound threads multi-core ব্যবহার করতে পারে না</td></tr>
+    <tr><td>C extension লেখা সহজ, বিশাল ecosystem গড়ে উঠেছে</td><td>Thread বাড়ালে lock contention ("convoy effect") হতে পারে</td></tr>
+    <tr><td>Interpreter-এর internal structure (dict, list ইত্যাদি) নিরাপদ</td><td>Multi-core সুবিধা নিতে multiprocessing লাগে (memory + IPC খরচ)</td></tr>
+  </table></div>
+
+  <p>নিচের code-এ <code>sys.getrefcount</code> দিয়ে refcount নিজের চোখে দেখুন:</p>
+<pre><code class="language-python" data-run>import sys
+
+a = []                       # নতুন list
+print("শুরুতে      :", sys.getrefcount(a))   # 1 (variable a) + 1 (getrefcount-এর argument) = 2
+
+b = a                        # আরেকটা reference
+print("b = a করে    :", sys.getrefcount(a))   # 3
+
+container = [a, a]           # list-এর ভেতরে দুই reference
+print("container-এ  :", sys.getrefcount(a))   # 5
+
+del b, container
+print("del করার পর :", sys.getrefcount(a))   # আবার 2</code></pre>
+
+  <div class="why">
+    <p>GIL "Python language"-এর বৈশিষ্ট্য না — এটা <b>CPython implementation</b>-এর। Jython (JVM) ও IronPython (.NET)-এ GIL নেই (তারা GC-র উপর নির্ভর করে)। PyPy-তে GIL আছে। আর <b>CPython 3.13+</b>-এ optional <i>free-threaded build</i> (PEP 703) এসেছে — বিস্তারিত পরের প্রশ্নে।</p>
+  </div>
+
+  <div class="trap">
+    <p><b>"GIL থাকায় Python thread-safe"</b> — এটা ভুল ধারণা। GIL শুধু interpreter-এর <i>internal</i> data structure রক্ষা করে। আপনার code-এর <code>counter += 1</code> বা "check-then-act" logic তবুও race condition দেয় — কারণ GIL যেকোনো bytecode-এর মাঝখানে হাতবদল হতে পারে। পরের প্রশ্ন দেখুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>GIL কি Python language specification-এর অংশ? (না, CPython-এর implementation detail)</li>
+    <li>GIL সরিয়ে ফেললে reference counting-এর কী হতো? (atomic refcount বা biased refcounting লাগে — ঠিক এটাই PEP 703 করেছে)</li>
+    <li>Single-threaded program-এ GIL কি overhead দেয়? (প্রায় না — GIL acquire শুধু একবার; contention নেই)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>GIL কীভাবে thread switch করে? I/O-তে কখন ছাড়ে? Free-threaded Python (PEP 703) কী?</h2>
+  <div class="say">
+    <p>CPython thread switching <b>preemptive</b> — একটি thread নিজে থেকে "yield" করে না। একটি thread GIL ধরে থাকলে অন্য waiting thread একটি <b>timeout (default 5 ms, <code>sys.getswitchinterval()</code>)</b> পর "GIL drop request" ফ্ল্যাগ সেট করে; running thread পরের <b>bytecode boundary</b>-তে (eval loop-এ নির্দিষ্ট checkpoint-এ) GIL ছেড়ে দেয়। এছাড়া thread <b>blocking I/O বা <code>time.sleep</code> করার আগে GIL release</b> করে, আর অনেক C extension (NumPy, hashlib বড় data-য়, zlib…) heavy কাজের সময় নিজেই GIL ছাড়ে।</p>
+  </div>
+
+  <div class="trap">
+    <p>আপনার notes-এ লেখা আছে "এটা cooperative multitasking: threads take turns" — এটা <b>ভুল</b>। <b>Cooperative</b> মানে task নিজে ইচ্ছে করে control ছাড়ে (যেমন <code>await</code>)। CPython-এর <b>threads</b> OS-scheduled এবং interpreter-এর request দ্বারা <b>preempted</b> হয়; code-এ কোথাও switch করার জন্য নিজে কিছু লিখতে হয় না, তাই যেকোনো bytecode-এর পরে switch হতে পারে। Cooperative হলো <b>asyncio</b>। এই পার্থক্য interview-এর প্রিয় trap।</p>
+  </div>
+
+  <h3>New GIL (Python 3.2+)</h3>
+  <ol>
+    <li>Thread A GIL ধরে bytecode চালাচ্ছে। Thread B <code>GIL</code> চায় — একটি condition variable-এ <b>৫ ms পর্যন্ত</b> অপেক্ষা করে।</li>
+    <li>৫ ms পরেও GIL না পেলে B <code>gil_drop_request</code> সেট করে।</li>
+    <li>A eval loop-এর পরবর্তী checkpoint-এ (যেমন backward jump, function call-এর পরে) request দেখে GIL release করে।</li>
+    <li>B GIL পায়। A এখন waiting। (OS ঠিক করে কোন waiting thread জাগবে — Python fairness গ্যারান্টি দেয় না।)</li>
+  </ol>
+
+<pre><code class="language-python" data-run>import sys
+print("switch interval (sec):", sys.getswitchinterval())   # 0.005 = 5 ms
+# sys.setswitchinterval(0.001)   # কমালে responsiveness বাড়ে, switching overhead-ও বাড়ে
+import dis
+
+def inc(n):
+    n += 1          # 3-4 টি bytecode — switch হতে পারে এদের মাঝেই
+    return n
+
+dis.dis(inc)</code></pre>
+
+  <h3>কখন GIL ছাড়ে?</h3>
+  <div class="tablewrap"><table>
+    <tr><th>অবস্থা</th><th>GIL?</th><th>কারণ</th></tr>
+    <tr><td>Pure Python CPU loop</td><td>ধরা থাকে (৫ ms পর forced switch)</td><td>Bytecode চলছে</td></tr>
+    <tr><td><code>time.sleep()</code>, socket recv/send, file read/write, <code>select</code></td><td><b>Release</b></td><td>OS call-এ block হওয়ার আগে <code>Py_BEGIN_ALLOW_THREADS</code></td></tr>
+    <tr><td>NumPy-র বড় array operation, <code>zlib</code>, <code>hashlib</code> (বড় data)</td><td>Release (extension নিজে ছাড়ে)</td><td>C code Python object ছোঁয় না</td></tr>
+    <tr><td>Cython <code>with nogil:</code> block</td><td>Release</td><td>Explicit</td></tr>
+    <tr><td><code>queue.Queue.get()</code> (blocking), <code>lock.acquire()</code></td><td>Release</td><td>অপেক্ষার সময় blocking wait</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>এই কারণেই "thread দিয়ে ১০০টা HTTP request" দ্রুত হয় — প্রতিটি thread socket-এ block করার সময় GIL ছেড়ে দেয়, ফলে অন্য thread-রা এগোয়। কিন্তু "thread দিয়ে ১০০টা বড় prime বের করা" দ্রুত হয় না — কেউ GIL ছাড়ছে না, শুধু ৫ ms পরপর হাতবদল হচ্ছে (এবং context switch-এর খরচ যুক্ত হচ্ছে — কখনো single thread-এর চেয়েও ধীর!)।</p>
+  </div>
+
+  <h3>GIL-মুক্ত Python — PEP 703 (Free-threaded CPython)</h3>
+  <ul>
+    <li><b>Python 3.13 (Oct 2024):</b> <code>--disable-gil</code> দিয়ে build করা <i>experimental</i> free-threaded interpreter (<code>python3.13t</code>)। Default build-এ GIL থাকছে।</li>
+    <li><b>Python 3.14:</b> PEP 779 — free-threaded build আর "experimental" না, <i>officially supported</i> (কিন্তু এখনো optional, default নয়)। Single-thread overhead আগের চেয়ে কম।</li>
+    <li>কীভাবে সম্ভব: <i>biased reference counting</i>, immortal objects (3.12), per-object locks, thread-safe allocator (mimalloc), deferred reference counting।</li>
+    <li>Trade-off: single-thread code ~কিছু শতাংশ ধীর; অনেক C extension-কে নতুন করে thread-safe করতে হয় (<code>Py_mod_gil</code> slot)। কোনো non-compatible extension load হলে interpreter আবার GIL চালু করে দেয়।</li>
+    <li><code>sys._is_gil_enabled()</code> (3.13+) দিয়ে runtime-এ দেখা যায়।</li>
+  </ul>
+
+  <div class="warn">
+    <p>Interview-এ বলবেন না "GIL সরিয়ে ফেলা হয়েছে"। সঠিক: "3.13 থেকে optional free-threaded build আছে; production-এ বেশিরভাগ সময় এখনো GIL-সহ CPython ব্যবহার হয়, আর ecosystem (NumPy, pandas ইত্যাদি) ধীরে ধীরে support যোগ করছে।"</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Sub-interpreters (PEP 684, per-interpreter GIL, 3.12) কী? (একই process-এ একাধিক interpreter, প্রতিটির নিজস্ব GIL — 3.14-এ <code>concurrent.interpreters</code>)</li>
+    <li>Switch interval কমালে কী হবে? (latency ↓, কিন্তু context switch overhead ↑)</li>
+    <li>Python-এ কি কখনো thread সত্যিকারের parallel চলে? (হ্যাঁ — C extension GIL ছাড়লে, বা free-threaded build-এ)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Race condition: <code>counter += 1</code> কেন thread-safe না? GIL থাকলেও?</h2>
+  <div class="say">
+    <p><code>counter += 1</code> একটি atomic operation না — এটা অন্তত <b>তিনটি ধাপ</b>: LOAD (পড়া) → ADD (যোগ) → STORE (লেখা)। GIL যেকোনো bytecode-এর মাঝে হাতবদল হতে পারে, তাই দুই thread একই পুরনো মান পড়ে একই নতুন মান লিখলে একটি increment <b>হারিয়ে যায় (lost update)</b>। সমাধান: <code>threading.Lock</code> দিয়ে critical section রক্ষা, বা <code>queue.Queue</code>/thread-confinement ব্যবহার।</p>
+  </div>
+
+  <h3>Bytecode-এ প্রমাণ</h3>
+<pre><code class="language-python" data-run>import dis
+counter = 0
+
+def unsafe_increment():
+    global counter
+    counter += 1
+
+dis.dis(unsafe_increment)
+# LOAD_GLOBAL counter ... BINARY_OP (+=) ... STORE_GLOBAL counter
+# GIL এই তিনটির মাঝখানে অন্য thread-কে ঢুকতে দিতে পারে</code></pre>
+
+  <h3>Bad interleaving — deterministic simulation</h3>
+  <p>আসল thread race non-deterministic, তাই browser-এ দেখানো কঠিন। নিচে আমরা generator দিয়ে <i>ঠিক সেই bad schedule</i>-টা হাতে বানিয়ে দেখাচ্ছি যেটা OS/GIL ঘটাতে পারে:</p>
+<pre><code class="language-python" data-run>shared = {"counter": 0}
+
+def increment(name):
+    tmp = shared["counter"]            # LOAD
+    yield f"{name}: LOAD  -> {tmp}"
+    tmp = tmp + 1                      # ADD
+    yield f"{name}: ADD   -> {tmp}"
+    shared["counter"] = tmp            # STORE
+    yield f"{name}: STORE -> {tmp}"
+
+t1, t2 = increment("T1"), increment("T2")
+
+# Bad schedule: দুজনেই 0 পড়ে ফেলে, তারপর দুজনেই 1 লেখে
+for t in [t1, t2, t1, t2, t1, t2]:
+    print(next(t))
+
+print("expected 2, got", shared["counter"])   # lost update!</code></pre>
+
+  <h3>আসল thread দিয়ে (static — নিজের মেশিনে চালান)</h3>
+<pre><code class="language-python">import threading
+
+counter = 0
+def work(n):
+    global counter
+    for _ in range(n):
+        counter += 1          # race!
+
+threads = [threading.Thread(target=work, args=(1_000_000,)) for _ in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(counter)   # প্রত্যাশিত 4_000_000; বাস্তবে প্রায়ই কম, প্রতি run-এ আলাদা
+# 3.10 বা তার আগে প্রায় নিশ্চিত lost update; 3.12+-এ eval-loop পরিবর্তনের কারণে
+# কম ঘটতে পারে, কিন্তু guarantee নেই। free-threaded build-এ আরও স্পষ্ট ধরা পড়ে।</code></pre>
+
+  <h3>Lock দিয়ে ঠিক করা</h3>
+<pre><code class="language-python">import threading
+counter = 0
+lock = threading.Lock()
+
+def work(n):
+    global counter
+    for _ in range(n):
+        with lock:            # critical section — একবারে একটি thread
+            counter += 1
+
+threads = [threading.Thread(target=work, args=(100_000,)) for _ in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(counter)   # সবসময় 400000</code></pre>
+
+  <div class="warn">
+    <p>কিছু operation CPython-এ <i>practically atomic</i> (<code>list.append</code>, <code>dict[key] = v</code>, <code>queue.put</code> — একটি C call)। কিন্তু এটা <b>implementation detail</b>, language guarantee না, আর compound operation (check-then-set, <code>d[k] += 1</code>, <code>if k not in d: d[k] = ...</code>) atomic না। Production code-এ "এটা তো atomic" ধরে নেবেন না — Lock বা Queue ব্যবহার করুন।</p>
+  </div>
+
+  <div class="tip">
+    <p>Race এড়ানোর অগ্রাধিকার: (১) shared state এড়ান (immutability, thread-local), (২) <code>Queue</code> দিয়ে message pass করুন, (৩) শেষ উপায় Lock। "Don't communicate by sharing memory; share memory by communicating."</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Race condition আর data race-এর পার্থক্য? (race condition = timing-নির্ভর logic bug; data race = synchronization ছাড়া একই memory-তে read/write)</li>
+    <li><code>x = x + 1</code> আর <code>x += 1</code> — দুটোর কোনোটা atomic? (না)</li>
+    <li>Deadlock কীভাবে হয়? (দুই thread উল্টো ক্রমে দুই lock নেয়; সমাধান — সবসময় একই ক্রমে lock নিন, timeout ব্যবহার করুন)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>threading module: Thread, Lock, RLock, Semaphore, Event, Queue, daemon thread</h2>
+  <div class="say">
+    <p><code>threading.Thread(target=fn, args=...)</code> দিয়ে OS-level native thread তৈরি হয়; <code>start()</code> দিয়ে চালু, <code>join()</code> দিয়ে শেষ হওয়ার অপেক্ষা। Synchronization primitive: <b>Lock</b> (mutual exclusion), <b>RLock</b> (একই thread বারবার acquire করতে পারে), <b>Semaphore</b> (সর্বোচ্চ N জন), <b>Event</b> (এক thread signal দেয়, অন্যরা অপেক্ষা করে), <b>Condition</b>, আর <b>Queue</b> (thread-safe producer-consumer)। Daemon thread হলো background thread — main program শেষ হলে তাদের জন্য কেউ অপেক্ষা করে না।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Primitive</th><th>কাজ</th><th>কখন</th></tr>
+    <tr><td><code>Lock</code></td><td>একবারে ১ জন; যেকোনো thread release করতে পারে</td><td>Shared counter / dict রক্ষা</td></tr>
+    <tr><td><code>RLock</code></td><td>Reentrant — owner thread বারবার acquire করতে পারে (সমান সংখ্যক release লাগে)</td><td>Lock-ধরা method আরেকটি Lock-ধরা method ডাকে (recursion)</td></tr>
+    <tr><td><code>Semaphore(n)</code></td><td>সর্বোচ্চ n জন একসাথে ঢুকতে পারে</td><td>Connection pool, API rate cap</td></tr>
+    <tr><td><code>Event</code></td><td>flag: <code>set()</code>/<code>wait()</code>/<code>clear()</code></td><td>Shutdown signal, "ready" notification</td></tr>
+    <tr><td><code>Condition</code></td><td>Lock + wait/notify</td><td>Custom bounded buffer</td></tr>
+    <tr><td><code>Barrier(n)</code></td><td>n thread সবাই পৌঁছানো পর্যন্ত অপেক্ষা</td><td>Phase synchronization</td></tr>
+    <tr><td><code>queue.Queue</code></td><td>Thread-safe FIFO (internally lock + condition)</td><td>Producer–consumer, work distribution</td></tr>
+  </table></div>
+
+  <h3>Producer–Consumer with Queue (static, deterministic output)</h3>
+<pre><code class="language-python">import threading, queue
+
+q = queue.Queue(maxsize=3)          # bounded → backpressure
+SENTINEL = None
+
+def producer():
+    for i in range(5):
+        q.put(i)                    # full হলে block করে
+    q.put(SENTINEL)                 # "আর কিছু আসবে না" signal
+
+def consumer(results):
+    while True:
+        item = q.get()
+        if item is SENTINEL:
+            break
+        results.append(item * item)
+
+results = []
+tp = threading.Thread(target=producer)
+tc = threading.Thread(target=consumer, args=(results,))
+tp.start(); tc.start()
+tp.join();  tc.join()
+print(results)     # [0, 1, 4, 9, 16]</code></pre>
+
+  <h3>Event, Semaphore, daemon</h3>
+<pre><code class="language-python">import threading, time
+
+stop = threading.Event()
+sem  = threading.Semaphore(2)        # একসাথে সর্বোচ্চ ২টি
+
+def worker(n):
+    with sem:                        # acquire / release auto
+        print(f"worker {n} running")
+        time.sleep(0.1)
+
+def heartbeat():
+    while not stop.is_set():         # cooperative shutdown
+        time.sleep(0.05)
+
+hb = threading.Thread(target=heartbeat, daemon=True)   # main শেষ হলে মরে যায়
+hb.start()
+
+ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+for t in ts: t.start()
+for t in ts: t.join()
+stop.set()                           # heartbeat-কে বন্ধ হতে বলা
+print("done")</code></pre>
+
+  <h3>RLock কেন লাগে?</h3>
+<pre><code class="language-python" data-run>import threading
+
+lock = threading.RLock()     # Lock() দিলে নিচের code নিজেই deadlock হতো
+
+def outer():
+    with lock:
+        print("outer: lock নিয়েছি")
+        inner()
+
+def inner():
+    with lock:               # একই thread আবার নিচ্ছে — RLock-এ OK
+        print("inner: আবার নিয়েছি (reentrant)")
+
+outer()</code></pre>
+
+  <div class="why">
+    <p><code>Thread.join()</code> ছাড়া main thread শেষ হলে interpreter শেষ হওয়ার সময় <b>non-daemon</b> thread-গুলোর জন্য অপেক্ষা করে; <b>daemon</b> thread-গুলো হঠাৎ কেটে দেওয়া হয় — তাদের <code>finally</code> block, file flush, DB commit ঠিকমতো না-ও চলতে পারে। তাই daemon শুধু disposable background কাজের জন্য (heartbeat, logging flusher)। Important কাজ (data write) কখনো daemon-এ না।</p>
+  </div>
+
+  <div class="trap">
+    <p>(১) <code>Thread(target=fn())</code> — ভুল! <code>fn()</code> লিখলে function <i>এখনই main thread-এ</i> চলে ফলাফল target হয়ে যায়। সঠিক: <code>target=fn</code>। (২) Thread-এর ভেতরের exception main thread-এ পৌঁছায় না — শুধু stderr-এ print হয় (<code>threading.excepthook</code>); <code>ThreadPoolExecutor</code>-এ <code>future.result()</code> exception re-raise করে। (৩) Python thread কাউকে <b>force-kill</b> করা যায় না — <code>Event</code>/flag দিয়ে cooperative stop করতে হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>Lock</code> আর <code>RLock</code>-এর পার্থক্য? <code>Lock</code> কি অন্য thread release করতে পারে? (হ্যাঁ <code>Lock</code> পারে, <code>RLock</code> পারে না)</li>
+    <li><code>queue.Queue</code> আর <code>collections.deque</code> কোনটা thread-safe? (দুটোতেই append/pop atomic, কিন্তু blocking, maxsize, <code>task_done/join</code> শুধু Queue-তে)</li>
+    <li>Thread-local data কীভাবে রাখবেন? (<code>threading.local()</code>; asyncio-তে <code>contextvars</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>ThreadPoolExecutor — কেন raw Thread-এর চেয়ে ভালো?</h2>
+  <div class="say">
+    <p><code>concurrent.futures.ThreadPoolExecutor</code> একটি <b>fixed-size thread pool</b> দেয় — thread তৈরির খরচ বাঁচে, সর্বোচ্চ concurrency নিয়ন্ত্রণে থাকে, আর <code>Future</code> দিয়ে <b>result ও exception</b> ফেরত পাওয়া যায়। I/O-bound কাজ (HTTP call, DB query, file read) parallel করতে এটাই সবচেয়ে সহজ উপায়।</p>
+  </div>
+
+<pre><code class="language-python">from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+
+def fetch(url):
+    time.sleep(0.5)                 # network call-এর ভান
+    return f"{url}: 200 OK"
+
+urls = [f"https://api.example.com/{i}" for i in range(10)]
+
+t0 = time.perf_counter()
+with ThreadPoolExecutor(max_workers=5) as pool:       # with → শেষে shutdown(wait=True)
+    # 1) map — input order বজায় থাকে
+    for r in pool.map(fetch, urls):
+        pass
+    # 2) submit + as_completed — যেটা আগে শেষ হয় সেটা আগে
+    futures = {pool.submit(fetch, u): u for u in urls}
+    for fut in as_completed(futures):
+        try:
+            print(fut.result(timeout=2))
+        except Exception as e:
+            print("failed:", futures[fut], e)
+print(round(time.perf_counter() - t0, 1))
+# ১০টি × ০.৫s sequential হলে ৫s লাগত; ৫ worker-এ প্রতি pass ≈ ১s।
+# এখানে map + submit দুই pass চালানো হয়েছে, তাই মোট ≈ ২s</code></pre>
+
+  <h3>max_workers কত দেবেন?</h3>
+  <ul>
+    <li><b>I/O-bound:</b> বেশি দিতে পারেন (default <code>min(32, cpu_count + 4)</code>, Python 3.8+)। সীমা আসে remote service/DB connection pool থেকে, CPU থেকে না।</li>
+    <li><b>CPU-bound:</b> thread pool-এ লাভ নেই (GIL) — <code>ProcessPoolExecutor</code> ব্যবহার করুন।</li>
+    <li>Pool unbounded করবেন না — downstream service-কে DDoS করে ফেলবেন।</li>
+  </ul>
+
+  <div class="trap">
+    <p><code>pool.map()</code> lazily result <i>দেয়</i> কিন্তু কাজগুলো সাথে সাথে submit হয়ে যায়; একটা task exception দিলে সেটা তখনই raise হয় যখন আপনি সেই result iterate করে পৌঁছান। আর <code>executor.submit</code>-এর exception আপনি <code>future.result()</code> না ডাকলে <b>নীরবে হারিয়ে যায়</b> — এটা production-এ silent failure-এর কারণ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>executor.shutdown(wait=False, cancel_futures=True)</code> কী করে? (3.9+; pending future cancel)</li>
+    <li>Thread pool-এ deadlock হতে পারে কীভাবে? (task যদি একই pool-এর অন্য task-এর result-এর জন্য অপেক্ষা করে এবং সব worker ব্যস্ত)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>multiprocessing: Process, Pool, ProcessPoolExecutor, IPC cost, spawn vs fork</h2>
+  <div class="say">
+    <p><code>multiprocessing</code> আলাদা <b>OS process</b> তৈরি করে — প্রতিটির নিজস্ব interpreter ও <b>নিজস্ব GIL</b> ও নিজস্ব memory, তাই <b>CPU-bound কাজ সত্যিকারের multi-core parallel</b> চলে। দাম: process তৈরি ভারী, memory আলাদা, আর data পাঠাতে <b>pickling (serialization)</b> লাগে — বড় data পাঠালে সেই IPC খরচই লাভ খেয়ে ফেলতে পারে।</p>
+  </div>
+
+<pre><code class="language-python">from concurrent.futures import ProcessPoolExecutor
+import multiprocessing as mp
+
+def is_prime(n):
+    if n &lt; 2: return False
+    i = 2
+    while i * i &lt;= n:
+        if n % i == 0: return False
+        i += 1
+    return True
+
+def count_primes(rng):
+    lo, hi = rng
+    return sum(1 for n in range(lo, hi) if is_prime(n))
+
+if __name__ == "__main__":          # ⚠️ spawn-এ বাধ্যতামূলক
+    chunks = [(i, i + 250_000) for i in range(0, 1_000_000, 250_000)]
+    with ProcessPoolExecutor() as pool:     # default = cpu_count worker
+        total = sum(pool.map(count_primes, chunks))
+    print(total)    # 78498 (1_000_000 পর্যন্ত prime সংখ্যা)</code></pre>
+
+  <h3>Process vs Pool vs ProcessPoolExecutor</h3>
+  <ul>
+    <li><code>mp.Process(target=…)</code> — নিচু স্তর; নিজে start/join, নিজে result আনা (Queue/Pipe)।</li>
+    <li><code>mp.Pool</code> — পুরনো pool API: <code>map</code>, <code>imap_unordered</code>, <code>apply_async</code>, <code>starmap</code>।</li>
+    <li><code>ProcessPoolExecutor</code> — <code>Future</code> API (ThreadPoolExecutor-এর মতোই); বেশিরভাগ ক্ষেত্রে এটাই পছন্দ করুন কারণ API একরকম, exception propagation ভালো (worker মরে গেলে <code>BrokenProcessPool</code>)।</li>
+  </ul>
+
+  <h3>IPC খরচ — pickle</h3>
+  <p>Argument ও return value pickle হয়ে pipe দিয়ে যায়। ৫০০ MB-এর list worker-এ পাঠালে pickle + copy + unpickle খরচ compute-এর চেয়ে বেশি হতে পারে। কী করবেন:</p>
+  <ul>
+    <li>ছোট argument পাঠান (file path, range <code>(lo, hi)</code>), worker নিজে data load করুক।</li>
+    <li><b>Chunk করুন</b> (<code>chunksize</code> parameter) যাতে প্রতি task-এর overhead কমে।</li>
+    <li>বড় numeric data → <code>multiprocessing.shared_memory.SharedMemory</code> (3.8+) বা <code>mmap</code>/NumPy memory-mapped file — copy ছাড়া একই RAM।</li>
+    <li>Lambda, nested function, open file handle, lock — pickle করা যায় না (<code>PicklingError</code>)। Worker function অবশ্যই module-level হতে হবে।</li>
+  </ul>
+
+<pre><code class="language-python">from multiprocessing import shared_memory
+import numpy as np      # (3rd-party, উদাহরণ)
+
+a = np.arange(1_000_000, dtype="int64")
+shm = shared_memory.SharedMemory(create=True, size=a.nbytes)
+buf = np.ndarray(a.shape, dtype=a.dtype, buffer=shm.buf)
+buf[:] = a[:]                       # একবার copy
+# worker-এ শুধু shm.name পাঠান (ছোট string), সেখানে
+#   shm2 = SharedMemory(name=name); arr = np.ndarray(shape, dtype, buffer=shm2.buf)
+# কোনো pickle/copy ছাড়াই একই memory দেখা যাবে
+shm.close(); shm.unlink()           # মুছতে ভুলবেন না, নাহলে leak</code></pre>
+
+  <h3>Start method: fork vs spawn vs forkserver</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Method</th><th>কীভাবে</th><th>Default</th><th>সমস্যা</th></tr>
+    <tr><td><code>fork</code></td><td>Parent process-এর copy (copy-on-write)</td><td>Linux ≤ 3.13</td><td>Fast; কিন্তু multi-thread parent-এ fork করলে lock-অবস্থা কপি হয়ে deadlock-ঝুঁকি; macOS-এ unsafe। <b>3.14-এ Linux default <code>forkserver</code> হয়েছে</b></td></tr>
+    <tr><td><code>spawn</code></td><td>নতুন Python interpreter শুরু, module re-import</td><td>Windows, macOS (3.8+)</td><td>ধীর; <code>if __name__ == "__main__":</code> guard না থাকলে infinite process spawn; arguments pickle হতে হবে</td></tr>
+    <tr><td><code>forkserver</code></td><td>আলাদা clean server process থেকে fork</td><td>Linux 3.14+</td><td>নিরাপদ, মাঝামাঝি গতি</td></tr>
+  </table></div>
+
+<pre><code class="language-python">import multiprocessing as mp
+if __name__ == "__main__":
+    mp.set_start_method("spawn")     # একবারই, main-এ; অথবা mp.get_context("spawn")
+    print(mp.get_start_method())</code></pre>
+
+  <div class="warn">
+    <p>Docker/Gunicorn/Celery-তে <code>fork</code>-এর পর DB connection বা socket child-এ inherit হয় — দুই process একই connection ব্যবহার করলে ডাটা corrupt/ভুল response। প্রতিটি process-এ আলাদা connection তৈরি করুন (<code>post_fork</code> hook)।</p>
+  </div>
+
+  <div class="why">
+    <p>Windows-এ <code>fork</code> নেই (Win32-তে সমতুল্য call নেই) — তাই Python Windows-এ সবসময় spawn করে এবং child process আপনার script আবার import করে। <code>__main__</code> guard না থাকলে import-এর সময়ই আবার Pool তৈরি → recursion।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>কখন multiprocessing-এর চেয়ে threads ভালো? (I/O-bound, shared state বেশি, দ্রুত startup দরকার)</li>
+    <li>Process-এর মধ্যে state share করার উপায়? (<code>Queue</code>, <code>Pipe</code>, <code>Manager</code> (ধীর, proxy), <code>Value/Array</code>, <code>shared_memory</code>, বাইরের Redis)</li>
+    <li>Worker crash করলে কী হয়? (<code>Pool</code> hang করতে পারে; <code>ProcessPoolExecutor</code> <code>BrokenProcessPool</code> raise করে)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>asyncio: event loop, coroutine, task, <code>await</code></h2>
+  <div class="say">
+    <p><b>asyncio</b> হলো <b>single thread-এ cooperative concurrency</b>। <code>async def</code> দিয়ে coroutine function লিখি; call করলে code চলে না, একটি <b>coroutine object</b> পাওয়া যায়। <b>event loop</b> সেটা চালায়। <code>await</code> হলো সেই বিন্দু যেখানে coroutine স্বেচ্ছায় control event loop-কে ফেরত দেয় ("আমি I/O-র অপেক্ষায়, অন্য কাউকে চালাও")। <b>Task</b> হলো একটি coroutine-কে loop-এ schedule করে "background-এ চালু" করা wrapper।</p>
+  </div>
+
+  <h3>চারটি শব্দ আলাদা করুন</h3>
+  <div class="tablewrap"><table>
+    <tr><th>শব্দ</th><th>কী</th></tr>
+    <tr><td><b>Coroutine function</b></td><td><code>async def f(): …</code></td></tr>
+    <tr><td><b>Coroutine object</b></td><td><code>f()</code>-এর ফলাফল — শুধু ঘুমন্ত object; <code>await</code> বা Task না করলে কিছুই চলে না</td></tr>
+    <tr><td><b>Task</b></td><td><code>asyncio.create_task(f())</code> — loop-এ schedule হয়ে গেছে, concurrently চলছে</td></tr>
+    <tr><td><b>Awaitable</b></td><td>যা <code>await</code> করা যায়: coroutine, Task, Future</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p><b>Runnable code সম্পর্কে:</b> Browser-এর Pyodide-এ <code>await</code> সরাসরি top-level-এ চলে, তাই নিচের demo-গুলোর শেষ লাইনে <code>await main()</code> আছে। <b>আপনার নিজের মেশিনে (script ফাইলে)</b> সেই লাইনের জায়গায় লিখবেন <code>asyncio.run(main())</code> — বাকি code হুবহু একই।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import asyncio
+
+async def greet(name):
+    print(f"hello {name}")
+    return name.upper()
+
+async def main():
+    c = greet("bangla")          # শুধু coroutine object; কিছু print হয়নি!
+    print("type:", type(c).__name__)
+    print("result:", await c)    # এখন চলল
+
+await main()                     # স্ক্রিপ্টে: asyncio.run(main())</code></pre>
+
+  <h3>sequential await vs concurrent tasks</h3>
+<pre><code class="language-python" data-run>import asyncio, time
+
+async def fetch(name, delay):
+    print(f"{name}: start")
+    await asyncio.sleep(delay)      # I/O-র অপেক্ষা (non-blocking)
+    print(f"{name}: done")
+    return name
+
+async def sequential():
+    t0 = time.perf_counter()
+    await fetch("a", 0.2)
+    await fetch("b", 0.2)           # a শেষ না হওয়া পর্যন্ত b শুরুই হয়নি
+    print("sequential ≈", round(time.perf_counter() - t0, 1), "s")
+
+async def concurrent():
+    t0 = time.perf_counter()
+    t1 = asyncio.create_task(fetch("a", 0.2))   # সাথে সাথে schedule
+    t2 = asyncio.create_task(fetch("b", 0.2))
+    await t1; await t2
+    print("concurrent ≈", round(time.perf_counter() - t0, 1), "s")
+
+async def main():
+    await sequential()
+    print("---")
+    await concurrent()
+
+await main()</code></pre>
+
+  <div class="why">
+    <p><b>Coroutine আসলে কী?</b> একটি suspend/resume করা যায় এমন function — ভেতরে generator-এর মতোই frame সংরক্ষিত থাকে। <code>await x</code> প্রায় <code>yield from x.__await__()</code>-এর মতো কাজ করে: inner awaitable যা yield করে (একটি Future) সেটা event loop পর্যন্ত বুদবুদের মতো উঠে যায়; Future complete হলে loop সেই coroutine-কে <code>send()</code> দিয়ে resume করে। (<a href="py-iter-gen.html">Iterators & Generators পেজে</a> coroutine vs generator বিস্তারিত।)</p>
+  </div>
+
+  <div class="trap">
+    <p><b>"Coroutine না await করা"</b> — সবচেয়ে সাধারণ bug: <code>asyncio.sleep(1)</code> লিখলেন <code>await</code> ছাড়া → কিছুই হয় না, আর Python warn করে <code>RuntimeWarning: coroutine ... was never awaited</code>। আর <code>create_task()</code>-এর return value ধরে না রাখলে task garbage-collected হয়ে মাঝপথে বন্ধ হতে পারে (loop শুধু weak reference রাখে) — set-এ রাখুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>asyncio কি multi-threaded? (না, default-এ একটি thread; তাই race সাধারণত নেই — কিন্তু <code>await</code>-এর মাঝে state বদলাতে পারে)</li>
+    <li><code>await</code> না করে coroutine call করলে কী হয়? (কিছুই না, warning)</li>
+    <li><code>asyncio.run()</code> কী করে? (নতুন loop তৈরি → main coroutine চালায় → pending task cancel → async generator shutdown → loop বন্ধ)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>gather, create_task, TaskGroup (3.11), timeout ও cancellation</h2>
+  <div class="say">
+    <p>একাধিক coroutine concurrently চালাতে: <code>asyncio.gather(*coros)</code> (result list, input order-এ), <code>create_task</code> (fire-and-manage), আর Python 3.11+-এ <b><code>asyncio.TaskGroup</code></b> — structured concurrency: <code>async with</code> block ছাড়ার আগে সব task শেষ হয়, একটি fail করলে বাকিগুলো <b>cancel</b> হয় এবং error <code>ExceptionGroup</code>-এ আসে। Timeout-এর জন্য 3.11+-এ <code>asyncio.timeout()</code>, আগে <code>wait_for</code>। Cancellation implement হয় task-এ <code>CancelledError</code> raise করে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import asyncio
+
+async def job(name, delay, fail=False):
+    await asyncio.sleep(delay)
+    if fail:
+        raise ValueError(f"{name} failed")
+    return f"{name} ok"
+
+async def main():
+    # 1) gather: সব result, order বজায় থাকে
+    print(await asyncio.gather(job("a", 0.2), job("b", 0.1)))
+
+    # 2) gather + return_exceptions=True: একটি fail করলে বাকিগুলোর result হারায় না
+    res = await asyncio.gather(job("x", 0.1), job("y", 0.1, fail=True),
+                               return_exceptions=True)
+    print(res)
+
+    # 3) TaskGroup (3.11+): structured concurrency
+    try:
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(job("t1", 0.3))
+            tg.create_task(job("t2", 0.1, fail=True))   # এটা fail করলে t1 cancel
+    except* ValueError as eg:                            # except* — 3.11+
+        print("TaskGroup errors:", [str(e) for e in eg.exceptions])
+
+    # 4) timeout (3.11+)
+    try:
+        async with asyncio.timeout(0.2):
+            await asyncio.sleep(1)
+    except TimeoutError:
+        print("timed out")
+
+await main()</code></pre>
+
+  <h3>Cancellation — ঠিকমতো handle করা</h3>
+<pre><code class="language-python" data-run>import asyncio
+
+async def worker():
+    try:
+        print("worker: কাজ শুরু")
+        await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        print("worker: cancel হয়েছে, cleanup করছি")
+        raise                        # ⚠️ আবার raise করুন! গিলে ফেললে cancel কাজ করে না
+    finally:
+        print("worker: finally চলল")
+
+async def main():
+    t = asyncio.create_task(worker())
+    await asyncio.sleep(0.1)         # task যেন শুরু হতে পারে
+    t.cancel()                       # request পাঠানো
+    try:
+        await t
+    except asyncio.CancelledError:
+        print("main: task cancelled =", t.cancelled())
+
+await main()</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>API</th><th>আচরণ</th></tr>
+    <tr><td><code>gather(*c)</code></td><td>সব চালায়; প্রথম exception propagate করে কিন্তু <b>বাকি task cancel হয় না</b> (<code>return_exceptions=False</code>-এ)</td></tr>
+    <tr><td><code>TaskGroup</code></td><td>একটি fail → বাকি সব cancel → <code>ExceptionGroup</code>। <b>নতুন code-এ এটাই পছন্দ</b></td></tr>
+    <tr><td><code>wait(tasks, return_when=…)</code></td><td>(done, pending) set; <code>FIRST_COMPLETED</code> pattern</td></tr>
+    <tr><td><code>as_completed</code></td><td>যেটা আগে শেষ</td></tr>
+    <tr><td><code>shield(task)</code></td><td>outer cancel-এ inner task বাঁচানো</td></tr>
+    <tr><td><code>timeout()</code> / <code>wait_for()</code></td><td>সময় শেষে cancel করে <code>TimeoutError</code> raise</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p><code>except Exception:</code> দিয়ে <code>CancelledError</code> ধরা যায় না (3.8+ থেকে এটা <code>BaseException</code>-এর subclass) — ভালো। কিন্তু <code>except BaseException</code> বা bare <code>except:</code> লিখলে cancellation গিলে ফেলবেন, task আর বন্ধ হবে না — graceful shutdown ভেঙে যায়। আর <code>wait_for</code>-এর ভেতরের coroutine <code>CancelledError</code> গিলে ফেললে timeout "কাজ করে না" মনে হয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>gather</code> আর <code>TaskGroup</code>-এর মূল পার্থক্য? (error handling ও cancellation; structured concurrency)</li>
+    <li>Fire-and-forget task-এর risk? (GC, exception কেউ দেখে না, shutdown-এ হারায় — reference + done-callback দিন)</li>
+    <li>Backpressure কীভাবে? (<code>asyncio.Semaphore</code>, bounded <code>asyncio.Queue</code>)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>asyncio-র blocking-call trap এবং <code>run_in_executor</code> / <code>to_thread</code></h2>
+  <div class="say">
+    <p>Event loop একটি thread-এ চলে — কোনো coroutine-এর ভেতরে <b>blocking call</b> (<code>time.sleep</code>, <code>requests.get</code>, sync DB driver, বড় CPU loop) করলে <b>পুরো loop আটকে যায়</b>, সব task থেমে যায়। সমাধান: async-native library (<code>aiohttp</code>/<code>httpx.AsyncClient</code>/<code>asyncpg</code>) ব্যবহার, অথবা blocking কাজ thread-এ পাঠানো <code>await asyncio.to_thread(fn, …)</code> (3.9+) / <code>loop.run_in_executor(None, fn)</code>; CPU-heavy হলে <code>ProcessPoolExecutor</code>-এ।</p>
+  </div>
+
+  <h3>Trap নিজের চোখে দেখুন</h3>
+<pre><code class="language-python" data-run>import asyncio, time
+
+async def ticker():
+    for i in range(3):
+        print(f"  tick {i}  (t={time.perf_counter() - T0:.1f}s)")
+        await asyncio.sleep(0.1)
+
+async def bad():
+    await asyncio.sleep(0.05)
+    time.sleep(0.5)                  # ❌ blocking — ticker ৫০০ms জমে যাবে
+    print("  bad finished")
+
+async def good():
+    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.5)         # ✅ non-blocking
+    print("  good finished")
+
+async def run(label, coro):
+    global T0
+    T0 = time.perf_counter()
+    print(label)
+    await asyncio.gather(ticker(), coro)
+
+async def main():
+    await run("blocking sleep:", bad())
+    await run("async sleep:", good())
+
+await main()
+# blocking-এ tick 1 আসে ≈0.6s-এ (০.১s-এ নয়) — ticker আটকে ছিল</code></pre>
+
+  <h3>সমাধান: thread/process-এ offload (static)</h3>
+<pre><code class="language-python">import asyncio, time, requests
+from concurrent.futures import ProcessPoolExecutor
+
+def blocking_io():                    # legacy sync library
+    return requests.get("https://example.com").status_code
+
+def cpu_heavy(n):
+    return sum(i * i for i in range(n))
+
+async def main():
+    loop = asyncio.get_running_loop()
+
+    # (a) 3.9+ সহজ উপায় — default ThreadPoolExecutor-এ চলে
+    status = await asyncio.to_thread(blocking_io)
+
+    # (b) পুরনো, explicit executor
+    status2 = await loop.run_in_executor(None, blocking_io)
+
+    # (c) CPU-bound → process pool (thread-এ দিলে GIL-এ loop-ও ধীর হবে)
+    with ProcessPoolExecutor() as pool:
+        total = await loop.run_in_executor(pool, cpu_heavy, 10_000_000)
+    print(status, status2, total)
+
+asyncio.run(main())</code></pre>
+
+  <div class="why">
+    <p><code>to_thread</code> কাজ করে কারণ thread blocking I/O-তে GIL ছাড়ে — loop thread অন্য task চালাতে পারে। <code>to_thread</code> <code>contextvars</code>-ও copy করে। কিন্তু CPU-heavy কাজ thread-এ পাঠালে সেটা GIL ধরে রাখে এবং event loop thread-কে starve করে — তাই CPU-bound হলে process।</p>
+  </div>
+
+  <div class="tip">
+    <p>Debug: <code>asyncio.run(main(), debug=True)</code> অথবা env <code>PYTHONASYNCIODEBUG=1</code> দিলে ১০০ms-এর বেশি loop আটকে থাকা কলব্যাক log হয় ("Executing &lt;Task…&gt; took 0.512 seconds")। Production-এ <code>loop.slow_callback_duration</code> ও metrics দেখুন। FastAPI-তে <code>async def</code> endpoint-এ blocking call থাকলে পুরো server-এর latency বাড়ে; plain <code>def</code> endpoint Starlette নিজে threadpool-এ চালায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>FastAPI-তে <code>def</code> আর <code>async def</code> endpoint-এর পার্থক্য? (def → threadpool (default ৪০ thread); async def → সরাসরি event loop)</li>
+    <li>Sync ORM (Django ORM) async view-তে কীভাবে ব্যবহার করবেন? (<code>sync_to_async</code>, বা async ORM API)</li>
+    <li>Async code-এ lock কেন <code>asyncio.Lock</code>, <code>threading.Lock</code> না? (threading.Lock blocking — loop আটকায়)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>Python-এ asynchronous কীভাবে কাজ করে? (Event loop internals)</h2>
+  <div class="say">
+    <p>Event loop একটি <b>অসীম loop</b>: প্রতি iteration-এ (১) <b>ready queue</b>-র callback/task-গুলো এক এক করে চালায় (প্রতিটি পরের <code>await</code> পর্যন্ত চলে), (২) OS-এর I/O multiplexer (<code>epoll</code>/<code>kqueue</code>/<code>IOCP</code>, <code>selectors</code> module) থেকে জেনে নেয় কোন socket ready, (৩) timer heap থেকে মেয়াদ-উত্তীর্ণ timer ready queue-এ তোলে। কোনো task <code>await</code> করলে সে নিজেকে "waiting" set-এ রেখে loop-কে control ফেরত দেয়; যা-ই ঘটার অপেক্ষায় ছিল তা ঘটলে loop তাকে আবার ready করে।</p>
+  </div>
+
+  <pre class="mermaid">
+sequenceDiagram
+  participant T as Task (coroutine)
+  participant L as Event Loop
+  participant S as Selector (epoll)
+  participant OS as OS / Network
+  T->>L: await sock.recv() — Future ফেরত
+  L->>S: register(fd, READ, callback)
+  Note over L: ready queue-র অন্য Task চালায়
+  OS-->>S: data এসেছে (fd ready)
+  S-->>L: events = [fd]
+  L->>L: Future.set_result → task ready queue-এ
+  L->>T: coro.send(data) — আগের জায়গা থেকে resume
+  T->>L: পরের await বা return
+  </pre>
+
+  <h3>Event loop-এর এক iteration (simplified <code>_run_once</code>)</h3>
+  <ol>
+    <li>Timer heap-এর সবচেয়ে কাছের deadline দেখে selector-এর timeout ঠিক করে (ready কাজ থাকলে timeout = ০)।</li>
+    <li><code>selector.select(timeout)</code> — OS-কে জিজ্ঞাসা: কোন fd ready? (এই সময়টুকু CPU ব্যবহার না করে ঘুমায়)</li>
+    <li>Ready fd-র callback ও মেয়াদ-শেষ timer ready queue-তে যোগ।</li>
+    <li>Ready queue-র প্রতিটি <code>Handle</code> চালায় — task-এর <code>step()</code> = coroutine <code>send(None)</code> পরের <code>await</code>/yield পর্যন্ত।</li>
+  </ol>
+
+  <h3>নিচের widget-এ নিজে step করুন</h3>
+  <div class="widget" id="evl">
+    <p><b>Event Loop Stepper:</b> তিনটি task (A, B, C) প্রত্যেকে "একটু CPU → I/O-র জন্য অপেক্ষা → একটু CPU" করে। <i>Step</i> চেপে loop-এর ready queue, waiting set ও virtual clock দেখুন। "B blocking sleep ব্যবহার করে" চেক করলে দেখবেন B একা পুরো loop আটকে রাখছে।</p>
+    <div class="row">
+      <button class="primary" id="evlStep">Step ▶</button>
+      <button id="evlAuto">Auto-run</button>
+      <button id="evlReset">Reset</button>
+      <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="evlBlock"> B <code>time.sleep(3)</code> (blocking) ব্যবহার করে</label>
+      <span class="pill" id="evlClock">clock = 0</span>
+    </div>
+    <div class="stage" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px">
+      <div><b>Ready queue</b><div id="evlReady" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;min-height:34px"></div></div>
+      <div><b>Waiting (selector/timers)</b><div id="evlWait" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;min-height:34px"></div></div>
+      <div><b>Done</b><div id="evlDone" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;min-height:34px"></div></div>
+    </div>
+    <div class="log" id="evlLog" style="max-height:220px;overflow:auto">Step চাপুন…</div>
+  </div>
+
+  <div class="why">
+    <p><b>কেন asyncio এত সস্তা?</b> একটি Task = একটি heap object + suspended frame (কয়েক KB); OS thread = ~৮ MB virtual stack + kernel scheduling। তাই ১০০,০০০ concurrent socket asyncio-তে সম্ভব, thread-এ না। উল্টো দিকে, কোনো preemption নেই — একটি misbehaving coroutine সবাইকে আটকায় (latency tail)।</p>
+  </div>
+
+  <div class="note">
+    <p><b>uvloop</b> — libuv ভিত্তিক drop-in event loop (Cython), standard loop-এর চেয়ে ২–৪x দ্রুত হতে পারে; Uvicorn default-এ ব্যবহার করে (Linux/macOS)। Windows-এ default loop <code>ProactorEventLoop</code> (IOCP)। Python 3.12-এ eager task factory (<code>asyncio.eager_task_factory</code>) যোগ হয়েছে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>asyncio কি OS thread/epoll ছাড়া কাজ করে? (না — I/O readiness epoll/kqueue/IOCP থেকেই আসে; file I/O সাধারণত thread-এ যায় কারণ regular file epoll-যোগ্য নয়)</li>
+    <li>একটি কোড কীভাবে আটকালে অন্য task চলে না তা বুঝবেন কীভাবে? (debug mode, <code>asyncio.all_tasks()</code>, py-spy)</li>
+    <li><code>async</code> আসলে কখন parallel? (কখনোই না — concurrency, parallelism না)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="mid" data-hot>
+  <h2>Concurrency vs Parallelism এবং Process vs Thread</h2>
+  <div class="say">
+    <p><b>Concurrency</b> = একসাথে <i>অনেক কাজ নিয়ে deal করা</i> (interleaved, এক core-এও সম্ভব)। <b>Parallelism</b> = একই মুহূর্তে <i>অনেক কাজ execute করা</i> (একাধিক core দরকার)। Rob Pike: "Concurrency is about dealing with lots of things at once; parallelism is about doing lots of things at once." Python-এ threads/asyncio = concurrency (CPU-কাজে), multiprocessing = parallelism।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Process</th><th>Thread</th><th>asyncio Task</th></tr>
+    <tr><td><b>Memory</b></td><td>আলাদা address space</td><td>Shared heap</td><td>Shared (এক thread)</td></tr>
+    <tr><td><b>তৈরির খরচ</b></td><td>ভারী (ms – শত ms, spawn-এ আরও)</td><td>হালকা (~শত µs, ~৮MB virtual stack)</td><td>খুব হালকা (~KB)</td></tr>
+    <tr><td><b>Scheduling</b></td><td>OS, preemptive</td><td>OS, preemptive (+ GIL)</td><td>Event loop, <b>cooperative</b></td></tr>
+    <tr><td><b>Python-এ CPU parallel?</b></td><td><b>হ্যাঁ</b> (নিজস্ব GIL)</td><td>না (GIL; 3.13t বাদে)</td><td>না</td></tr>
+    <tr><td><b>Communication</b></td><td>IPC: pipe/queue (pickle), shared_memory</td><td>সরাসরি shared variable (+ lock)</td><td>সরাসরি (race কম)</td></tr>
+    <tr><td><b>Crash isolation</b></td><td>ভালো — একটা মরলে বাকিরা বাঁচে</td><td>খারাপ — segfault পুরো process মারে</td><td>একটা unhandled exception শুধু task মারে</td></tr>
+    <tr><td><b>Race condition ঝুঁকি</b></td><td>কম</td><td>বেশি</td><td>কম (কিন্তু <code>await</code>-এর মাঝে আছে)</td></tr>
+    <tr><td><b>Scale (সংখ্যা)</b></td><td>দশ</td><td>শত–হাজার</td><td>লক্ষ</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"Threads concurrency দেয় না কারণ GIL" — ভুল। Threads <b>concurrency</b> দেয় (I/O overlap), শুধু CPU-bound <b>parallelism</b> দেয় না। আর "multiprocessing সবসময় দ্রুত" — ভুল: ছোট কাজে process startup + pickle খরচ লাভের চেয়ে বেশি।</p>
+  </div>
+
+  <div class="widget" id="gilw">
+    <p><b>GIL Timeline Simulator:</b> N টি thread-কে CPU-bound বা I/O-bound কাজ দিন। প্রতিটি cell = একটি time-slice। <span class="pill g">GIL ধরা (running)</span> <span class="pill y">I/O অপেক্ষা (GIL ছাড়া)</span> <span class="pill">GIL-এর অপেক্ষায় (ready)</span> — কোনো column-এ একাধিক "running" নেই!</p>
+    <div class="row">
+      <label>Threads: <select id="gilN"><option>1</option><option>2</option><option selected>3</option><option>4</option></select></label>
+      <label>কাজের ধরন: <select id="gilMode"><option value="cpu">CPU-bound</option><option value="io">I/O-bound</option></select></label>
+      <button class="primary" id="gilRun">Simulate ▶</button>
+    </div>
+    <div class="stage" id="gilStage" style="overflow-x:auto"></div>
+    <div class="log" id="gilStats">Simulate চাপুন…</div>
+  </div>
+
+  <div class="follow"><ul>
+    <li>একটি core-এ কি parallelism সম্ভব? (না; concurrency সম্ভব)</li>
+    <li>Context switch-এর খরচ thread vs process? (process-এ TLB flush, page table switch — ভারী)</li>
+    <li>Hyper-threading কি parallelism? (hardware-level দুটি logical core, কিন্তু শেয়ার করা execution unit)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior" data-hot>
+  <h2>I/O-bound vs CPU-bound — কখন কী ব্যবহার করবেন? (Decision framework)</h2>
+  <div class="say">
+    <p>প্রথমে <b>profile করুন: কাজটা বেশিরভাগ সময় কীসের অপেক্ষায়?</b> নেটওয়ার্ক/ডিস্ক/DB হলে <b>I/O-bound</b> → <b>asyncio</b> (হাজার হাজার connection, async library আছে) অথবা <b>threads</b> (blocking library, কম সংখ্যক concurrency)। CPU computation হলে <b>CPU-bound</b> → <b>multiprocessing</b> / <code>ProcessPoolExecutor</code>, অথবা NumPy/Cython/Numba/Rust extension (GIL ছেড়ে vectorize), অথবা 3.13t free-threaded।</p>
+  </div>
+
+  <pre class="mermaid">
+flowchart TD
+  S["কাজ ধীর — কেন?"] --> P{"Profile: CPU ব্যস্ত<br/>নাকি অপেক্ষা করছে?"}
+  P -- "CPU ~100%" --> C{"Vectorize / C extension<br/>করা যায়?"}
+  C -- "হ্যাঁ (NumPy, Numba, Cython)" --> VN["Algorithm/vectorize আগে<br/>GIL ছাড়ে — thread-ও চলতে পারে"]
+  C -- "না, pure Python" --> MP["multiprocessing<br/>ProcessPoolExecutor"]
+  P -- "অপেক্ষা (I/O)" --> L{"Concurrency কত?<br/>Library async?"}
+  L -- "হাজার+ connection<br/>async lib আছে" --> AS["asyncio"]
+  L -- "কম বা sync-only lib<br/>(requests, sync ORM)" --> TH["ThreadPoolExecutor"]
+  P -- "দুটোই (mixed)" --> MX["asyncio + to_thread / process pool<br/>অথবা Celery/worker queue"]
+  </pre>
+
+  <h3>Decision table</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Scenario</th><th>পছন্দ</th><th>কেন</th></tr>
+    <tr><td>১০,০০০ URL scrape</td><td>asyncio + <code>aiohttp</code> / <code>httpx</code> + <code>Semaphore</code></td><td>অনেক idle socket; Task সস্তা</td></tr>
+    <tr><td>২০টি slow legacy REST call (<code>requests</code>)</td><td><code>ThreadPoolExecutor</code></td><td>Library sync; কম concurrency</td></tr>
+    <tr><td>Image resize ১০,০০০টি</td><td><code>ProcessPoolExecutor</code></td><td>CPU-bound; Pillow অনেক অংশে GIL ছাড়ে কিন্তু process নিরাপদ</td></tr>
+    <tr><td>Matrix/numerical কাজ</td><td>NumPy (একটাই thread/BLAS multi-thread)</td><td>C-তে GIL ছাড়া parallel</td></tr>
+    <tr><td>Web API server</td><td>Uvicorn/Gunicorn <i>multiple worker processes</i> × asyncio</td><td>Process = core-scaling; async = per-core I/O</td></tr>
+    <tr><td>Heavy background job (report, ML)</td><td>Celery/RQ worker (আলাদা process/machine)</td><td>Web process থেকে আলাদা, retry/monitoring</td></tr>
+  </table></div>
+
+  <h3>asyncio vs threads — সত্যিকারের trade-off</h3>
+  <ul>
+    <li><b>asyncio জেতে:</b> বিপুল সংখ্যক connection, predictable switching (শুধু <code>await</code>-এ), race কম, কম memory।</li>
+    <li><b>threads জেতে:</b> existing blocking library, code-এর "colored function" (async/sync) সমস্যা এড়ানো, সহজ integration।</li>
+    <li><b>asyncio-র দাম:</b> পুরো call stack <code>async</code> হতে হয় (function coloring), async-compatible library দরকার, একটি blocking call সব নষ্ট করে, debugging কঠিন।</li>
+    <li><b>Threads-এর দাম:</b> race condition, lock, deadlock, বেশি memory, সীমিত scale।</li>
+  </ul>
+
+  <div class="tip">
+    <p><b>Senior answer:</b> "আমি আগে measure করি — py-spy / <code>cProfile</code> দিয়ে CPU নাকি wait। Wait হলে async/thread, CPU হলে process বা algorithm/vectorization বদলাই। আর production-এ সাধারণত <i>process (core) × async (I/O)</i> দুই স্তরের মিশ্রণ চলে — যেমন Gunicorn-এর ৪ worker, প্রতিটিতে Uvicorn event loop।" এবং <b>বলবেন না</b>: "Python ধীর তাই multithread করব" — আগে bottleneck জানুন।</p>
+  </div>
+
+  <div class="trap">
+    <p>I/O-bound কাজে <code>multiprocessing</code> দিলে কাজ হয়, কিন্তু memory ও startup খরচে অপচয়; CPU-bound কাজে thread দিলে speedup তো হয়ই না, switching-এর কারণে <i>ধীর</i> হতে পারে। Mixed workload-এ শুধু একটি model জোর করবেন না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django-র <code>gunicorn --workers 4 --threads 8</code> — এটা কীসের মিশ্রণ? (4 process × 8 thread — gthread worker)</li>
+    <li>Celery prefork vs gevent vs threads pool কখন কোনটা?</li>
+    <li>"GIL-এর জন্য Python scalable না" — এর জবাব কী? (horizontal scaling, process-per-core, I/O-bound-এ GIL সমস্যা না, C extension, free-threading)</li>
+  </ul></div>
+</section>
+
+<section class="qa" data-level="senior">
+  <h2>Concurrency primitive-এর pitfalls: deadlock, starvation, thread-safety checklist</h2>
+  <div class="say">
+    <p>সবচেয়ে সাধারণ concurrency bug চারটি: <b>race condition</b>, <b>deadlock</b> (সবাই সবার অপেক্ষায়), <b>starvation/livelock</b>, আর <b>lost exception</b>। প্রতিরোধ: shared mutable state কমান, lock-এর <i>global ordering</i> রাখুন, timeout দিন, <code>with</code> দিয়ে acquire/release করুন, আর Queue/immutable data পছন্দ করুন।</p>
+  </div>
+
+<pre><code class="language-python">import threading, time
+a, b = threading.Lock(), threading.Lock()
+
+def t1():
+    with a:
+        time.sleep(0.1)
+        with b:               # t2 b ধরে a চাইছে → deadlock
+            print("t1")
+
+def t2():
+    with b:
+        time.sleep(0.1)
+        with a:
+            print("t2")
+
+# সমাধান ১: সবসময় একই ক্রমে (a তারপর b) নিন
+# সমাধান ২: a.acquire(timeout=1) — না পেলে ফিরে আসুন/retry
+# সমাধান ৩: একটি মাত্র lock বা Queue-তে কাজ serialize</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Checklist</th><th>প্রশ্ন</th></tr>
+    <tr><td>Shared state?</td><td>কে লেখে, কে পড়ে? Immutable বা thread-local করা যায়?</td></tr>
+    <tr><td>Compound operation?</td><td><code>check-then-act</code>, <code>read-modify-write</code> কি একটি lock-এর নিচে?</td></tr>
+    <tr><td>Lock ordering</td><td>একাধিক lock নিলে ক্রম স্থির?</td></tr>
+    <tr><td>Lock ধরে I/O?</td><td>Lock ধরা অবস্থায় network call = সবাই আটকে; critical section ছোট রাখুন</td></tr>
+    <tr><td>Shutdown</td><td><code>Event</code>/sentinel দিয়ে graceful stop; daemon-এ গুরুত্বপূর্ণ কাজ না</td></tr>
+    <tr><td>Exception visibility</td><td>Future/Task-এর exception কেউ দেখছে?</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><code>asyncio</code>-তেও race আছে: <code>if key not in cache: cache[key] = await load(key)</code> — <code>await</code>-এর মাঝে অন্য task একই key load শুরু করতে পারে (cache stampede)। সমাধান <code>asyncio.Lock</code> (per-key) বা in-flight future share করা।</p>
+  </div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) ৪ core-এর মেশিনে একটি CPU-bound pure-Python function (বড় loop) ৪টি thread-এ ভাগ করে চালালেন। সবচেয়ে সম্ভাব্য ফলাফল কী?</p>
+  <ul>
+    <li>~৪x দ্রুত, কারণ ৪ core</li>
+    <li>~২x দ্রুত, কারণ OS ২ core দেয়</li>
+    <li data-correct>প্রায় একই বা সামান্য ধীর — GIL-এর কারণে একবারে একটি thread bytecode চালায়, উপরন্তু switching overhead আছে</li>
+    <li>Python exception দেবে</li>
+  </ul>
+  <div class="explain">Pure-Python CPU-bound কাজে GIL parallelism আটকায়। ৫ ms পরপর হাতবদল হয় কিন্তু একবারে একটাই চলে; context switch ও GIL contention-এর কারণে প্রায়ই single-thread-এর চেয়েও ধীর। সমাধান: <code>ProcessPoolExecutor</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) "CPython-এর threads cooperative multitasking করে, তাই race condition হয় না" — কোনটি সঠিক মূল্যায়ন?</p>
+  <ul>
+    <li>সঠিক — GIL থাকায় কোনো race নেই</li>
+    <li data-correct>ভুল — threads preemptive (interpreter ৫ ms পর GIL drop request করে, bytecode boundary-তে switch হয়); <code>counter += 1</code> তিন bytecode, মাঝে switch হতে পারে → lost update</li>
+    <li>সঠিক — কিন্তু শুধু Windows-এ</li>
+    <li>ভুল — কারণ Python 3.13-এ cooperative হয়েছে</li>
+  </ul>
+  <div class="explain">Cooperative হলো asyncio (শুধু <code>await</code>-এ switch)। Thread-এ OS ও GIL timer preemption করে, তাই যেকোনো bytecode-এর পর switch সম্ভব এবং compound operation-এ Lock লাগে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) একটি <code>async def</code> endpoint-এর ভেতরে <code>requests.get(url)</code> (blocking) ডাকা হচ্ছে। production-এ কী হবে?</p>
+  <ul>
+    <li>request আলাদা thread-এ চলবে, সমস্যা নেই</li>
+    <li data-correct>ঐ request চলাকালীন পুরো event loop আটকে যাবে — একই worker-এর সব concurrent request ধীর/timeout হবে</li>
+    <li>Python automatically <code>await</code> যোগ করে দেবে</li>
+    <li>শুধু ঐ একটি request fail করবে</li>
+  </ul>
+  <div class="explain">Event loop single thread; blocking call loop-কে control ফেরত দেয় না। সমাধান: <code>httpx.AsyncClient</code>/<code>aiohttp</code>, বা <code>await asyncio.to_thread(requests.get, url)</code>, বা endpoint-কে plain <code>def</code> করা (framework threadpool-এ চালাবে)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) নিচের কোনটা সঠিক?<br><code>t = threading.Thread(target=worker())</code></p>
+  <ul>
+    <li>ঠিক আছে, thread শুরু হবে <code>t.start()</code>-এ worker চালাবে</li>
+    <li data-correct>ভুল — <code>worker()</code> এখনই main thread-এ চলে যায়, তার return value (সম্ভবত <code>None</code>) target হয়ে যায়; সঠিক <code>target=worker</code></li>
+    <li>ভুল — thread-এ শুধু lambda দেওয়া যায়</li>
+    <li>ঠিক আছে, তবে daemon=True লাগবে</li>
+  </ul>
+  <div class="explain">Function-কে call না করে reference পাঠাতে হয়; argument দিতে <code>args=(…)</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) <code>asyncio.gather(a(), b(), c())</code>-এ <code>b()</code> exception দিল (<code>return_exceptions=False</code>)। <code>a</code> ও <code>c</code>-র কী হয়?</p>
+  <ul>
+    <li>সাথে সাথে cancel হয়ে যায়</li>
+    <li data-correct><code>gather</code>-এ await করা কোড exception পায়, কিন্তু বাকি task-গুলো <b>cancel হয় না</b>, background-এ চলতে থাকে — ইচ্ছাকৃত cancel চাইলে <code>TaskGroup</code> (3.11+) ব্যবহার করুন</li>
+    <li>পুনরায় চালানো হয়</li>
+    <li>Result list-এ <code>None</code> হয়ে যায়</li>
+  </ul>
+  <div class="explain">এটা <code>gather</code>-এর পরিচিত gotcha। <code>TaskGroup</code> একটি fail করলে বাকি সব cancel করে structured concurrency দেয়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) Windows-এ <code>multiprocessing.Pool</code> ব্যবহারকারী script <code>if __name__ == "__main__":</code> guard ছাড়া চালালে কী ঘটে?</p>
+  <ul>
+    <li>কিছুই না</li>
+    <li data-correct>Spawn start method-এ child process script আবার import করে, ফলে আবার Pool তৈরি → RuntimeError বা অসীম process তৈরি</li>
+    <li>Pool শুধু ধীর হবে</li>
+    <li>GIL অচল হয়ে যাবে</li>
+  </ul>
+  <div class="explain">Windows/macOS-এ default <code>spawn</code>: child fresh interpreter-এ main module import করে। Guard না থাকলে top-level code আবার চলে।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">GIL কেন আছে?</div><div class="b">CPython-এর reference counting-কে thread-safe রাখতে সবচেয়ে সহজ ও single-thread-এ সস্তা উপায়; C extension লেখাও সহজ হয়।</div></div>
+  <div class="fcard"><div class="f">Thread switch interval?</div><div class="b">Default ৫ ms (<code>sys.getswitchinterval()</code>)। Preemptive — waiting thread drop-request দেয়, running thread bytecode boundary-তে ছাড়ে।</div></div>
+  <div class="fcard"><div class="f">কখন GIL ছাড়ে?</div><div class="b">Blocking I/O, <code>time.sleep</code>, lock wait, এবং C extension (NumPy, zlib…) যখন নিজে ছাড়ে।</div></div>
+  <div class="fcard"><div class="f"><code>counter += 1</code> কেন unsafe?</div><div class="b">LOAD → ADD → STORE তিন ধাপ; মাঝে switch হলে lost update। Lock দিন।</div></div>
+  <div class="fcard"><div class="f">Free-threaded Python?</div><div class="b">PEP 703: 3.13-এ experimental <code>python3.13t</code> (GIL ছাড়া), 3.14-এ officially supported কিন্তু optional।</div></div>
+  <div class="fcard"><div class="f">asyncio-তে blocking call হলে?</div><div class="b">Event loop আটকে সব task থামে। <code>await asyncio.to_thread()</code> বা async library ব্যবহার করুন।</div></div>
+  <div class="fcard"><div class="f">Coroutine vs Task?</div><div class="b">Coroutine = ঘুমন্ত object (call করলেই চলে না); Task = loop-এ schedule হয়ে concurrently চলছে।</div></div>
+  <div class="fcard"><div class="f">TaskGroup বনাম gather?</div><div class="b">TaskGroup (3.11+) structured: একটি fail → বাকি cancel, <code>ExceptionGroup</code>। gather-এ বাকি task চলতেই থাকে।</div></div>
+  <div class="fcard"><div class="f">Process vs Thread (Python)?</div><div class="b">Process: আলাদা memory + নিজস্ব GIL → CPU parallel, IPC pickle খরচ। Thread: shared memory, GIL-সীমিত, I/O-তে ভালো।</div></div>
+  <div class="fcard"><div class="f">spawn বনাম fork?</div><div class="b">fork = parent copy (দ্রুত, thread-অবস্থায় বিপজ্জনক); spawn = fresh interpreter (নিরাপদ, ধীর, <code>__main__</code> guard লাগে)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li><b>GIL</b> = CPython-এর mutex; এক সময়ে ১ thread bytecode চালায়; কারণ refcounting; "Python language"-এর নয়, "CPython"-এর বৈশিষ্ট্য।</li>
+  <li>Thread switching <b>preemptive</b> (৫ ms); asyncio <b>cooperative</b> (শুধু <code>await</code>-এ)।</li>
+  <li>I/O-তে GIL ছাড়ে → threads I/O-bound-এ কাজে; CPU-bound pure Python-এ কাজে না।</li>
+  <li><code>x += 1</code> atomic না → <code>Lock</code>/<code>Queue</code>। GIL ≠ thread-safety।</li>
+  <li>I/O-bound → asyncio (বহু connection) বা ThreadPool (sync lib); CPU-bound → ProcessPool / NumPy / 3.13t।</li>
+  <li><code>spawn</code>-এ <code>if __name__ == "__main__":</code> বাধ্যতামূলক; arguments pickle-যোগ্য হতে হবে।</li>
+  <li>asyncio: কখনো blocking call না → <code>to_thread</code>; <code>create_task</code>-এর reference রাখুন; <code>CancelledError</code> গিলবেন না।</li>
+  <li>নতুন code: <code>asyncio.run</code> + <code>TaskGroup</code> + <code>asyncio.timeout</code> (3.11+)।</li>
+  <li>Production: process (core scale) × async (I/O scale); heavy কাজ queue/worker-এ।</li>
+  <li>Interview-এ আগে বলুন: "আমি আগে profile করব — CPU না wait?"</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- GIL timeline simulator ---------- */
+  var nSel=document.getElementById("gilN"), mSel=document.getElementById("gilMode"), stage=document.getElementById("gilStage"), stats=document.getElementById("gilStats");
+  var WORK=12, BURST=2, IOT=5, QUANTUM=3;
+  function simulate(n, mode){
+    var th=[],i;
+    for(i=0;i<n;i++) th.push({rem:WORK, io:0, sinceIo:0, cells:[], ioTotal:0});
+    var holder=-1, q=0, t=0, rr=0, gilRow=[];
+    while(t<400){
+      var alive=th.filter(function(x){return x.rem>0}).length;
+      if(!alive) break;
+      // advance IO timers happens at end of tick; decide holder
+      var ready=[]; for(i=0;i<n;i++) if(th[i].rem>0 && th[i].io===0) ready.push(i);
+      if(holder>=0 && (th[holder].rem<=0 || th[holder].io>0 || q>=QUANTUM)) holder=-1;
+      if(holder<0 && ready.length){
+        // round robin pick next ready after rr
+        for(var k=1;k<=n;k++){ var c=(rr+k)%n; if(ready.indexOf(c)>=0){holder=c;break;} }
+        rr=holder; q=0;
+      }
+      for(i=0;i<n;i++){
+        var x=th[i], cell;
+        if(x.rem<=0) cell="d";
+        else if(x.io>0){cell="i"; x.io--; x.ioTotal++;}
+        else if(i===holder){cell="r";}
+        else cell="w";
+        x.cells.push(cell);
+      }
+      gilRow.push(holder>=0?holder:-1);
+      if(holder>=0){
+        var h=th[holder]; h.rem--; q++; h.sinceIo++;
+        if(mode==="io" && h.sinceIo>=BURST && h.rem>0){ h.io=IOT; h.sinceIo=0; holder=-1; }
+      }
+      t++;
+    }
+    return {th:th, ticks:t, gil:gilRow};
+  }
+  function render(){
+    var n=+nSel.value, mode=mSel.value, r=simulate(n,mode), html="";
+    var colors=["var(--accent)","#2f9e6b","#c77d1a","#8a5cf6"];
+    function cellHtml(c, ti){
+      var bg="var(--surface-2)", bd="1px solid var(--line)", op=1;
+      if(c==="r"){bg=colors[ti%4];bd="1px solid "+colors[ti%4];}
+      else if(c==="i"){bg="repeating-linear-gradient(45deg,var(--line),var(--line) 2px,transparent 2px,transparent 4px)";}
+      else if(c==="d"){op=.25;}
+      return '<span style="display:inline-block;width:9px;height:22px;margin-right:1px;background:'+bg+';border:'+bd+';opacity:'+op+';border-radius:2px"></span>';
+    }
+    r.th.forEach(function(x,ti){
+      html+='<div style="white-space:nowrap;margin:4px 0"><span style="display:inline-block;width:72px;font:12px var(--mono)">Thread '+(ti+1)+'</span>'+x.cells.map(function(c){return cellHtml(c,ti)}).join("")+'</div>';
+    });
+    html+='<div style="white-space:nowrap;margin:8px 0 0"><span style="display:inline-block;width:72px;font:12px var(--mono)"><b>GIL</b></span>'+r.gil.map(function(g){
+      return g<0?'<span style="display:inline-block;width:9px;height:12px;margin-right:1px;background:var(--surface-2);border:1px dashed var(--line);border-radius:2px"></span>':'<span style="display:inline-block;width:9px;height:12px;margin-right:1px;background:'+colors[g%4]+';border-radius:2px"></span>';
+    }).join("")+'</div>';
+    stage.innerHTML=html;
+    var perThread = mode==="io" ? WORK + Math.floor((WORK-1)/BURST)*IOT : WORK;
+    var seq = n*perThread;
+    var busy=r.gil.filter(function(g){return g>=0}).length;
+    var msg="মোট সময়: "+r.ticks+" slice (GIL-সহ threads)\nএকটির পর একটি (no threads): "+seq+" slice\nSpeedup: "+(seq/r.ticks).toFixed(2)+"x   |   GIL ব্যস্ত ছিল: "+busy+"/"+r.ticks+" slice\n";
+    if(mode==="cpu") msg+="👉 CPU-bound: সবসময় ঠিক একজন চলছে। Speedup ≈ 1x (বাস্তবে switching-এর কারণে আরও কম)। Multi-core পেতে multiprocessing লাগবে।";
+    else msg+="👉 I/O-bound: একজন I/O-তে অপেক্ষা করলে (GIL ছাড়ে) আরেকজন চলে — তাই সময় ওভারল্যাপ হয়, speedup > 1x।";
+    stats.textContent=msg;
+  }
+  document.getElementById("gilRun").onclick=render;
+  nSel.onchange=render; mSel.onchange=render;
+  render();
+
+  /* ---------- Event loop stepper ---------- */
+  var tasksDef={
+    A:[{t:"run",l:"A: request পাঠাল"},{t:"sleep",d:3},{t:"run",l:"A: response প্রক্রিয়া করল"}],
+    B:[{t:"run",l:"B: request পাঠাল"},{t:"sleep",d:3,blk:true},{t:"run",l:"B: response প্রক্রিয়া করল"}],
+    C:[{t:"run",l:"C: request পাঠাল"},{t:"sleep",d:1},{t:"run",l:"C: response প্রক্রিয়া করল"}]
+  };
+  var clock, ready, waiting, done, pcs, log, timer=null;
+  var elReady=document.getElementById("evlReady"), elWait=document.getElementById("evlWait"), elDone=document.getElementById("evlDone"), elLog=document.getElementById("evlLog"), elClock=document.getElementById("evlClock"), chk=document.getElementById("evlBlock");
+  function reset(){
+    clock=0; ready=["A","B","C"]; waiting=[]; done=[]; pcs={A:0,B:0,C:0}; log=[];
+    if(timer){clearInterval(timer);timer=null;document.getElementById("evlAuto").textContent="Auto-run";}
+    draw();
+    elLog.textContent="Step চাপুন… (loop: ready queue থেকে task নাও → পরের await পর্যন্ত চালাও)";
+  }
+  function pill(n,c){return '<span class="pill '+c+'">'+n+'</span>';}
+  function draw(){
+    elClock.textContent="clock = "+clock;
+    elReady.innerHTML=ready.map(function(n){return pill(n,"b")}).join("")||'<span style="color:var(--ink-3)">খালি</span>';
+    elWait.innerHTML=waiting.map(function(w){return pill(w.n+" → জাগবে clock="+w.wake,"y")}).join("")||'<span style="color:var(--ink-3)">খালি</span>';
+    elDone.innerHTML=done.map(function(n){return pill(n,"g")}).join("")||'<span style="color:var(--ink-3)">খালি</span>';
+  }
+  function say(s){log.push("["+clock+"] "+s); elLog.textContent=log.join("\n"); elLog.scrollTop=elLog.scrollHeight;}
+  function step(){
+    if(!ready.length && !waiting.length){say("সব task শেষ। Reset চাপুন।");return false;}
+    if(ready.length){
+      var n=ready.shift(), prog=tasksDef[n];
+      say("loop: "+n+"-কে চালাচ্ছে");
+      while(pcs[n]<prog.length){
+        var s=prog[pcs[n]]; pcs[n]++;
+        if(s.t==="run"){say("  "+s.l);}
+        else if(s.t==="sleep"){
+          if(s.blk && chk.checked){
+            say("  ⚠️ "+n+": time.sleep("+s.d+") — BLOCKING! loop আটকে, কেউ চলতে পারে না");
+            clock+=s.d; waiting.forEach(function(w){ if(w.wake<=clock){ready.push(w.n);} }); waiting=waiting.filter(function(w){return w.wake>clock});
+            continue;
+          }
+          say("  "+n+": await sleep("+s.d+") → control loop-কে ফেরত; waiting-এ গেল");
+          waiting.push({n:n,wake:clock+s.d}); draw(); return true;
+        }
+      }
+      done.push(n); say("  "+n+" শেষ ✔");
+    } else {
+      waiting.sort(function(a,b){return a.wake-b.wake});
+      var next=waiting[0].wake;
+      say("selector: কেউ ready না → loop ঘুমায়, clock "+clock+" → "+next+" (CPU ব্যবহার নেই)");
+      clock=next;
+      var wake=waiting.filter(function(w){return w.wake<=clock}); waiting=waiting.filter(function(w){return w.wake>clock});
+      wake.forEach(function(w){ready.push(w.n); say("  "+w.n+" এর I/O/timer ready → ready queue-এ");});
+    }
+    draw(); return true;
+  }
+  document.getElementById("evlStep").onclick=step;
+  document.getElementById("evlReset").onclick=reset;
+  chk.onchange=reset;
+  document.getElementById("evlAuto").onclick=function(){
+    var b=this;
+    if(timer){clearInterval(timer);timer=null;b.textContent="Auto-run";return;}
+    b.textContent="Pause";
+    timer=setInterval(function(){ if(!step()){clearInterval(timer);timer=null;b.textContent="Auto-run";} },700);
+  };
+  reset();
+})();
+</script>
+</body>
+</html>

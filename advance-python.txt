@@ -1,0 +1,158 @@
+## Advanced
+
+What is software profiling?
+
+1. When should you optimize your codes performances?
+2. what are common profiling tools for python?
+    - **For general performance profiling:** Use `cProfile`, `profile`, or `PyInstrument`.
+    - **For detailed line-by-line analysis:** Use `line_profiler` and `memory_profiler`.
+    - **For real-time and production profiling:** Use `Py-Spy` or `Scalene`.
+    - **For visualizing profiling data:** Use `SnakeViz`, `VizTracer`, or `Pyflame`.
+3. what’s the difference between deterministic and statistical profiling?
+    
+    ### Deterministic Profiling
+    
+    - **Method:** Tracks every event (function calls, returns, exceptions) in the program's execution and records precise timings.
+    - **Data:** Provides detailed and accurate information about the time spent in each part of the code.
+    - **Overhead:** Generally higher overhead due to the constant monitoring of events.
+    - **Best for:** Identifying precise performance bottlenecks and understanding the exact execution flow.
+    
+    ### Statistical Profiling
+    
+    - **Method:** Periodically samples the program's execution state (call stack) to estimate where time is being spent.
+    - **Data:** Provides a statistical approximation of time distribution across different code sections.
+        - **Best for:** Getting a quick overview of performance hotspots, especially in large or complex applications.
+    - **Overhead:** Lower overhead compared to deterministic profiling
+4. how does Linux perf tool aid in Python profiling?
+5. How to gain interface characteristics with Abstract in python
+6. How asynchronous work in python
+7. creating class with type method.
+- Using special method attributes
+- Making an object behave like a list
+- Subclassing built-in types
+- Understanding metaclasses
+- Creating abstract base classes
+
+### System Development with Python
+
+**System Development with Python**
+
+### 1. **Advanced Data Structures**
+
+- **Collections Module**: `deque`, `Counter`, `OrderedDict`, `defaultdict`, `namedtuple`
+- **Heapq**: Priority queues
+- **Queue**: Thread-safe queues
+- **Arrays**: `array` module for efficient arrays of numeric values
+
+### 2. **Object-Oriented Programming (OOP)**
+
+Object Oriented Programming Questions
+
+OOP Basic Concepts
+
+OOP Advanced Concepts
+
+OOP in Python
+
+Understanding Class Methods and Instance Methods in Python
+
+- **Inheritance**: Single, multiple inheritance, and method resolution order (MRO)
+- **Polymorphism**: Duck typing, operator overloading
+- **Encapsulation**: Private, protected attributes
+- **Design Patterns**: Singleton, Factory, Observer, etc.
+- **Metaclasses**: Custom metaclasses for controlling class creation
+
+### 3. **Concurrency and Parallelism**
+
+- **Threading**: `threading` module, thread safety, GIL implications
+    
+    Threading
+    
+- **Multiprocessing**: `multiprocessing` module for parallel execution
+
+Details about Process and Thread
+
+- **Asyncio**: Asynchronous programming with `async` and `await`, event loop, coroutines, tasks
+
+Asynchronous Programming in Python
+
+### 4. **Decorators and Context Managers**
+
+- **Decorators**: Function and class decorators, functools (e.g., `@functools.wraps`)
+- **Context Managers**: `with` statement, custom context managers using `__enter__` and `__exit__`, `contextlib` module
+
+Context Manager
+
+Decorators
+
+### 5. **Advanced Iterators and Generators**
+
+- **Iterators**: Custom iterator classes using `__iter__` and `__next__`
+    
+    Explain iterators in python
+    
+- **Generators**: Generator functions with `yield`, generator expressions, `yield from` syntax
+    
+    Generator
+    
+- **Itertools**: `itertools` module for advanced iterator algebra (e.g., `chain`, `cycle`, `groupby`)
+
+### 6. **Metaprogramming**
+
+- **Introspection**: Using `dir()`, `getattr()`, `setattr()`, `hasattr()`, and `type()`
+- **Dynamic Code Execution**: `exec()`, `eval()`
+- **Attributes and Methods**: Using `__dict__`, `__slots__`, and `__getattr__`
+
+### 7. **Testing and Debugging**
+
+- **Unit Testing**: `unittest`, `pytest` frameworks
+- **Mocking**: Using `unittest.mock` for mocking objects and functions
+- **Debugging**: `pdb`, `pdb.set_trace()`, logging, advanced logging configurations
+
+### 8. **Memory Management and Optimization**
+
+- **Memory Profiling**: Tools like `memory_profiler`, `tracemalloc`
+- **Object Internals**: Understanding `__slots__`, object memory layout
+- **Performance Optimization**: Profiling with `cProfile`, optimizing with `timeit`, `lru_cache`
+
+## 🔧 **Server-Side Questions in Django & FastAPI**
+
+### 🌐 General
+
+1. **How does Django/FastAPI handle incoming HTTP requests at the server level?**
+2. **What is ASGI and how is it different from WSGI? Why does FastAPI require ASGI?**
+3. **How do you deploy Django vs FastAPI in production (e.g., with Gunicorn, Uvicorn, Nginx)?**
+4. **How does middleware work in Django vs FastAPI, and when would you use it?**
+5. **What’s the role of `manage.py runserver` in Django vs `uvicorn main:app` in FastAPI?**
+6. **How do Django and FastAPI handle concurrency? What are the limitations?**
+7. **How does Django handle static and media files in development vs production servers?**
+
+---
+
+### 🚀 Performance, Scaling & Architecture
+
+1. **How would you scale a Django/FastAPI server to handle high traffic?**
+2. **What are the best practices for load balancing Django/FastAPI applications?**
+3. **How does FastAPI leverage async/await for handling high concurrency?**
+4. **How do you use caching (e.g., Redis) to improve server performance in Django/FastAPI?**
+5. **What are the challenges of deploying FastAPI with an async ORM in a production server?**
+
+---
+
+### 🔐 Security & Networking
+
+1. **How do you secure a Django or FastAPI server for production (e.g., headers, CSRF, HTTPS)?**
+2. **How does Django handle user sessions on the server side, and how is it different in FastAPI (which is stateless by default)?**
+3. **How do you manage cross-origin requests (CORS) in Django and FastAPI servers?**
+4. **How do you implement rate limiting or throttling in Django REST Framework vs FastAPI?**
+5. **How do you isolate environments and manage secrets (env vars) in a Django/FastAPI server?**
+
+---
+
+### 🔄 Request Lifecycle (Server-Side Flow)
+
+1. **What is the request lifecycle in Django from request to response?**
+2. **Describe the request flow in FastAPI from incoming request to response.**
+3. **How do middlewares and dependencies influence server-side behavior in Django vs FastAPI?**
+4. **What are synchronous vs asynchronous views and when would you choose one over the other?**
+5. **How does FastAPI use dependency injection at the server level to manage services like DB access or authentication?**

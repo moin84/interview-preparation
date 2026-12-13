@@ -1,0 +1,1083 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Advanced Data Structures (stdlib) — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="py-ds-stdlib">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Python Advanced · Data Structures</span>
+  <h1>Advanced Data Structures (stdlib): collections, heapq, queue, array</h1>
+  <p class="lead">Interview-এ "list দিয়ে queue বানালে সমস্যা কী?", "heapq-তে max-heap কীভাবে?", "<code>Queue</code> আর <code>deque</code>-এর পার্থক্য?", "<code>OrderedDict</code> আজও কেন আছে?" — এই প্রশ্নগুলো আসলে আপনি data structure-এর <b>complexity ও trade-off</b> বোঝেন কি না যাচাই করে। Standard library-তেই যা আছে সব এখানে: কোনটা কখন, কেন, আর কোথায় ফাঁদ।</p>
+  <div class="meta-row"><span>⏱ ~৫০ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Heap Visualizer + deque-vs-list Race + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> কাজের ধরন দেখে structure বাছাই — নিচের decision tree মুখস্থ নয়, বুঝে নিন।</p>
+</div>
+
+<pre class="mermaid">
+flowchart TD
+  S["কী দরকার?"] --> A{"দুই মাথা থেকে<br/>add/remove?"}
+  A -- "হ্যাঁ" --> DQ["collections.deque"]
+  S --> B{"সবসময় সবচেয়ে<br/>ছোট/বড় আগে?"}
+  B -- "হ্যাঁ" --> HQ["heapq (বা PriorityQueue<br/>thread-safe হলে)"]
+  S --> C{"গণনা/frequency?"}
+  C -- "হ্যাঁ" --> CN["Counter"]
+  S --> D{"missing key-তে<br/>default?"}
+  D -- "হ্যাঁ" --> DD["defaultdict"]
+  S --> E{"Threads-এর মধ্যে<br/>কাজ পাঠানো?"}
+  E -- "হ্যাঁ" --> QQ["queue.Queue<br/>(blocking + task_done)"]
+  S --> F{"লাখো সংখ্যা,<br/>একই type?"}
+  F -- "হ্যাঁ" --> AR["array.array<br/>(বা NumPy)"]
+  S --> G{"Sorted list-এ<br/>search/insert?"}
+  G -- "হ্যাঁ" --> BI["bisect"]
+</pre>
+
+<!-- ============ Q1 deque ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>collections.deque</code> — কেন list-এর চেয়ে queue-এর জন্য ভালো?</h2>
+  <div class="say">
+    <p><code>deque</code> (double-ended queue) একটি <b>doubly-linked list of fixed-size blocks</b> — দুই প্রান্তে <code>append/appendleft/pop/popleft</code> সবই <b>O(1)</b>। <code>list</code>-এর <code>pop(0)</code> আর <code>insert(0, x)</code> <b>O(n)</b>, কারণ বাকি সব element সরাতে হয়। <code>maxlen</code> দিলে এটি স্বয়ংক্রিয় sliding window/ring buffer; <code>rotate(k)</code> দিয়ে O(k) rotation।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import deque
+
+d = deque([1, 2, 3])
+d.append(4); d.appendleft(0)
+print(d)
+print(d.pop(), d.popleft(), d)
+
+# maxlen — পুরনো element নিজে বাদ পড়ে (last-N log, moving window)
+last3 = deque(maxlen=3)
+for i in range(1, 7):
+    last3.append(i)
+print(last3, last3.maxlen)
+
+# rotate
+r = deque("abcde")
+r.rotate(2);  print("".join(r))     # ডানে ২ ঘর
+r.rotate(-2); print("".join(r))     # বামে ২ ঘর
+
+# extend / extendleft (extendleft উল্টো ক্রমে বসায়!)
+x = deque([3])
+x.extendleft([2, 1, 0]); print(x)
+
+# index করা যায়, কিন্তু মাঝখানে O(n)
+print(x[0], x[-1], x[2])
+
+# BFS — queue হিসেবে ক্লাসিক ব্যবহার
+graph = {"A": ["B", "C"], "B": ["D"], "C": ["D", "E"], "D": [], "E": []}
+def bfs(start):
+    seen, order, q = {start}, [], deque([start])
+    while q:
+        node = q.popleft()                     # O(1) — list.pop(0) হলে O(n)
+        order.append(node)
+        for nxt in graph[node]:
+            if nxt not in seen:
+                seen.add(nxt); q.append(nxt)
+    return order
+print(bfs("A"))
+
+# palindrome check — দুই প্রান্ত
+def is_pal(s):
+    dq = deque(c.lower() for c in s if c.isalnum())
+    while len(dq) &gt; 1:
+        if dq.popleft() != dq.pop():
+            return False
+    return True
+print(is_pal("A man, a plan, a canal: Panama"))</code></pre>
+
+  <div class="widget" id="dqw">
+    <p><b>deque বনাম list <code>pop(0)</code> Step Counter:</b> বামের list-এ প্রথম element সরালে বাকি সবাই এক ঘর বামে সরে (move গোনা হয়); ডানের deque-এ শুধু head-pointer এগোয়। নিচে slider দিয়ে <code>n</code> বাড়িয়ে দেখুন মোট কাজ কীভাবে ফুলে ওঠে।</p>
+    <div class="row">
+      <button class="primary" id="dqPop">pop front ▶</button><button id="dqReset">Reset</button>
+      <span class="pill b" id="dqListMoves">list moves: 0</span><span class="pill g" id="dqDqMoves">deque moves: 0</span>
+    </div>
+    <div class="stage" style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+      <div><b>list</b> (প্রতি pop(0)-এ shift)<div id="dqListView" style="font:14px var(--mono);margin-top:6px;min-height:34px"></div></div>
+      <div><b>deque</b> (head-pointer সরে)<div id="dqDqView" style="font:14px var(--mono);margin-top:6px;min-height:34px"></div></div>
+    </div>
+    <div class="row"><label>n = <input type="range" id="dqN" min="10" max="100000" value="1000" step="10" style="width:220px"> <b id="dqNv">1000</b></label></div>
+    <div class="log" id="dqLog"></div>
+  </div>
+
+  <div class="why">
+    <p>CPython-এর <code>deque</code> ৬৪-slot-এর block-এর doubly-linked list; দুই প্রান্তে নতুন block লাগলে তবেই allocation। তাই <code>appendleft</code> amortized O(1) এবং cache-friendly। কিন্তু random access <code>d[i]</code> মাঝের দিকে O(n) (block ধরে ধরে হাঁটতে হয়), আর slicing সমর্থিত নয় (<code>d[1:3]</code> → <code>TypeError</code>; <code>itertools.islice</code> ব্যবহার করুন)। <code>list</code> হলো dynamic array (pointer-এর contiguous array) — <code>append</code> amortized O(1), index O(1), কিন্তু front-এ O(n)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"deque সবকিছুতে list-এর চেয়ে ভালো" — ভুল। Index/slice/sort-heavy কাজে list ভালো। আর <code>maxlen</code> পূর্ণ হলে <code>append</code> <b>exception দেয় না</b>, উল্টো দিকের element নীরবে ফেলে দেয় — data loss-এর উৎস হতে পারে। <code>deque.extendleft(iterable)</code> iterable-কে <b>উল্টো ক্রমে</b> বসায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Stack বানাতে list না deque? (দুটোই O(1) push/pop; list-ই সহজ ও দ্রুত। Thread-safety লাগলে deque বা <code>LifoQueue</code>)</li>
+    <li>Sliding window maximum কীভাবে করবেন? (monotonic deque — O(n))</li>
+    <li>Thread-safety? (<a href="#qa-queue">Q8-এর আলোচনা</a>: <code>append/popleft</code> atomic, কিন্তু blocking নেই)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 Counter ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>Counter</code> — গণনা, <code>most_common</code>, arithmetic</h2>
+  <div class="say">
+    <p><code>Counter</code> হলো <code>dict</code>-এর subclass যা hashable item-কে count-এ map করে; missing key-র count <b>0</b> (KeyError নয়)। <code>most_common(k)</code> শীর্ষ k (ভেতরে <code>heapq.nlargest</code> → O(n log k)); <code>+ - &amp; |</code> operator multiset-এর মতো কাজ করে; <code>update</code> যোগ করে (replace নয়), <code>subtract</code> বিয়োগ করে (negative রাখে)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import Counter
+
+words = "the cat and the hat and the bat".split()
+c = Counter(words)
+print(c)
+print(c["the"], c["zebra"], "zebra" in c)      # missing → 0, কিন্তু key তৈরি হয় না
+print(c.most_common(2))
+print(sorted(c.elements()))                     # count অনুযায়ী পুনরাবৃত্তি
+
+# update যোগ করে, dict.update-এর মতো replace করে না
+c.update(["cat", "cat"]); print(c["cat"])
+c.subtract({"cat": 5});   print(c["cat"])       # নেগেটিভ থাকে!
+print(+c)                                        # শুধু ধনাত্মক রাখে
+print(c.total())                                 # Python 3.10+
+
+# multiset arithmetic
+a, b = Counter(x=3, y=1), Counter(x=1, y=2, z=4)
+print(a + b)     # যোগ (শুধু &gt; 0 থাকে)
+print(a - b)     # বিয়োগ, ≤ 0 বাদ
+print(a &amp; b)     # min
+print(a | b)     # max
+
+# ক্লাসিক: anagram, top-k frequent, first unique char
+print(Counter("listen") == Counter("silent"))
+def first_unique(s):
+    cnt = Counter(s)
+    return next((ch for ch in s if cnt[ch] == 1), None)
+print(first_unique("swiss"))
+print(Counter("mississippi").most_common())     # tie হলে প্রথম দেখার ক্রম (3.7+)</code></pre>
+
+  <div class="warn">
+    <p><code>most_common()</code> (argument ছাড়া) পুরো list sort করে — O(n log n)। শুধু top-k লাগলে <code>most_common(k)</code> ব্যবহার করুন। <code>c[k] -= 1</code> করে শূন্য হলে key মোছা হয় না — <code>+c</code> বা <code>del</code> লাগে। অসীম stream-এ সব key মনে রাখলে memory বাড়ে — সেখানে approximate structure (Count-Min Sketch) লাগে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>Counter</code>, <code>defaultdict(int)</code>, <code>dict.get</code> দিয়ে গণনা — তফাত? (Counter-এ <code>most_common</code>, arithmetic, <code>elements</code> আছে)</li>
+    <li>Top-K frequent elements O(n log k)-এ? (Counter + <code>heapq.nlargest</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 defaultdict + OrderedDict ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>defaultdict</code> ও <code>OrderedDict</code> — কী দেয়, আজও কেন দরকার?</h2>
+  <div class="say">
+    <p><code>defaultdict(factory)</code> missing key-তে <code>d[k]</code> করলে <code>factory()</code> চালিয়ে মান বানিয়ে dict-এ <b>বসিয়ে</b> দেয় (<code>__missing__</code> hook)। <code>OrderedDict</code>: Python 3.7+-এ সাধারণ <code>dict</code>-ও insertion order মনে রাখে — তবু <code>OrderedDict</code> দেয় (১) <b>order-sensitive equality</b>, (২) <code>move_to_end()</code>, (৩) <code>popitem(last=False)</code> — ফলে <b>LRU cache</b> বানানো সহজ।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import defaultdict, OrderedDict
+
+# --- defaultdict
+groups = defaultdict(list)
+for name, dept in [("Rafi", "eng"), ("Anika", "ops"), ("Tania", "eng")]:
+    groups[dept].append(name)
+print(dict(groups))
+
+nested = defaultdict(lambda: defaultdict(int))
+nested["2024"]["jan"] += 5
+print({k: dict(v) for k, v in nested.items()})
+
+d = defaultdict(int)
+print(d.get("x"), "x" in d)       # .get() ও 'in' key বানায় না
+_ = d["x"]                        # [] বানায়!
+print("x" in d, dict(d))
+
+# --- OrderedDict বনাম dict equality
+a = {"x": 1, "y": 2}; b = {"y": 2, "x": 1}
+print(a == b)                                         # dict: order গোনা হয় না
+print(OrderedDict(a) == OrderedDict(b))               # order গোনা হয়
+print(OrderedDict(a) == b)                            # একটা সাধারণ dict হলে order-insensitive
+
+od = OrderedDict.fromkeys("abc", 0)
+od.move_to_end("a"); print(list(od))                  # a শেষে
+od.move_to_end("c", last=False); print(list(od))      # c শুরুতে
+print(od.popitem(last=False), list(od))               # FIFO pop
+
+# --- LRU cache sketch
+class LRU:
+    def __init__(self, capacity):
+        self.cap, self.data = capacity, OrderedDict()
+    def get(self, key, default=None):
+        if key not in self.data:
+            return default
+        self.data.move_to_end(key)           # সম্প্রতি ব্যবহৃত
+        return self.data[key]
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) &gt; self.cap:
+            self.data.popitem(last=False)    # সবচেয়ে পুরনো বাদ
+
+c = LRU(2)
+c.put("a", 1); c.put("b", 2); c.get("a"); c.put("c", 3)   # b বাদ পড়বে
+print(list(c.data))</code></pre>
+
+  <div class="trap">
+    <p>সোর্স নোটে <code>OrderedDict</code> কেবল "order মনে রাখে" বলে ধরা — Python ≥ 3.7-এ সেটা <code>dict</code>ও করে, তাই এই উত্তর অসম্পূর্ণ। সঠিক উত্তর: order-sensitive <code>==</code>, <code>move_to_end</code>, <code>popitem(last=False)</code> (O(1)) — dict-এ <code>popitem()</code> শুধু LIFO। আরেকটি ফাঁদ: <code>defaultdict</code>-এ <code>d[k]</code> শুধু পড়তে গিয়েও key তৈরি হয় — membership check-এ <code>in</code> ব্যবহার করুন। Lambda factory থাকলে pickle করা যায় না।</p>
+  </div>
+
+  <div class="tip">
+    <p>Production-এ memoization লাগলে <code>functools.lru_cache</code> ব্যবহার করুন (C implementation, thread-safe) — হাতে LRU বানান interview-এর জন্য। Multi-level: <code>cachetools</code> (TTL, LFU)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Dict ordering কবে guaranteed? (CPython 3.6 implementation detail, 3.7+ language guarantee)</li>
+    <li>LRU O(1) get/put কেন hash map + doubly linked list? (OrderedDict ভেতরে সেটাই)</li>
+    <li><code>defaultdict(list)</code> বনাম <code>dict.setdefault(k, [])</code>? (setdefault প্রতিবার <code>[]</code> বানায়, defaultdict কেবল miss-এ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 namedtuple ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>namedtuple</code>, <code>typing.NamedTuple</code>, <code>dataclass</code> — কোনটা কখন?</h2>
+  <div class="say">
+    <p><code>namedtuple</code> একটি <b>tuple subclass</b> — immutable, memory ও speed tuple-এর মতো, কিন্তু field-এ নাম দিয়ে পড়া যায়। <code>typing.NamedTuple</code> একই জিনিস class syntax ও type hint সহ। <code>@dataclass</code> mutable (default), method যোগ করা সহজ, default factory, inheritance — বেশি flexible কিন্তু কিছুটা ভারী।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import namedtuple
+from typing import NamedTuple
+from dataclasses import dataclass
+import sys
+
+P1 = namedtuple("P1", ["x", "y"], defaults=[0])      # defaults ডানদিকের field-এ
+class P2(NamedTuple):
+    x: int
+    y: int = 0
+    def dist(self): return (self.x ** 2 + self.y ** 2) ** 0.5
+
+@dataclass
+class P3:
+    x: int
+    y: int = 0
+
+@dataclass(frozen=True, slots=True)
+class P4:
+    x: int
+    y: int = 0
+
+a = P1(3); b = P2(3, 4)
+print(a, b, b.dist(), b[0], b.x)
+x, y = b                                 # unpack করা যায় (tuple)
+print(b._replace(x=10), b._asdict(), P2._fields)
+print(b == (3, 4), P1(1, 2) == P2(1, 2))  # tuple হিসেবে তুলনা — ফাঁদ!
+try:
+    b.x = 5
+except AttributeError as e:
+    print("immutable:", e)
+print(P3(1, 2) == (1, 2))                 # dataclass ≠ tuple
+print({P2(1, 2): "hashable"}, hasattr(P3(1), "__dict__"))
+print("size:", sys.getsizeof(b), sys.getsizeof((3, 4)), sys.getsizeof(P4(3, 4)))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>namedtuple</code></th><th><code>NamedTuple</code></th><th><code>dataclass</code></th></tr>
+    <tr><td>Mutable?</td><td>না</td><td>না</td><td>হ্যাঁ (<code>frozen=True</code> দিলে না)</td></tr>
+    <tr><td>Tuple-এর মতো unpack/index</td><td>হ্যাঁ</td><td>হ্যাঁ</td><td>না</td></tr>
+    <tr><td>Type hints</td><td>না</td><td>হ্যাঁ</td><td>হ্যাঁ</td></tr>
+    <tr><td>Default / factory</td><td><code>defaults=</code></td><td>field default</td><td><code>default</code>, <code>default_factory</code></td></tr>
+    <tr><td>Inheritance, <code>__post_init__</code></td><td>সীমিত</td><td>সীমিত</td><td>পূর্ণ</td></tr>
+    <tr><td>Memory</td><td>tuple-এর সমান (কম)</td><td>tuple-এর সমান</td><td>বেশি; <code>slots=True</code> (3.10+) দিলে কম</td></tr>
+    <tr><td>কখন</td><td>পুরনো code / csv row / return multiple</td><td>lightweight immutable record</td><td>domain object, mutation, validation hook</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>দুটি আলাদা namedtuple type-এর মান <b>tuple হিসেবে সমান হতে পারে</b> (<code>P1(1,2) == P2(1,2)</code> → <code>True</code>) — type-safe equality প্রয়োজন হলে dataclass। আর immutability "ভেতরের mutable value"-কে immutable করে না: <code>NT([1])</code>-এর list বদলানো যায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Plain dict, tuple, namedtuple, dataclass, Pydantic — কোনটা কখন? (সীমানার বাইরে data = validation → Pydantic; ভেতরে = dataclass)</li>
+    <li><code>_make</code>, <code>_fields</code>, <code>_field_defaults</code> কী?</li>
+    <li>Dataclass internals → <a href="py-meta.html">Metaprogramming পেজ</a></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q5 ChainMap UserDict ============ -->
+<section class="qa" data-level="senior">
+  <h2><code>ChainMap</code> ও <code>UserDict</code> — layered config ও safe subclassing</h2>
+  <div class="say">
+    <p><code>ChainMap(m1, m2, ...)</code> একাধিক dict-কে <b>কপি না করে</b> একটি view হিসেবে দেখায়: lookup বাম থেকে ডানে প্রথম match; <b>write/delete শুধু প্রথম map-এ</b>। Config layering (CLI args &gt; env &gt; defaults) ও scope chain (interpreter-এর local → global → builtins-এর মতো) এর স্বাভাবিক ব্যবহার। <code>UserDict</code>/<code>UserList</code>/<code>UserString</code> wrapper class — <code>dict</code> subclass করলে যে ফাঁদ আছে তা এড়াতে।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from collections import ChainMap, UserDict
+
+defaults = {"host": "localhost", "port": 5432, "debug": False}
+env      = {"port": 6543}
+cli      = {"debug": True}
+cfg = ChainMap(cli, env, defaults)          # অগ্রাধিকার বাম থেকে
+print(cfg["host"], cfg["port"], cfg["debug"])
+cfg["host"] = "db.prod"                     # শুধু cli (প্রথম map)-এ লেখা হয়
+print(cli, defaults["host"])
+print(list(cfg), len(cfg))                  # union of keys
+
+child = cfg.new_child({"port": 1})          # নতুন scope
+print(child["port"], cfg["port"], child.parents["port"])
+
+# ---- dict subclass-এর ফাঁদ
+class LoudDict(dict):
+    def __setitem__(self, k, v):
+        print("  set", k)
+        super().__setitem__(k, v)
+
+d = LoudDict()
+d["a"] = 1                 # override চলে
+d.update(b=2)              # CPython: __setitem__ ডাকে না!
+d.setdefault("c", 3)       # এটাও না
+print(d)
+
+class LoudUD(UserDict):
+    def __setitem__(self, k, v):
+        print("  set", k)
+        super().__setitem__(k, v)
+
+u = LoudUD()
+u["a"] = 1
+u.update(b=2)              # ডাকে
+u.setdefault("c", 3)       # ডাকে
+print(u, u.data)           # আসল dict .data-তে</code></pre>
+
+  <div class="why">
+    <p><code>dict</code>-এর C implementation বেশিরভাগ method-এ (<code>update</code>, <code>setdefault</code>, <code>__init__</code>) সরাসরি internal C function ডাকে, Python-level override-কে এড়িয়ে — performance-এর জন্য। <code>UserDict</code> pure-Python, <code>MutableMapping</code> mixin ব্যবহার করে সব method <code>__setitem__</code>/<code>__getitem__</code>-এর উপর দাঁড় করায় — তাই override ধারাবাহিক। বিকল্প: <code>collections.abc.MutableMapping</code> সরাসরি subclass করা (৫টি abstract method)।</p>
+  </div>
+
+  <div class="trap">
+    <p><code>ChainMap</code>-এ <code>del cfg["port"]</code> শুধু প্রথম map থেকে মুছতে পারে — না থাকলে <code>KeyError</code>, যদিও নিচের layer-এ আছে। আর <code>ChainMap</code> underlying dict-গুলোর <b>live view</b>: পরে বদলালে দেখায়। Snapshot লাগলে <code>dict(cfg)</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>dict | dict</code> (3.9+) আর <code>ChainMap</code>-এর পার্থক্য? (merge করে নতুন dict বানায় বনাম live layered view)</li>
+    <li><code>MappingProxyType</code> কী? (read-only view)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 heapq basics ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>heapq</code> — min-heap, priority queue, top-K, max-heap trick</h2>
+  <div class="say">
+    <p><code>heapq</code> একটি <b>binary min-heap</b> সরবরাহ করে একটি সাধারণ <b>list</b>-এর উপর — আলাদা class নেই, function-গুলো list-কে in-place বদলায়। <code>heappush/heappop</code> O(log n), <code>heap[0]</code> (সবচেয়ে ছোট) O(1), <code>heapify(list)</code> O(n)। <code>nlargest/nsmallest(k, it)</code> O(n log k)। Max-heap চাইলে মান <b>negate</b> করে রাখুন (Python 3.14-এ <code>heappush_max</code> ইত্যাদি এসেছে)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import heapq
+
+h = []
+for x in [5, 1, 8, 3, 2]:
+    heapq.heappush(h, x)
+print(h)                      # heap-ordered array — sorted নয়!
+print(h[0])                   # min = O(1)
+print([heapq.heappop(h) for _ in range(len(h))])   # sorted ক্রমে বেরোয় (heap sort)
+
+data = [9, 4, 7, 1, 6, 3]
+heapq.heapify(data)           # O(n), in-place
+print(data)
+
+print(heapq.nlargest(2, [9, 4, 7, 1]), heapq.nsmallest(2, [9, 4, 7, 1]))
+print(heapq.nsmallest(2, [{"n": "a", "p": 5}, {"n": "b", "p": 1}], key=lambda d: d["p"]))
+print(list(heapq.merge([1, 4, 9], [2, 3, 10], [0, 5])))       # sorted input মেলায়, lazy
+print(heapq.heappushpop([2, 5, 9], 1), heapq.heapreplace([2, 5, 9], 7))
+
+# --- max-heap: negate করে
+mh = []
+for x in [5, 1, 8]:
+    heapq.heappush(mh, -x)
+print(-heapq.heappop(mh))     # 8
+
+# --- Priority queue: (priority, tie-breaker, item)
+import itertools
+counter = itertools.count()
+pq = []
+def add(priority, task):
+    heapq.heappush(pq, (priority, next(counter), task))   # counter FIFO tie-break এবং task তুলনা এড়ায়
+add(2, {"job": "email"}); add(1, {"job": "billing"}); add(2, {"job": "report"}); add(1, {"job": "audit"})
+while pq:
+    p, _, task = heapq.heappop(pq)
+    print(p, task)
+
+# tie-breaker ছাড়া:
+try:
+    t = []
+    heapq.heappush(t, (1, {"a": 1})); heapq.heappush(t, (1, {"b": 2}))
+except TypeError as e:
+    print("TypeError:", e)
+
+# --- Streaming top-K: সবসময় k আকারের min-heap
+def top_k_stream(stream, k):
+    h = []
+    for x in stream:
+        if len(h) &lt; k:
+            heapq.heappush(h, x)
+        elif x &gt; h[0]:
+            heapq.heapreplace(h, x)      # pop + push একসাথে
+    return sorted(h, reverse=True)
+print(top_k_stream([5, 12, 3, 99, 41, 7, 60], 3))
+
+# --- K-th largest, heap sort
+def heap_sort(it):
+    h = list(it); heapq.heapify(h)
+    return [heapq.heappop(h) for _ in range(len(h))]
+print(heap_sort([4, 2, 9, 1]))</code></pre>
+
+  <h3>কোন API কখন</h3>
+  <div class="tablewrap"><table>
+    <tr><th>দরকার</th><th>সেরা উপায়</th><th>Complexity</th></tr>
+    <tr><td>একটিমাত্র min/max</td><td><code>min(it)</code> / <code>max(it)</code></td><td>O(n)</td></tr>
+    <tr><td>Top k, k ছোট</td><td><code>heapq.nlargest(k, it)</code></td><td>O(n log k)</td></tr>
+    <tr><td>Top k, k ≈ n</td><td><code>sorted(it)[:k]</code></td><td>O(n log n)</td></tr>
+    <tr><td>বারবার "সবচেয়ে ছোট নাও + নতুন ঢোকাও"</td><td>heap</td><td>O(log n) প্রতি op</td></tr>
+    <tr><td>k-way merge (external sort)</td><td><code>heapq.merge</code></td><td>O(N log k), O(k) memory</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>(১) Heap list <b>sorted নয়</b> — শুধু <code>h[0]</code> সবচেয়ে ছোট; <code>print(h)</code> sorted ভাবা ভুল। (২) <code>heap[1]</code> দ্বিতীয় ছোট <b>নাও হতে পারে</b>। (৩) Tuple-এ priority সমান হলে পরের field তুলনা হয় — non-comparable (dict, object) হলে <code>TypeError</code>; সমাধান <b>tie-breaker counter</b> বা <code>dataclass(order=True)</code> + <code>field(compare=False)</code>। (৪) "Heap-এ arbitrary element মোছা" O(n) — সমাধান <b>lazy deletion</b> (removed flag, pop-এর সময় এড়ানো)। (৫) Thread-safe নয় — thread-এর জন্য <code>queue.PriorityQueue</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Median of a data stream? (দুটি heap: max-heap নিচের অর্ধেক, min-heap উপরের অর্ধেক)</li>
+    <li><code>heapify</code> O(n) কেন, O(n log n) নয়? (অধিকাংশ node leaf-এর কাছে, sift-down খরচ কম — সিরিজ যোগফল O(n))</li>
+    <li>Priority update (decrease-key) কীভাবে? (নতুন entry push + পুরনোটা stale চিহ্নিত)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q7 heap internals ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Heap internals — array representation, sift up/down, Dijkstra sketch</h2>
+  <div class="say">
+    <p>Binary heap আসলে <b>complete binary tree</b> যা array-তে রাখা হয়: index <code>i</code>-এর parent <code>(i-1)//2</code>, children <code>2i+1</code> ও <code>2i+2</code>। Invariant (min-heap): প্রতিটি parent ≤ তার children। <b>Push</b> = শেষে বসাও, parent-এর চেয়ে ছোট হলে উপরে swap (sift up, O(log n)); <b>Pop</b> = root নাও, শেষ element root-এ বসাও, নিচে sift down।</p>
+  </div>
+
+<pre class="mermaid">
+graph TD
+  n0["[0] 1"] --> n1["[1] 3"]
+  n0 --> n2["[2] 2"]
+  n1 --> n3["[3] 7"]
+  n1 --> n4["[4] 5"]
+  n2 --> n5["[5] 8"]
+  n2 --> n6["[6] 4"]
+</pre>
+  <p>উপরের tree-র array রূপ: <code>[1, 3, 2, 7, 5, 8, 4]</code> — index 1-এর children index 3, 4 (<code>2·1+1</code>, <code>2·1+2</code>), parent index 0।</p>
+
+  <div class="widget" id="heapw">
+    <p><b>Heap Visualizer (min-heap):</b> একটি সংখ্যা দিয়ে Push করুন বা Pop চাপুন — array ও tree দুটোতেই দেখুন কোন swap হলো।</p>
+    <div class="row">
+      <input type="number" id="hpVal" value="5" style="width:80px;padding:4px 8px">
+      <button class="primary" id="hpPush">Push</button><button id="hpPop">Pop (min)</button>
+      <button id="hpRand">Random ৭টি Push</button><button id="hpHeapify">Unsorted array → heapify</button><button id="hpReset">Reset</button>
+    </div>
+    <div class="stage"><b>Array:</b><div id="hpArr" style="display:flex;gap:4px;flex-wrap:wrap;margin:6px 0 10px;font:14px var(--mono)"></div>
+      <div id="hpTree" style="overflow-x:auto"></div></div>
+    <div class="log" id="hpLog">Push/Pop করুন…</div>
+  </div>
+
+<pre><code class="language-python" data-run>def sift_up(h, i):
+    while i &gt; 0:
+        p = (i - 1) // 2
+        if h[i] &lt; h[p]:
+            h[i], h[p] = h[p], h[i]; i = p
+        else:
+            break
+
+def sift_down(h, i):
+    n = len(h)
+    while True:
+        l, r, small = 2 * i + 1, 2 * i + 2, i
+        if l &lt; n and h[l] &lt; h[small]: small = l
+        if r &lt; n and h[r] &lt; h[small]: small = r
+        if small == i: return
+        h[i], h[small] = h[small], h[i]; i = small
+
+class MinHeap:
+    def __init__(self): self.a = []
+    def push(self, x):
+        self.a.append(x); sift_up(self.a, len(self.a) - 1)
+    def pop(self):
+        a = self.a
+        a[0], a[-1] = a[-1], a[0]
+        x = a.pop()
+        if a: sift_down(a, 0)
+        return x
+
+import heapq, random
+mh, ref = MinHeap(), []
+vals = random.Random(42).sample(range(100), 15)
+for v in vals:
+    mh.push(v); heapq.heappush(ref, v)
+print(mh.a)
+print(mh.a == ref)                       # একই আচরণ (heapq-ও এই algorithm, ছোট একটি optimization সহ)
+print([mh.pop() for _ in range(5)], sorted(vals)[:5])
+
+# heapify — নিচ থেকে sift_down, O(n)
+arr = [9, 4, 7, 1, 6, 3, 8]
+for i in range(len(arr) // 2 - 1, -1, -1):
+    sift_down(arr, i)
+print(arr)</code></pre>
+
+  <h3>Dijkstra-র sketch (priority queue-র ক্লাসিক ব্যবহার)</h3>
+<pre><code class="language-python" data-run>import heapq
+
+graph = {
+    "A": [("B", 4), ("C", 1)],
+    "B": [("D", 1)],
+    "C": [("B", 2), ("D", 5)],
+    "D": [],
+}
+
+def dijkstra(src):
+    dist = {n: float("inf") for n in graph}
+    dist[src] = 0
+    pq = [(0, src)]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d &gt; dist[u]:            # stale entry — lazy deletion
+            continue
+        for v, w in graph[u]:
+            nd = d + w
+            if nd &lt; dist[v]:
+                dist[v] = nd
+                heapq.heappush(pq, (nd, v))      # decrease-key নেই — নতুন entry push
+    return dist
+
+print(dijkstra("A"))     # {'A': 0, 'B': 3, 'C': 1, 'D': 4}</code></pre>
+
+  <div class="why">
+    <p>Python-এর <code>heappop</code> ছোট একটি ভিন্ন কৌশল নেয়: শেষ element root-এ বসিয়ে নিচে sift না করে আগে <b>leaf পর্যন্ত ছোট child ধরে নামিয়ে</b> তারপর উপরে sift করে — গড়ে কম comparison (Knuth-এর পরামর্শ)। ফলে আমাদের সহজ version-এর array-র ভেতরের ক্রম মাঝেমধ্যে <code>heapq</code>-এর সাথে ভিন্ন হতে পারে; heap-valid দুটোই। <code>heapq</code> C-তে লেখা, তাই নিজের Python heap-এর চেয়ে অনেক দ্রুত।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Decrease-key নেই — Dijkstra-য় কীভাবে সামলান? (lazy deletion, বা indexed heap)</li>
+    <li>Heap vs balanced BST vs sorted list — কখন কোনটা? (min/max-only → heap; range query/order statistics → BST/<code>sortedcontainers</code>)</li>
+    <li>Priority queue-র complexity কেন O(log n)? (tree height = ⌊log₂ n⌋)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 queue ============ -->
+<section class="qa" id="qa-queue" data-level="senior" data-hot>
+  <h2><code>queue</code> module — Queue / LifoQueue / PriorityQueue, producer–consumer, <code>task_done/join</code></h2>
+  <div class="say">
+    <p><code>queue</code> module <b>thread-safe</b>, <b>blocking</b> queue দেয়: <code>Queue</code> (FIFO), <code>LifoQueue</code> (stack), <code>PriorityQueue</code> (heap-ভিত্তিক, ছোট আগে), এবং <code>SimpleQueue</code> (unbounded, হালকা)। <code>put()</code> bounded queue পূর্ণ হলে অপেক্ষা করে (<b>backpressure</b>), <code>get()</code> খালি হলে অপেক্ষা করে। <code>task_done()</code> + <code>join()</code> দিয়ে জানা যায় সব কাজ প্রক্রিয়াজাত হয়েছে কি না। ভেতরে mutex + condition variable।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Class</th><th>Order</th><th>বিশেষত্ব</th></tr>
+    <tr><td><code>Queue(maxsize=0)</code></td><td>FIFO</td><td><code>maxsize&gt;0</code> হলে bounded; <code>task_done/join</code></td></tr>
+    <tr><td><code>LifoQueue</code></td><td>LIFO</td><td>thread-safe stack</td></tr>
+    <tr><td><code>PriorityQueue</code></td><td>ছোট priority আগে</td><td>(priority, counter, item) tuple দিন</td></tr>
+    <tr><td><code>SimpleQueue</code></td><td>FIFO</td><td>unbounded, <code>task_done</code> নেই, reentrant (signal handler/<code>__del__</code>-এ নিরাপদ)</td></tr>
+    <tr><td><code>asyncio.Queue</code></td><td>FIFO</td><td>coroutine-এর জন্য; <b>thread-safe নয়</b></td></tr>
+    <tr><td><code>multiprocessing.Queue</code></td><td>FIFO</td><td>process-এর মধ্যে (pickle, pipe)</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import queue
+
+q = queue.Queue(maxsize=2)
+q.put("a"); q.put("b")
+print(q.qsize(), q.full(), q.empty())
+try:
+    q.put("c", block=False)               # বা put_nowait / timeout=
+except queue.Full:
+    print("Full — backpressure")
+print(q.get(), q.get())
+try:
+    q.get_nowait()
+except queue.Empty:
+    print("Empty")
+
+lq = queue.LifoQueue()
+for x in (1, 2, 3): lq.put(x)
+print([lq.get() for _ in range(3)])
+
+pq = queue.PriorityQueue()
+for item in [(3, "low"), (1, "urgent"), (2, "normal")]:
+    pq.put(item)
+print([pq.get() for _ in range(3)])
+
+# task_done / join (একই thread-এ দেখানো হচ্ছে; বাস্তবে worker thread করবে)
+jq = queue.Queue()
+for i in range(3): jq.put(i)
+while not jq.empty():
+    jq.get(); jq.task_done()
+jq.join()                                  # unfinished == 0 বলে ফেরত এল
+print("all tasks done")</code></pre>
+
+  <h3>Producer–consumer (threads) — স্ট্যান্ডার্ড pattern</h3>
+  <p>Browser sandbox-এ OS thread চালানো যায় না, তাই এটি static কোড — নিজের মেশিনে চালান:</p>
+<pre><code class="language-python">import queue, threading, time
+
+q = queue.Queue(maxsize=10)          # bounded → producer দ্রুত হলে block করে (memory বাঁচে)
+SENTINEL = object()
+
+def producer():
+    for i in range(5):
+        q.put(i)
+    q.put(SENTINEL)
+
+def consumer():
+    while True:
+        item = q.get()
+        try:
+            if item is SENTINEL:
+                return
+            print("processing", item)
+        finally:
+            q.task_done()            # get-এর প্রতিটির জন্য ঠিক একবার
+
+threads = [threading.Thread(target=producer), threading.Thread(target=consumer)]
+for t in threads: t.start()
+q.join()                             # সব item-এর task_done না আসা পর্যন্ত অপেক্ষা
+for t in threads: t.join()
+
+# Python 3.13+: q.shutdown() — consumer-দের পরিষ্কারভাবে থামানো (queue.ShutDown exception)</code></pre>
+
+  <h3>asyncio.Queue (coroutine producer–consumer) — runnable</h3>
+<pre><code class="language-python" data-run>import asyncio
+
+async def producer(q, n):
+    for i in range(n):
+        await q.put(i)                  # bounded হলে এখানে suspend
+    await q.put(None)
+
+async def consumer(q, name, out):
+    while True:
+        item = await q.get()
+        if item is None:
+            await q.put(None)           # অন্য consumer-কেও থামাও
+            q.task_done()
+            return
+        out.append((name, item * item))
+        q.task_done()
+
+async def main():
+    q, out = asyncio.Queue(maxsize=2), []
+    await asyncio.gather(producer(q, 6), consumer(q, "c1", out), consumer(q, "c2", out))
+    print(sorted(x for _, x in out))
+
+await main()   # নিজের মেশিনে: asyncio.run(main())</code></pre>
+
+  <div class="trap">
+    <p><code>qsize()</code>, <code>empty()</code>, <code>full()</code> multithreaded code-এ <b>নির্ভরযোগ্য নয়</b> (check-then-act race) — শুধু hint। সঠিক উপায়: <code>get(timeout=...)</code>/<code>get_nowait()</code> + exception। <code>task_done()</code> কম ডাকলে <code>join()</code> চিরকাল আটকে থাকে; বেশি ডাকলে <code>ValueError</code>। আর <code>asyncio.Queue</code> কে thread থেকে <code>put</code> করা অনিরাপদ — <code>loop.call_soon_threadsafe</code> ব্যবহার করুন।</p>
+  </div>
+
+  <h3><code>queue.Queue</code> বনাম <code>collections.deque</code> — thread-safety-র সূক্ষ্মতা</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>queue.Queue</code></th><th><code>collections.deque</code></th></tr>
+    <tr><td>Thread-safety</td><td>পূর্ণ (lock-based)</td><td><code>append/appendleft/pop/popleft</code> atomic (documented); compound operation (<code>if q: q.popleft()</code>) নয়</td></tr>
+    <tr><td>Blocking <code>get</code></td><td>হ্যাঁ</td><td>না — খালি হলে <code>IndexError</code>, নিজে polling/lock লাগবে</td></tr>
+    <tr><td>Bounded + backpressure</td><td><code>maxsize</code> + block</td><td><code>maxlen</code> শুধু পুরনো ফেলে (block করে না)</td></tr>
+    <tr><td><code>task_done/join</code></td><td>আছে</td><td>নেই</td></tr>
+    <tr><td>Speed</td><td>ধীর (lock + condition)</td><td>খুব দ্রুত</td></tr>
+    <tr><td>কখন</td><td>worker pool, thread coordination</td><td>single-thread algorithm (BFS, window), বা lock-ছাড়া দ্রুত hand-off যেখানে blocking দরকার নেই</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p>GIL থাকায় <code>deque.append</code> atomic ধরা হয়; Python 3.13+ free-threaded build-এও <code>deque</code> ভেতরে per-object critical section দিয়ে safe। তবু "thread-safe data structure" মানে "আপনার পুরো অ্যালগরিদম thread-safe" নয় — compound logic-এ lock বা <code>Queue</code> লাগে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Worker pool-এ graceful shutdown? (sentinel / <code>shutdown()</code> 3.13+ / daemon threads-এর সীমা)</li>
+    <li>Unbounded queue-র production ঝুঁকি? (producer দ্রুত হলে memory বাড়ে — OOM; bounded + backpressure বা Celery/Kafka)</li>
+    <li>Process-এর জন্য? (<code>multiprocessing.Queue</code>, <code>concurrent.futures</code>) → <a href="py-concurrency.html">Concurrency পেজ</a></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 array ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>array</code> module — typed array, list-এর সাথে memory তুলনা, NumPy-র সাথে সম্পর্ক</h2>
+  <div class="say">
+    <p><code>array.array(typecode, iterable)</code> একই type-এর (যেমন <code>'i'</code> signed int, <code>'d'</code> double, <code>'b'</code> byte) মান <b>contiguous raw bytes</b>-এ রাখে। List-এর মতো প্রতিটি element আলাদা Python object (পয়েন্টার + ~28 byte int object) নয় — তাই লাখো সংখ্যায় memory কয়েক গুণ কম। Python object-এ box/unbox খরচ আছে (index করলে নতুন int object তৈরি হয়)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import array, sys
+
+nums = list(range(100_000))
+arr = array.array("i", nums)               # 'i' = C int (সাধারণত 4 byte)
+print(arr.itemsize, arr.typecode, len(arr))
+
+list_cost = sys.getsizeof(nums) + sum(sys.getsizeof(x) for x in nums)   # list + প্রতিটি int object
+print("list ≈", list_cost, "bytes | array =", sys.getsizeof(arr), "bytes")
+print(f"অনুপাত ≈ {list_cost / sys.getsizeof(arr):.1f}x")
+
+arr.append(7); arr.extend([8, 9]); print(arr[-3:], arr.tolist()[-3:])
+try:
+    arr.append(1.5)                         # type enforce হয়
+except TypeError as e:
+    print("TypeError:", e)
+try:
+    array.array("b", [200])                 # range overflow
+except OverflowError as e:
+    print("OverflowError:", e)
+
+b = arr.tobytes(); print(len(b))            # raw bytes — file/network-এ লেখা সহজ
+back = array.array("i"); back.frombytes(b); print(back == arr)
+
+# memoryview — copy ছাড়া slice
+mv = memoryview(arr)[:5]
+print(mv.tolist(), mv.nbytes)</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th><code>list</code></th><th><code>array.array</code></th><th>NumPy <code>ndarray</code></th></tr>
+    <tr><td>Element type</td><td>mixed</td><td>একই C type</td><td>একই dtype</td></tr>
+    <tr><td>Memory</td><td>বেশি (pointer + objects)</td><td>কম (packed)</td><td>কম (packed)</td></tr>
+    <tr><td>Vectorized math</td><td>না</td><td>না (loop লাগে)</td><td><b>হ্যাঁ</b> (C loop / SIMD)</td></tr>
+    <tr><td>Multi-dimensional, broadcasting</td><td>না</td><td>না</td><td>হ্যাঁ</td></tr>
+    <tr><td>Dependency</td><td>built-in</td><td>stdlib</td><td>third-party</td></tr>
+    <tr><td>কখন</td><td>সাধারণ কাজ</td><td>শুধু stdlib, প্রচুর সংখ্যা সংরক্ষণ/IO</td><td>numeric computing</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"<code>array</code> দ্রুততর computation দেয়" — না। <code>sum(arr)</code> বা loop Python-level-এ চলে এবং প্রতিবার int object তৈরি করে — লাভ <b>memory</b>-এ, গতিতে নয়। গতি চাইলে NumPy। আর <code>itemsize</code> platform-নির্ভর (<code>'l'</code> Windows-এ ৪, Linux-এ ৮ byte) — portable বাইনারি format-এ সাবধান; fixed-width চাইলে <code>'i'</code>/<code>'q'</code> যাচাই করুন বা <code>struct</code>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>bytes</code>/<code>bytearray</code>/<code>memoryview</code> কখন? (বাইনারি data; zero-copy slicing)</li>
+    <li>লাখো float-এর list memory কমানোর উপায়? (array('d'), NumPy, generator, chunking) → <a href="py-profiling.html">Profiling পেজ</a></li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 bisect, lru_cache ============ -->
+<section class="qa" data-level="mid">
+  <h2><code>bisect</code> ও <code>functools.lru_cache</code> — sorted list ও memoization (data-structure হিসেবে)</h2>
+  <div class="say">
+    <p><code>bisect</code> sorted list-এ <b>binary search</b> (O(log n)) দেয়: <code>bisect_left/right</code> insertion index, <code>insort</code> ঢুকিয়ে sorted রাখে (খুঁজতে O(log n) কিন্তু list-এ insert O(n)!)। <code>lru_cache</code> function result-কে <b>hash map + doubly linked list</b>-এ cache করে (O(1) hit) — memoization-কে "data structure" হিসেবে ভাবা যায়: argument হলো key।</p>
+  </div>
+
+<pre><code class="language-python" data-run>import bisect
+from functools import lru_cache, cache
+
+a = [10, 20, 20, 30, 50]
+print(bisect.bisect_left(a, 20), bisect.bisect_right(a, 20))   # 1, 3
+bisect.insort(a, 25); print(a)
+
+def grade(score, cuts=(60, 70, 80, 90), letters="FDCBA"):     # range-lookup table
+    return letters[bisect.bisect(cuts, score)]
+print([grade(s) for s in (55, 60, 79, 95)])
+
+# key= (3.10+)
+people = [("Anika", 22), ("Rafi", 30), ("Tania", 41)]
+print(bisect.bisect_left(people, 30, key=lambda p: p[1]))
+
+# --- lru_cache
+@lru_cache(maxsize=128)
+def fib(n):
+    return n if n &lt; 2 else fib(n - 1) + fib(n - 2)
+
+print(fib(80))
+print(fib.cache_info())
+fib.cache_clear()
+
+@cache                         # 3.9+: unbounded, maxsize=None-এর শর্টকাট
+def square(n): return n * n
+print(square(9), square.cache_info().hits)
+
+# unhashable argument
+try:
+    @lru_cache
+    def total(xs): return sum(xs)
+    total([1, 2, 3])
+except TypeError as e:
+    print("TypeError:", e)</code></pre>
+
+  <div class="trap">
+    <p><code>insort</code> O(n) (shifting) — লাখো insert-এ ধীর; সমাধান <code>sortedcontainers.SortedList</code> বা heap। <code>lru_cache</code>-এর argument hashable হতে হবে; <code>self</code> method-এ ব্যবহারে instance cache-এ আটকে থাকে (memory leak) — <code>cached_property</code> বা instance-এর বাইরে cache। <code>@cache</code> unbounded — long-running service-এ memory বাড়ে। বিস্তারিত: <a href="py-profiling.html">Profiling ও Optimization</a>।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>bisect</code> দিয়ে "কতজন ≥ x" count? (<code>len(a) - bisect_left(a, x)</code>)</li>
+    <li><code>lru_cache</code> thread-safe? (হ্যাঁ, কিন্তু function দুইবার compute হতে পারে — concurrent miss-এ)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 Big-O table ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Big-O তুলনা সারণি ও structure বাছাইয়ের senior যুক্তি</h2>
+  <div class="say">
+    <p>Complexity মুখস্থ নয়, <b>কাজের pattern থেকে structure বাছুন</b>: কী বারবার করছি (push/pop/lookup/range)? কোন প্রান্তে? thread লাগবে? memory কতটা? নিচের table interview-এর আগে একবার মিলিয়ে দেখুন।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Structure</th><th>Index / lookup</th><th>Insert / append</th><th>Delete / pop</th><th>মন্তব্য</th></tr>
+    <tr><td><code>list</code></td><td>O(1) / <code>x in</code> O(n)</td><td>append O(1) amort.; insert(0) O(n)</td><td>pop() O(1); pop(0), remove O(n)</td><td>dynamic array</td></tr>
+    <tr><td><code>deque</code></td><td>মাঝে O(n), প্রান্তে O(1)</td><td>দুই প্রান্তে O(1)</td><td>দুই প্রান্তে O(1)</td><td>slice নেই; <code>maxlen</code></td></tr>
+    <tr><td><code>dict</code> / <code>set</code></td><td>O(1) avg (worst O(n))</td><td>O(1) avg</td><td>O(1) avg</td><td>hash collision-এ degrade; key hashable</td></tr>
+    <tr><td><code>OrderedDict</code></td><td>O(1)</td><td>O(1)</td><td>O(1); <code>move_to_end</code> O(1)</td><td>LRU-র ভিত্তি</td></tr>
+    <tr><td><code>Counter</code></td><td>O(1)</td><td>O(1)</td><td>—</td><td><code>most_common(k)</code> O(n log k)</td></tr>
+    <tr><td>heap (<code>heapq</code>)</td><td>min = O(1)</td><td>push O(log n)</td><td>pop O(log n)</td><td>heapify O(n); search O(n)</td></tr>
+    <tr><td><code>bisect</code> on list</td><td>search O(log n)</td><td>insort O(n)</td><td>O(n)</td><td>sorted রাখতে হবে</td></tr>
+    <tr><td><code>queue.Queue</code></td><td>—</td><td>put O(1) + lock</td><td>get O(1) + lock</td><td>thread-safe, blocking</td></tr>
+    <tr><td><code>array.array</code></td><td>O(1)</td><td>append O(1) amort.</td><td>O(n) মাঝে</td><td>packed, typed</td></tr>
+    <tr><td><code>sorted(it)</code></td><td>—</td><td>—</td><td>—</td><td>O(n log n), Timsort stable; sorted-প্রায় ইনপুটে O(n)</td></tr>
+  </table></div>
+
+<pre><code class="language-python" data-run>import timeit, collections
+
+N = 20_000
+def list_queue():
+    q = list(range(N))
+    while q: q.pop(0)
+def deque_queue():
+    q = collections.deque(range(N))
+    while q: q.popleft()
+big_list = list(range(N)); big_set = set(big_list)
+print("list.pop(0) :", round(timeit.timeit(list_queue, number=3), 3), "s")
+print("deque.popleft:", round(timeit.timeit(deque_queue, number=3), 3), "s")
+print("x in list   :", round(timeit.timeit(lambda: N - 1 in big_list, number=2000), 4), "s")
+print("x in set    :", round(timeit.timeit(lambda: N - 1 in big_set, number=2000), 4), "s")</code></pre>
+
+  <div class="tip">
+    <p><b>Senior উত্তর কাঠামো:</b> "প্রথমে access pattern বলি, তারপর complexity, তারপর constant factor ও memory, শেষে concurrency। উদাহরণ: task scheduler → heapq + tie-breaker; thread-এ হলে <code>PriorityQueue</code>; scale হলে Redis sorted set/Celery — কারণ in-process heap process restart-এ হারায়।"</p>
+  </div>
+
+  <div class="trap">
+    <p>"dict lookup সবসময় O(1)" — গড়ে। Adversarial key (hash flooding) বা খারাপ <code>__hash__</code>-এ O(n)। Python <code>str</code> hash randomization (PYTHONHASHSEED) এই আক্রমণ ঠেকায়। আর "list-এ <code>in</code>" O(n) — বারবার membership check হলে <code>set</code> বানিয়ে নিন (build-cost O(n) একবার)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Set-এর element order কেন নেই? Dict-এর কেন আছে? (set-এ ordered compact table নেই)</li>
+    <li>Amortized O(1) <code>append</code> মানে? (resize মাঝেমধ্যে O(n), গড়ে O(1) — over-allocation)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 dataclass/typing summary + when pick ============ -->
+<section class="qa" data-level="senior">
+  <h2>Record-ধরনের structure বাছাই: <code>tuple</code> / <code>namedtuple</code> / <code>NamedTuple</code> / <code>dataclass</code> / <code>TypedDict</code> / <code>dict</code> (+ UserDict, ABC)</h2>
+  <div class="say">
+    <p>"Data গুছিয়ে রাখার" জন্য stdlib-এ অনেক option — পার্থক্য <b>mutability, memory, validation, type-check, API</b>-তে। সাধারণ নিয়ম: নিজের code-এর ভেতরে domain object → <code>dataclass</code>; ছোট immutable return value → <code>NamedTuple</code>; JSON-এর মতো dict যার shape type checker জানবে → <code>TypedDict</code>; সীমানা (API/DB/user input) পেরোনো data → validation library (Pydantic)।</p>
+  </div>
+
+<pre><code class="language-python" data-run>from typing import TypedDict, NamedTuple
+from dataclasses import dataclass, field, asdict, replace
+import json
+
+class UserTD(TypedDict):          # runtime-এ আসলে সাধারণ dict; শুধু static checker জানে
+    id: int
+    name: str
+
+u: UserTD = {"id": 1, "name": "Rafi"}
+print(type(u), u)
+
+class Pair(NamedTuple):
+    lo: int
+    hi: int
+
+def minmax(xs):                    # multiple return, নামসহ
+    return Pair(min(xs), max(xs))
+lo, hi = minmax([3, 1, 9]); print(lo, hi, minmax([3, 1, 9]))
+
+@dataclass(order=True)
+class Task:
+    priority: int
+    name: str = field(compare=False)           # heap-এ তুলনায় বাদ — tie-break সমস্যা এড়ায়
+    tags: list = field(default_factory=list, compare=False)
+
+import heapq
+h = []
+for t in (Task(2, "b"), Task(1, "a"), Task(2, "c")):
+    heapq.heappush(h, t)
+print([heapq.heappop(h).name for _ in range(3)])
+
+t = Task(1, "x")
+print(asdict(t), replace(t, priority=9), json.dumps(asdict(t)))</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>Use case</th><th>পছন্দ</th><th>কারণ</th></tr>
+    <tr><td>দুটি মান return</td><td><code>tuple</code> / <code>NamedTuple</code></td><td>lightweight, unpack</td></tr>
+    <tr><td>Domain object, behavior</td><td><code>dataclass</code></td><td>method, default, hooks</td></tr>
+    <tr><td>লাখো ছোট record, memory-সংবেদনশীল</td><td><code>dataclass(slots=True)</code> / <code>NamedTuple</code></td><td>per-instance <code>__dict__</code> নেই</td></tr>
+    <tr><td>JSON payload typing</td><td><code>TypedDict</code></td><td>dict-ই থাকে, static check মেলে</td></tr>
+    <tr><td>External input validation</td><td>Pydantic / attrs-validators</td><td>coercion + error report</td></tr>
+    <tr><td>Custom mapping behavior</td><td><code>UserDict</code> / <code>MutableMapping</code></td><td>consistent override</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><code>TypedDict</code> runtime-এ কিছুই enforce করে না — <code>u["id"] = "x"</code> চলে; mypy/pyright ধরে। এছাড়া mutable default (<code>tags: list = []</code>) dataclass-এ <code>ValueError</code> দেয় — <code>default_factory</code> লাগে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Immutable ও hashable record? (<code>frozen=True</code> dataclass; NamedTuple)</li>
+    <li><code>@dataclass</code> আর <code>attrs</code>/<code>Pydantic</code>-এর পার্থক্য?</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) BFS-এর queue হিসেবে <code>list</code> ও <code>pop(0)</code> ব্যবহার করলে n node-এর graph-এ সবচেয়ে বড় সমস্যা কী?</p>
+  <ul>
+    <li>Memory leak</li>
+    <li data-correct>প্রতি <code>pop(0)</code> O(n) — মোট O(n²) পর্যন্ত গিয়ে ধীর; <code>deque.popleft()</code> O(1)</li>
+    <li>Thread-unsafe</li>
+    <li>Order ভাঙে</li>
+  </ul>
+  <div class="explain">list-এর front থেকে সরালে বাকি সব element shift হয়। deque দুই প্রান্তে O(1)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) <code>heapq.heappush(h, (1, {"a": 1})); heapq.heappush(h, (1, {"b": 2}))</code> কেন <code>TypeError</code> দেয়?</p>
+  <ul>
+    <li>heapq dict সমর্থন করে না</li>
+    <li data-correct>priority সমান হওয়ায় tuple-এর পরের উপাদান (dict) তুলনা হয়, যা <code>&lt;</code> সমর্থন করে না</li>
+    <li>Tuple immutable</li>
+    <li>Heap খালি ছিল</li>
+  </ul>
+  <div class="explain">Tuple lexicographic তুলনা। সমাধান: <code>(priority, next(counter), item)</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) Python-এ max-heap দরকার (3.14-এর আগে)। সবচেয়ে প্রচলিত উপায়?</p>
+  <ul>
+    <li><code>heapq.heapify(h, reverse=True)</code></li>
+    <li data-correct>মান negate করে (<code>-x</code>) রাখা ও তোলার সময় আবার negate করা (বা wrapper class)</li>
+    <li><code>heapq.maxheap()</code></li>
+    <li>list-কে <code>sorted()</code> রাখা</li>
+  </ul>
+  <div class="explain">heapq শুধু min-heap। 3.14-এ <code>heappush_max</code> ইত্যাদি এসেছে; তার আগে negation।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) <code>class LoudDict(dict)</code>-এ <code>__setitem__</code> override করেছেন; <code>d.update(a=1)</code> করলে কী ঘটে (CPython)?</p>
+  <ul>
+    <li>override ডাকে</li>
+    <li data-correct>override ডাকে না — dict-এর C <code>update</code> সরাসরি মান বসায়; <code>UserDict</code> ব্যবহার করুন</li>
+    <li><code>TypeError</code></li>
+    <li>শুধু Python 3.12-এ ডাকে না</li>
+  </ul>
+  <div class="explain">Built-in dict-এর অনেক method Python-level override এড়িয়ে যায়। UserDict/MutableMapping নিরাপদ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Multi-threaded worker pool-এ job আদান-প্রদানের জন্য কোনটা সঠিক পছন্দ, এবং কেন?</p>
+  <ul>
+    <li><code>list</code> + <code>pop(0)</code>, কারণ সহজ</li>
+    <li><code>deque</code> + <code>while not q: pass</code> (busy wait)</li>
+    <li data-correct><code>queue.Queue(maxsize=N)</code> — blocking get, backpressure, <code>task_done/join</code></li>
+    <li><code>asyncio.Queue</code>, কারণ দ্রুত</li>
+  </ul>
+  <div class="explain"><code>asyncio.Queue</code> thread-safe নয়। deque-এ blocking নেই। Queue বাকি সব সামলায়।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) <code>OrderedDict</code> Python 3.7+-এ এখনও কখন দরকার?</p>
+  <ul>
+    <li>কখনোই না</li>
+    <li data-correct>order-sensitive equality অথবা O(1) <code>move_to_end</code>/<code>popitem(last=False)</code> লাগলে (যেমন LRU)</li>
+    <li>শুধু insertion order রাখতে</li>
+    <li>JSON dump-এর জন্য</li>
+  </ul>
+  <div class="explain">সাধারণ dict-ও insertion order রাখে (3.7+), কিন্তু ওই দুটি সুবিধা দেয় না।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f"><code>deque</code> কেন list-এর চেয়ে দ্রুত front-এ?</div><div class="b">Block-linked structure; দুই প্রান্তে O(1)। list-এ front op O(n) (shift)।</div></div>
+  <div class="fcard"><div class="f"><code>heapq</code> কী ধরনের heap?</div><div class="b">Min-heap, list-এর উপর। push/pop O(log n), heapify O(n), <code>h[0]</code> min।</div></div>
+  <div class="fcard"><div class="f">Heap-এ tie-breaker কেন?</div><div class="b">Priority সমান হলে item তুলনা হয়; non-comparable হলে TypeError। <code>(prio, counter, item)</code>।</div></div>
+  <div class="fcard"><div class="f"><code>Counter.most_common(k)</code> complexity?</div><div class="b">O(n log k) — ভেতরে <code>heapq.nlargest</code>; আর্গুমেন্ট ছাড়া পুরো sort।</div></div>
+  <div class="fcard"><div class="f"><code>queue.Queue</code> বনাম <code>deque</code>?</div><div class="b">Queue: blocking, bounded, task_done/join, locks। deque: atomic append/pop কিন্তু blocking নেই, দ্রুত।</div></div>
+  <div class="fcard"><div class="f"><code>defaultdict</code>-এ <code>d[k]</code> পড়লে কী হয়?</div><div class="b">Missing হলে factory চালিয়ে key তৈরি করে বসায়। <code>.get</code>/<code>in</code> করে না।</div></div>
+  <div class="fcard"><div class="f"><code>array.array</code> কখন?</div><div class="b">লাখো একই-type সংখ্যা, memory সাশ্রয়। গতির জন্য নয় — NumPy।</div></div>
+  <div class="fcard"><div class="f"><code>ChainMap</code> কোথায় লেখে?</div><div class="b">শুধু প্রথম map-এ; lookup বাম→ডান। কপি করে না (live view)।</div></div>
+  <div class="fcard"><div class="f">Heap-এর index সূত্র?</div><div class="b">parent <code>(i-1)//2</code>, children <code>2i+1</code>, <code>2i+2</code>।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Queue/BFS → <code>deque</code> (O(1) দুই প্রান্ত); <code>maxlen</code> = sliding window, নীরবে ফেলে; মাঝে index O(n)।</li>
+  <li><code>Counter</code>: missing=0, <code>most_common(k)</code>, <code>+ - &amp; |</code>, <code>update</code> যোগ করে।</li>
+  <li><code>defaultdict</code> read-ও key বানায়; <code>OrderedDict</code> = order-equality + <code>move_to_end</code> → LRU।</li>
+  <li><code>namedtuple/NamedTuple</code> immutable tuple; <code>dataclass</code> mutable, flexible; <code>TypedDict</code> শুধু static।</li>
+  <li><code>heapq</code>: min-heap, tie-breaker counter, max-heap = negate (3.14: <code>*_max</code>), top-K = size-k heap, lazy deletion।</li>
+  <li><code>queue.Queue</code> thread-safe+blocking; <code>task_done</code> প্রতি <code>get</code>-এ একবার; <code>qsize/empty</code> race-prone; <code>asyncio.Queue</code> thread-safe নয়।</li>
+  <li><code>dict</code> subclass-এ override ভরসা নয় → <code>UserDict</code>/<code>MutableMapping</code>।</li>
+  <li><code>array</code> memory বাঁচায়, গতি নয়; numeric কাজে NumPy।</li>
+  <li><code>bisect</code> search O(log n) কিন্তু <code>insort</code> O(n); <code>lru_cache</code>-এ hashable arg, method-এ leak-ঝুঁকি।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- deque vs list ---------- */
+  var base=[1,2,3,4,5,6,7,8], L, D, head, lm, dm;
+  var lv=document.getElementById("dqListView"), dv=document.getElementById("dqDqView");
+  var lme=document.getElementById("dqListMoves"), dme=document.getElementById("dqDqMoves");
+  var nIn=document.getElementById("dqN"), nV=document.getElementById("dqNv"), lg=document.getElementById("dqLog");
+  function box(v,c){return '<span class="pill '+(c||"")+'" style="margin-right:3px">'+v+'</span>';}
+  function reset(){L=base.slice();D=base.slice();head=0;lm=0;dm=0;draw();}
+  function draw(){
+    lv.innerHTML=L.map(function(v){return box(v,"b");}).join("")||"(খালি)";
+    dv.innerHTML=D.map(function(v,i){return box(i<head?"·":v,i<head?"":"g");}).join("")+'<div style="font-size:12px;color:var(--ink-3)">head → index '+head+'</div>';
+    lme.textContent="list moves: "+lm; dme.textContent="deque moves: "+dm;
+  }
+  document.getElementById("dqPop").onclick=function(){
+    if(!L.length){return;}
+    lm+=L.length-1; L.shift();     // বাকি সবাই এক ঘর সরল
+    head++;                        // deque: শুধু pointer
+    draw();
+  };
+  document.getElementById("dqReset").onclick=reset;
+  function race(){
+    var n=+nIn.value; nV.textContent=n;
+    var lmv=n*(n-1)/2;
+    lg.textContent="n = "+n+" টি element সব pop(0)/popleft করলে:\n  list  → "+lmv.toLocaleString()+" element-shift (O(n²))\n  deque → "+n.toLocaleString()+" pointer-move (O(n))\n  অনুপাত ≈ "+Math.round(lmv/n).toLocaleString()+"x";
+  }
+  nIn.oninput=race; reset(); race();
+
+  /* ---------- heap visualizer ---------- */
+  var H=[], arrEl=document.getElementById("hpArr"), treeEl=document.getElementById("hpTree"), hlog=document.getElementById("hpLog");
+  var hlight=[];
+  function drawHeap(){
+    arrEl.innerHTML=H.length?H.map(function(v,i){return '<span class="pill '+(hlight.indexOf(i)>=0?"y":"b")+'" title="index '+i+'">['+i+'] '+v+'</span>';}).join(""):'<span style="color:var(--ink-3)">খালি</span>';
+    if(!H.length){treeEl.innerHTML="";return;}
+    var levels=Math.floor(Math.log2(H.length))+1, W=Math.max(520,Math.pow(2,levels-1)*52), Ht=levels*58+16;
+    var pos=H.map(function(_,i){var lv=Math.floor(Math.log2(i+1)),idx=i+1-Math.pow(2,lv),cnt=Math.pow(2,lv);return {x:(idx+0.5)*W/cnt,y:28+lv*58};});
+    var s='<svg width="'+W+'" height="'+Ht+'" viewBox="0 0 '+W+' '+Ht+'" role="img" aria-label="heap tree">';
+    H.forEach(function(_,i){if(i>0){var p=Math.floor((i-1)/2);s+='<line x1="'+pos[p].x+'" y1="'+pos[p].y+'" x2="'+pos[i].x+'" y2="'+pos[i].y+'" stroke="var(--line)" stroke-width="2"/>';}});
+    H.forEach(function(v,i){var hl=hlight.indexOf(i)>=0;s+='<circle cx="'+pos[i].x+'" cy="'+pos[i].y+'" r="19" fill="'+(hl?"var(--accent-soft)":"var(--surface-2)")+'" stroke="var(--accent)" stroke-width="'+(hl?3:1.5)+'"/><text x="'+pos[i].x+'" y="'+(pos[i].y+5)+'" text-anchor="middle" font-size="14" fill="currentColor">'+v+'</text>';});
+    treeEl.innerHTML=s+"</svg>";
+  }
+  function push(v,steps){
+    H.push(v);var i=H.length-1;steps.push("append "+v+" → index "+i);
+    while(i>0){var p=(i-1)>>1;if(H[i]<H[p]){steps.push("sift up: "+H[i]+" < parent "+H[p]+" → swap(["+i+"],["+p+"])");var t=H[i];H[i]=H[p];H[p]=t;i=p;}else{steps.push("parent "+H[p]+" ≤ "+H[i]+" → থামো");break;}}
+    return i;
+  }
+  function siftDown(i,steps){
+    var n=H.length;
+    while(true){var l=2*i+1,r=2*i+2,s=i;if(l<n&&H[l]<H[s])s=l;if(r<n&&H[r]<H[s])s=r;
+      if(s===i){steps.push("["+i+"]="+H[i]+" দুই child-এর চেয়ে ছোট/সমান → থামো");return i;}
+      steps.push("sift down: swap(["+i+"]="+H[i]+", ["+s+"]="+H[s]+")");var t=H[i];H[i]=H[s];H[s]=t;i=s;}
+  }
+  document.getElementById("hpPush").onclick=function(){
+    var v=parseInt(document.getElementById("hpVal").value,10); if(isNaN(v))return;
+    if(H.length>=31){hlog.textContent="সর্বোচ্চ ৩১টি (visual সীমা)";return;}
+    var st=[];var i=push(v,st);hlight=[i];hlog.textContent="Push("+v+")\n"+st.join("\n");drawHeap();
+  };
+  document.getElementById("hpPop").onclick=function(){
+    if(!H.length){hlog.textContent="Heap খালি";return;}
+    var st=[],m=H[0];
+    var last=H.pop();
+    if(H.length){st.push("root "+m+" নাও; শেষ element "+last+" root-এ বসাও");H[0]=last;var i=siftDown(0,st);hlight=[i];}else{hlight=[];st.push("শেষ element সরানো হলো");}
+    hlog.textContent="Pop → "+m+"\n"+st.join("\n");drawHeap();
+  };
+  document.getElementById("hpRand").onclick=function(){
+    var st=[];for(var k=0;k<7&&H.length<31;k++){push(Math.floor(Math.random()*90)+10,st);}
+    hlight=[];hlog.textContent="৭টি random push (প্রতিবার sift up)।\n"+"মোট "+st.filter(function(s){return s.indexOf("swap")>=0;}).length+"টি swap";drawHeap();
+  };
+  document.getElementById("hpHeapify").onclick=function(){
+    H=[];for(var k=0;k<10;k++)H.push(Math.floor(Math.random()*90)+10);
+    var before=H.slice(),sw=0;
+    for(var i=Math.floor(H.length/2)-1;i>=0;i--){var st=[];siftDown(i,st);sw+=st.filter(function(s){return s.indexOf("swap")>=0;}).length;}
+    hlight=[];hlog.textContent="Unsorted: ["+before.join(", ")+"]\nheapify (নিচ থেকে sift down, O(n)): "+sw+"টি swap";drawHeap();
+  };
+  document.getElementById("hpReset").onclick=function(){H=[];hlight=[];hlog.textContent="Push/Pop করুন…";drawHeap();};
+  [5,3,8,1].forEach(function(v){push(v,[]);});drawHeap();
+})();
+</script>
+</body>
+</html>

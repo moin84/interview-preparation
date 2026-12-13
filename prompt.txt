@@ -1,0 +1,13 @@
+Read the text files , there are some topics for interview preparation
+
+What will you do ?
+create a html base static website 
+that will serve as a notebook for (python interview preparation)
+Go topic by topic
+Must be precise , interview preparation friendly (Not for junior , mid senior to senior)
+
+Language: Bangla (easy) | Techical terms must be in english
+
+Use visual diagrams (mermaid / images) and interactive widgets where necessary
+
+Don't concise response to minimize your task , be helpful for the aspirant and enhance your maximum effort.

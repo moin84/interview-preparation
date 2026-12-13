@@ -1,0 +1,79 @@
+### General Database Concepts
+
+1. **What is a database?**
+2. **What is a Database Management System (DBMS)?**
+3. **What is a Relational Database Management System (RDBMS)?**
+4. **What is SQL?**
+5. **What are the different types of databases?**
+6. **What are primary keys and foreign keys?**
+7. **What is normalization? Explain its different types.**
+8. **What are ACID properties in a database?**
+9. **What is a table in a database?**
+10. **What is a schema in a database?**
+11. **What are indexes in a database? How do they work?**
+12. **What is a view in a database?**
+13. **What is a stored procedure?**
+14. **What is a trigger in a database?**
+15. **What are the differences between DELETE and TRUNCATE commands?**
+16. **What is a join in SQL? Explain different types of joins.**
+17. **What is a query?**
+18. **What is a subquery in SQL?**
+19. **What is the difference between SQL and NoSQL databases?**
+20. **What are the advantages of using databases?**
+
+### SQL Commands and Queries
+
+1. **What is the SELECT statement in SQL?**
+2. **How do you insert data into a database?**
+3. **How do you update data in a database?**
+4. **How do you delete data from a database?**
+5. **What is the difference between WHERE and HAVING clauses?**
+6. **How do you filter data in SQL?**
+7. **What is the difference between UNION and UNION ALL?**
+8. **How do you use the GROUP BY clause?**
+9. **How do you sort data in SQL?**
+10. **What is the LIMIT clause in SQL?**
+11. **How do you perform a left join, right join, inner join, and full join?**
+12. **What is the difference between a clustered and non-clustered index?**
+13. **How do you count the number of rows in a table?**
+14. **How do you find the maximum or minimum value in a column?**
+15. **How do you use aggregate functions like COUNT, SUM, AVG, MIN, and MAX?**
+
+### Database Design
+
+1. **What are entities and relationships in a database?**
+2. **What is an ER diagram?**
+3. **What is a one-to-many, many-to-many, and one-to-one relationship?**
+4. **What are constraints in a database? Explain different types.**
+5. **What is the purpose of normalization in database design?**
+6. **What is denormalization? When is it used?**
+7. **What is a composite key?**
+8. **How do you design a database for a simple application (e.g., an e-commerce website)?**
+9. **What is referential integrity in a database?**
+10. **What are the steps involved in designing a database schema?**
+
+### NoSQL Databases
+
+1. **What is a NoSQL database?**
+2. **What are the different types of NoSQL databases?**
+3. **How do NoSQL databases differ from SQL databases?**
+4. **What is a document store in NoSQL databases?**
+5. **What is a key-value store in NoSQL databases?**
+6. **What is a column-family store in NoSQL databases?**
+7. **What is a graph database?**
+8. **When should you choose a NoSQL database over an SQL database?**
+9. **What is eventual consistency in NoSQL databases?**
+10. **Can you give examples of popular NoSQL databases?**
+
+### Miscellaneous
+
+1. **What is a transaction in a database?**
+2. **What is a deadlock in a database?**
+3. **What is data redundancy?**
+4. **What are database backup and recovery?**
+5. **What is data integrity?**
+6. **What is a cursor in SQL?**
+7. **What is a partitioned table?**
+8. **What is sharding in databases?**
+9. **What are database replication and its types?**
+10. **How do you secure a database?**

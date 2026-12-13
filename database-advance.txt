@@ -1,0 +1,136 @@
+### 1. **SQL Basics**
+
+- What is the difference between `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN`, and `FULL JOIN`?
+    
+    What is the difference between INNER JOIN, LEFT JOIN, RIGHT JOIN, and FULL JOIN?
+    
+- How does a `GROUP BY` clause work? Can you give an example?
+    
+    How does a GROUP BY clause work? Can you give an example?
+    
+- Explain the difference between `WHERE` and `HAVING` clauses.
+    
+    Explain the difference between `WHERE` and `HAVING` clauses.
+    
+- How can you retrieve unique records from a table?
+    
+    How can you retrieve unique records from a table?
+    
+- What is a `NULL` value in SQL? How do you handle `NULL` values in queries?
+
+### 2. **Advanced SQL**
+
+- How would you write a query to find the second highest salary in an employee table?
+- Explain the concept of a subquery. Can you give an example of using a subquery?
+- What are window functions? Give an example of how you would use one.
+- What is a Common Table Expression (CTE)? How does it differ from a subquery?
+- How would you optimize a slow-running query?
+    
+    How would you optimize a slow-running query?
+    
+
+### 3. **Database Design**
+
+- What are the different types of normalization? Explain each with an example.
+- Can you explain the concept of denormalization and when it should be used?
+- What are primary keys and foreign keys? How do they enforce referential integrity?
+- How would you design a database schema for an e-commerce website?
+- What are the differences between OLTP and OLAP databases?
+
+### 4. **Indexing**
+
+- What is an index? How does it improve database performance?
+- What are the differences between clustered and non-clustered indexes?
+- How would you decide which columns to index in a table?
+- What are the potential downsides of using too many indexes?
+- Explain the concept of a covering index.
+
+### 5. **Transactions and Concurrency**
+
+- What is a database transaction? What are ACID properties?
+- How does the `COMMIT` and `ROLLBACK` commands work in transactions?
+- What are the different isolation levels in databases? Explain each.
+- What is a deadlock? How can it be prevented or resolved?
+- How does optimistic concurrency control differ from pessimistic concurrency control?
+
+### 6. **Database Performance Tuning**
+
+- How do you analyze and optimize the performance of a query?
+- What tools have you used for monitoring and optimizing database performance?
+- Explain the concept of query execution plans.
+- What is database sharding? When should it be used?
+- How do you handle large datasets in a database?
+
+### 7. **Stored Procedures and Triggers**
+
+- What are stored procedures, and how are they different from functions?
+- How do you handle exceptions in stored procedures?
+- What are triggers, and when would you use them?
+- Can you explain the advantages and disadvantages of using stored procedures?
+- How would you debug a stored procedure that is not working as expected?
+
+### 8. **Database Security**
+
+- What are the different ways to secure a database?
+- How would you implement role-based access control in a database?
+- What is SQL injection, and how can it be prevented?
+- How do you ensure data encryption in transit and at rest?
+- What are the best practices for handling sensitive data in a database?
+
+### 9. **Backup and Recovery**
+
+- What are the different types of database backups? Explain each.
+- How would you plan a backup strategy for a mission-critical database?
+- What is point-in-time recovery, and how is it performed?
+- How do you perform a database restore in the event of a failure?
+- What considerations should be taken into account when setting up database replication?
+
+### 10. **NoSQL Databases**
+
+- What are NoSQL databases, and how do they differ from relational databases?
+- Can you explain the different types of NoSQL databases (e.g., document, key-value, graph, column-family)?
+- How would you decide whether to use a NoSQL or a relational database for a project?
+- What are the CAP theorem and its implications for distributed databases?
+- How do consistency, availability, and partition tolerance work in NoSQL databases?
+
+### 11. **Data Modeling**
+
+- How do you approach data modeling for a new application?
+- What are the differences between logical, physical, and conceptual data models?
+- How do you handle many-to-many relationships in a relational database?
+- What are the considerations for designing a schema for a highly scalable application?
+- How would you model hierarchical data in a relational database?
+
+### 12. **ETL and Data Warehousing**
+
+- What is ETL (Extract, Transform, Load), and why is it important?
+- How would you design an ETL process for loading data into a data warehouse?
+- What are the key components of a data warehouse?
+- How do you ensure data quality during the ETL process?
+- What are the different data warehousing architectures (e.g., star schema, snowflake schema)?
+
+### 13. **Cloud Databases**
+
+- What are the advantages and disadvantages of using cloud databases?
+- How do you choose between different cloud database services (e.g., AWS RDS, Azure SQL Database, Google Cloud Spanner)?
+- What are the best practices for migrating an on-premises database to the cloud?
+- How do you handle database scaling in a cloud environment?
+- What are the security considerations for cloud-based databases?
+
+### 14. **Big Data**
+
+- How do you handle big data in a database environment?
+- What are the key differences between traditional databases and big data technologies?
+- How would you integrate a relational database with a big data ecosystem (e.g., Hadoop, Spark)?
+- What are the challenges of managing big data in a database?
+- How do you ensure data consistency and reliability in a big data environment?
+
+### 15. **Miscellaneous**
+
+- How do you approach debugging and troubleshooting database-related issues?
+- Can you explain the differences between a database and a data lake?
+- What is a materialized view, and how does it differ from a regular view?
+- How do you handle schema changes in a production database?
+- What is data partitioning, and how does it improve performance?
+
+These questions cover a broad range of topics and should help prepare for various aspects of database-related interviews.

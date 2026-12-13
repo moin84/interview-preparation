@@ -1,0 +1,981 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Database Design ও Normalization — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="db-design">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Database · Design ও Data Modeling</span>
+  <h1>Database Design ও Normalization</h1>
+  <p class="lead">Query লেখা শেখা সহজ; কিন্তু ভুল schema-র উপর সবচেয়ে ভালো query-ও আপনাকে বাঁচাতে পারে না। Mid → Senior interview-এ "একটা e-commerce schema design করুন" আর "1NF থেকে BCNF বুঝিয়ে বলুন" প্রায় নিশ্চিত প্রশ্ন। এই পেজে ER diagram, relationship, constraint, normalization (worked example সহ), denormalization, e-commerce schema, hierarchical data আর scalable design — সব একসাথে।</p>
+  <div class="meta-row"><span>⏱ ~৪৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Normalization Stepper + Runnable SQL + Quiz</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Design কোনো এক ধাপের কাজ নয় — requirements থেকে শুরু করে physical schema পর্যন্ত ধাপে ধাপে refine হয়। নিচের flow-টা মাথায় রাখুন, তারপর প্রতিটি ধাপের ভেতরে ঢুকব।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  A["Requirements<br/>(কী জানতে/রাখতে হবে?)"] --> B["Conceptual model<br/>(Entity + Relationship)"]
+  B --> C["Logical model<br/>(Tables, keys, normalization)"]
+  C --> D["Physical model<br/>(Data types, index, partition)"]
+  D --> E["Build + Migrate<br/>(DDL, seed, review)"]
+  E --> F["Monitor + Evolve<br/>(slow query, schema change)"]
+  F -. "নতুন requirement" .-> A
+</pre>
+
+<!-- ============ Q1 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Entity, Attribute, Relationship ও ER Diagram কী? (1:1, 1:N, M:N)</h2>
+  <div class="say">
+    <p><b>Entity</b> হলো real-world-এর এমন "জিনিস" যার তথ্য আমরা রাখতে চাই (Customer, Product, Order)। <b>Attribute</b> হলো তার বৈশিষ্ট্য (name, price)। <b>Relationship</b> হলো entity-গুলোর সম্পর্ক। <b>ER diagram</b> এগুলোর ছবি — যা code লেখার আগে team-এর সবাইকে একই ভাষায় কথা বলায়। Relationship-এর <b>cardinality</b> তিন ধরনের: <b>1:1, 1:N, M:N</b>।</p>
+  </div>
+
+  <h3>মূল ধারণা</h3>
+  <ul>
+    <li><b>Entity → table</b>, <b>attribute → column</b>, <b>entity instance → row</b>।</li>
+    <li>Attribute-এর ধরন: <i>simple</i> (age), <i>composite</i> (address → street + city), <i>multi-valued</i> (phone numbers — আলাদা table লাগে), <i>derived</i> (age থেকে birth_date; সাধারণত store না করে compute করা ভালো)।</li>
+    <li><b>Weak entity:</b> যার নিজের identity নেই, owner ছাড়া অর্থহীন — যেমন <code>order_items</code> (order ছাড়া item বলে কিছু নেই)। এর PK সাধারণত owner-এর key + নিজের discriminator।</li>
+    <li><b>Cardinality + Participation:</b> কতগুলো (one/many) এবং বাধ্যতামূলক কি না (mandatory/optional) — এটা ER-এ <code>||</code>, <code>o|</code>, <code>}o</code>, <code>}|</code> চিহ্নে বোঝায়।</li>
+  </ul>
+
+  <pre class="mermaid">
+erDiagram
+  USERS ||--o| PROFILES : "has one (1:1)"
+  USERS ||--o{ ORDERS : "places (1:N)"
+  ORDERS ||--|{ ORDER_ITEMS : "contains"
+  PRODUCTS ||--o{ ORDER_ITEMS : "appears in"
+  STUDENTS }o--o{ COURSES : "enrolls (M:N)"
+  USERS {
+    int id PK
+    string email UK
+    string full_name
+  }
+  PROFILES {
+    int user_id PK "FK to users"
+    string bio
+    string avatar_url
+  }
+  ORDERS {
+    int id PK
+    int user_id FK
+    string status
+  }
+  ORDER_ITEMS {
+    int order_id PK "FK"
+    int product_id PK "FK"
+    int qty
+    int unit_price_minor
+  }
+  PRODUCTS {
+    int id PK
+    string name
+  }
+  </pre>
+
+  <h3>তিন ধরনের relationship — কীভাবে table-এ আসে</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Cardinality</th><th>উদাহরণ</th><th>Table-এ implement</th></tr>
+    <tr><td><b>1:1</b></td><td>user ↔ profile, country ↔ capital</td><td>যেকোনো এক পাশে FK + <code>UNIQUE</code> (অথবা child-এর PK-ই FK)। কেন আলাদা? বড় বা কম ব্যবহৃত column সরাতে, security isolate করতে, optional data আলাদা রাখতে।</td></tr>
+    <tr><td><b>1:N</b></td><td>customer → orders, department → employees</td><td><b>"Many" পাশের table-এ</b> FK। (<code>orders.customer_id → customers.id</code>)</td></tr>
+    <tr><td><b>M:N</b></td><td>student ↔ course, product ↔ tag, user ↔ role</td><td>দুই FK সহ <b>junction (associative) table</b> — পরের প্রশ্নে বিস্তারিত।</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>FK কেন "many" পাশে? কারণ একটি cell-এ একটি মাত্র value রাখা যায় (1NF)। customer-এর কাছে অনেক order আছে — customer row-তে order id-র list রাখা যায় না; বরং প্রতি order row নিজে জানে সে কার। Reference সবসময় "একজনের দিকে" যায়।</p>
+  </div>
+
+  <div class="trap">
+    <p>Interview-তে ER diagram আঁকতে বললে শুধু বাক্স আর লাইন নয় — <b>cardinality ও optional/mandatory</b> চিহ্ন বসান, আর "কেন এই PK" বলুন। এছাড়া "attribute" আর "entity" গুলিয়ে ফেলা সাধারণ ভুল: <i>address</i> যদি শুধু একটা string হয় তবে attribute; কিন্তু user-এর অনেক address, প্রতিটার default flag/type আছে — তাহলে সেটা entity।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Identifying vs non-identifying relationship কী? (child-এর PK-তে parent key থাকলে identifying)</li>
+    <li>Self-referencing relationship উদাহরণ? (employee.manager_id → employee.id)</li>
+    <li>1:1 relationship-এ দুই table merge না করে আলাদা রাখার কারণ?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q2 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Constraints, Primary/Foreign/Composite Key ও Referential Integrity</h2>
+  <div class="say">
+    <p><b>Constraint</b> হলো database-এর নিজস্ব নিয়ম যা ভুল data ঢুকতেই দেয় না: <code>PRIMARY KEY, FOREIGN KEY, UNIQUE, NOT NULL, CHECK, DEFAULT</code>। <b>Referential integrity</b> মানে — child table-এর প্রতিটি FK value অবশ্যই parent table-এ আছে (বা NULL); ফলে "orphan row" তৈরি হয় না। <b>Composite key</b> হলো একাধিক column মিলিয়ে বানানো key।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Constraint</th><th>কাজ</th><th>নোট</th></tr>
+    <tr><td><code>PRIMARY KEY</code></td><td>Row-কে uniquely identify; <code>UNIQUE + NOT NULL</code></td><td>প্রতি table-এ একটি (composite হতে পারে)। Clustered index সাধারণত PK-তে (InnoDB)।</td></tr>
+    <tr><td><code>FOREIGN KEY</code></td><td>অন্য table-এর PK/UNIQUE key-কে refer</td><td>Referential integrity রক্ষা করে। <code>ON DELETE CASCADE / SET NULL / RESTRICT / NO ACTION</code>।</td></tr>
+    <tr><td><code>UNIQUE</code></td><td>Value duplicate নয়</td><td>একাধিক হতে পারে; NULL-এর আচরণ DB-ভেদে আলাদা (PostgreSQL ও SQLite একাধিক NULL অনুমতি দেয়; SQL Server একটিই)।</td></tr>
+    <tr><td><code>NOT NULL</code></td><td>Value অবশ্যই থাকতে হবে</td><td>সবচেয়ে সস্তা, সবচেয়ে কার্যকর constraint।</td></tr>
+    <tr><td><code>CHECK</code></td><td>Condition (<code>price &gt;= 0</code>)</td><td>MySQL 8.0.16 আগে parse হতো কিন্তু enforce হতো না।</td></tr>
+    <tr><td><code>DEFAULT</code></td><td>Value না দিলে default</td><td><code>created_at DEFAULT CURRENT_TIMESTAMP</code></td></tr>
+  </table></div>
+
+  <h3>Composite key কখন?</h3>
+  <p>যখন একটি column যথেষ্ট নয়। যেমন <code>enrollments(student_id, course_id)</code> — একই student একই course-এ দুইবার enroll হতে পারবে না, তাই pair-টাই PK। Junction table-এ এটাই natural key। বিকল্প: একটি surrogate <code>id</code> + আলাদা <code>UNIQUE(student_id, course_id)</code> — ORM-এর সুবিধা হয় (Django ORM composite PK ঐতিহ্যগতভাবে সমর্থন করত না; Django 5.2-এ <code>CompositePrimaryKey</code> এসেছে), তবে uniqueness constraint ভুলবেন না।</p>
+
+  <h3>Natural key vs Surrogate key</h3>
+  <ul>
+    <li><b>Natural:</b> business data (email, NID, ISBN)। সমস্যা — বদলাতে পারে, বড়, privacy-sensitive।</li>
+    <li><b>Surrogate:</b> অর্থহীন <code>id</code> (auto-increment / UUID)। সহজ, ছোট, stable। কিন্তু natural identifier-এর উপর <code>UNIQUE</code> রাখতে ভুলবেন না।</li>
+  </ul>
+
+  <h3>Runnable — FK violation নিজে দেখুন</h3>
+  <p>SQLite-এ foreign key enforcement <b>default বন্ধ</b>; প্রতিটি connection-এ <code>PRAGMA foreign_keys = ON</code> দিতে হয় (PostgreSQL/MySQL InnoDB-তে সবসময় চালু)। নিচে পরপর ৩টি statement চলবে; শেষেরটা fail করবে — error message দেখুন, তারপর <code>RESTRICT</code> বদলে <code>CASCADE</code> করে দেখুন।</p>
+<pre><code class="language-sql" data-run data-db="company">PRAGMA foreign_keys = ON;
+CREATE TABLE author(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE book(
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  price INTEGER NOT NULL CHECK (price &gt;= 0),
+  author_id INTEGER NOT NULL REFERENCES author(id) ON DELETE RESTRICT
+);
+INSERT INTO author VALUES (1,'Humayun Ahmed');
+INSERT INTO book VALUES (1,'Himu',250,1);
+-- নিচের লাইনটি fail করবে: author 99 নেই (orphan row ঠেকানো)
+INSERT INTO book VALUES (2,'Ghost',300,99);</code></pre>
+
+  <div class="warn">
+    <p>"Application-এ validation আছে, তাই DB constraint লাগবে না" — এটা junior মনোভাব। Application অনেক হয় (API, admin script, migration, cron job); একটি bug-ই orphan data বানায়। <b>Constraint হলো শেষ সুরক্ষা-দেয়াল</b>। তবে বড় scale-এ (sharded/microservice) cross-shard FK সম্ভব নয় — তখন application-level integrity + reconciliation job লাগে; সেটা সচেতন trade-off, ডিফল্ট নয়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>ON DELETE CASCADE</code> কখন বিপজ্জনক? (accidental mass delete; audit data হারানো)</li>
+    <li>FK column-এ index দরকার কি? (হ্যাঁ — parent delete/update ও join-এ; PostgreSQL স্বয়ংক্রিয়ভাবে বানায় না, MySQL InnoDB বানায়)</li>
+    <li>Deferrable constraint কী? (PostgreSQL: transaction-এর শেষে check)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q3 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Many-to-Many relationship কীভাবে handle করবেন? (Junction table)</h2>
+  <div class="say">
+    <p>Relational database-এ সরাসরি M:N রাখা যায় না। তাই একটি <b>junction/associative/bridge table</b> বানাই, যেখানে দুই table-এর FK থাকে এবং <b>pair-টি composite PK/UNIQUE</b>। এতে M:N ভেঙে দুটি 1:N হয়। সম্পর্কের নিজস্ব তথ্য (enrolled_at, grade, quantity) junction table-এর extra column-এ যায়।</p>
+  </div>
+
+  <pre class="mermaid">
+erDiagram
+  STUDENT ||--o{ ENROLLMENT : has
+  COURSE ||--o{ ENROLLMENT : has
+  STUDENT {
+    int id PK
+    string name
+  }
+  COURSE {
+    int id PK
+    string title
+  }
+  ENROLLMENT {
+    int student_id PK "FK"
+    int course_id PK "FK"
+    date enrolled_at
+    string grade
+  }
+  </pre>
+
+  <h3>Runnable উদাহরণ</h3>
+<pre><code class="language-sql" data-run data-db="company">PRAGMA foreign_keys = ON;
+CREATE TABLE student(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE course (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+CREATE TABLE enrollment(
+  student_id INTEGER NOT NULL REFERENCES student(id) ON DELETE CASCADE,
+  course_id  INTEGER NOT NULL REFERENCES course(id)  ON DELETE CASCADE,
+  enrolled_at TEXT NOT NULL DEFAULT '2024-01-01',
+  grade TEXT,
+  PRIMARY KEY (student_id, course_id)          -- একই জুটি দুবার নয়
+) WITHOUT ROWID;
+CREATE INDEX idx_enroll_course ON enrollment(course_id, student_id);  -- উল্টো দিকের lookup
+
+INSERT INTO student VALUES (1,'Anika'),(2,'Bashir'),(3,'Chaity');
+INSERT INTO course  VALUES (10,'DBMS'),(20,'Algorithms');
+INSERT INTO enrollment(student_id,course_id,grade) VALUES (1,10,'A'),(1,20,'B'),(2,10,'A-'),(3,20,NULL);
+
+-- কোন student কোন course-এ?
+SELECT s.name, c.title, e.grade
+FROM enrollment e
+JOIN student s ON s.id = e.student_id
+JOIN course  c ON c.id = e.course_id
+ORDER BY s.name, c.title;
+
+-- প্রতি course-এ কতজন?
+SELECT c.title, COUNT(*) AS students
+FROM course c JOIN enrollment e ON e.course_id = c.id
+GROUP BY c.id;</code></pre>
+
+  <div class="why">
+    <p>Composite PK <code>(student_id, course_id)</code> একদিকের lookup (student → courses) কে index দেয়। উল্টো দিকের (course → students) জন্য আলাদা index <code>(course_id, student_id)</code> লাগে। এটা leftmost-prefix rule-এর সরাসরি প্রয়োগ — বিস্তারিত <a href="db-index-perf.html">Indexing পেজে</a>।</p>
+  </div>
+
+  <div class="tip">
+    <p>Junction table-এ extra attribute এলে সেটাকে আসলে একটি <b>নতুন entity</b> ভাবুন। <code>order_items</code> হলো orders ↔ products-এর M:N junction, যার extra attribute <code>qty</code> ও <code>unit_price</code>। এই চিন্তাই e-commerce schema-র চাবিকাঠি।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>একই student কি একই course দুইবার নিতে পারে (retake)? তাহলে PK কী হবে? (<code>attempt_no</code> বা surrogate id)</li>
+    <li>Tags (post ↔ tag) কীভাবে? PostgreSQL-এ <code>array</code>/<code>jsonb</code> বিকল্প আর তার trade-off?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q4 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Normalization কেন? Functional Dependency ও তিন ধরনের Anomaly</h2>
+  <div class="say">
+    <p><b>Normalization</b> হলো table ভেঙে এমনভাবে সাজানো যাতে <b>একটা তথ্য একটাই জায়গায় থাকে</b> — redundancy কমে, আর <b>insert/update/delete anomaly</b> দূর হয়। এটা <b>functional dependency (FD)</b> বিশ্লেষণ করে করা হয়: <code>X → Y</code> মানে X-এর value জানলে Y-এর value নির্দিষ্ট।</p>
+  </div>
+
+  <h3>Functional Dependency</h3>
+  <ul>
+    <li><code>customer_id → customer_name, city</code> (customer_id থেকে নাম ও শহর নির্ধারিত)।</li>
+    <li><code>(order_id, product_id) → qty</code> (দুটো মিলে qty)।</li>
+    <li><b>Candidate key</b> = ন্যূনতম attribute set যা অন্য সব attribute-কে নির্ধারণ করে। <b>Prime attribute</b> = যেকোনো candidate key-র অংশ। <b>Non-prime</b> = বাকিরা।</li>
+    <li><b>Partial dependency:</b> composite key-র <i>একটা অংশ</i> থেকে non-prime attribute নির্ধারিত। <b>Transitive dependency:</b> <code>A → B → C</code>, যেখানে B key নয় — C আসলে A-র উপর "ঘুরপথে" নির্ভর।</li>
+  </ul>
+
+  <h3>তিন ধরনের Anomaly (redundant flat table-এ)</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Anomaly</th><th>কী ঘটে</th><th>উদাহরণ (সব তথ্য এক <code>orders_flat</code> table-এ)</th></tr>
+    <tr><td><b>Update</b></td><td>এক fact বহু row-এ — কয়েকটা update হলে inconsistent</td><td>Anika-র city বদলালে তার ৩টি row-ই বদলাতে হবে; একটি মিস হলে "Dhaka" ও "Khulna" দুটোই থাকবে।</td></tr>
+    <tr><td><b>Insert</b></td><td>অন্য তথ্য ছাড়া নতুন fact রাখা যায় না</td><td>নতুন product তৈরি করতে চান কিন্তু এখনও কেউ order করেনি — row বানাতে order_id লাগে (NULL PK নয়!)।</td></tr>
+    <tr><td><b>Delete</b></td><td>এক তথ্য মুছতে গিয়ে অন্য তথ্য হারায়</td><td>কোনো product-এর শেষ order delete করলে product-টির নাম/দামও হারিয়ে যায়।</td></tr>
+  </table></div>
+
+  <div class="note">
+    <p>পরের প্রশ্নে এই anomaly-গুলো <b>নিজে ক্লিক করে</b> দেখার জন্য একটি interactive stepper আছে।</p>
+  </div>
+
+  <div class="why">
+    <p>Normalization-এর মূল দর্শন: <b>"Single source of truth"</b>। Redundancy শুধু storage নষ্ট করে না; বড় ক্ষতি হলো <i>দুই কপির মধ্যে কোনটা সত্য?</i> — এই প্রশ্ন। Concurrent write থাকলে এই inconsistency ঠিক করা আরও কঠিন।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Normalization মানে table ছোট ছোট করা" — না। উদ্দেশ্য <b>dependency ঠিক করা</b>। ভুলভাবে ভাঙা (lossy decomposition) হলে join করে মূল data ফেরত পাওয়া যায় না। সঠিক decomposition <b>lossless-join</b> এবং (আদর্শভাবে) <b>dependency-preserving</b> হতে হবে।</p>
+  </div>
+</section>
+
+<!-- ============ Q5 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>0NF → 1NF → 2NF → 3NF → BCNF — একটি সম্পূর্ণ worked example</h2>
+  <div class="say">
+    <p><b>1NF:</b> প্রতিটি cell atomic, repeating group নেই, row unique। <b>2NF:</b> 1NF + কোনো partial dependency নেই (non-key attribute পুরো key-র উপর নির্ভর)। <b>3NF:</b> 2NF + কোনো transitive dependency নেই। <b>BCNF:</b> প্রতিটি non-trivial FD <code>X → Y</code>-তে X অবশ্যই <b>superkey</b>। মনে রাখার ছন্দ: <i>"the key, the whole key, and nothing but the key — so help me Codd."</i></p>
+  </div>
+
+  <h3>শুরুর "messy" table — Order sheet (0NF)</h3>
+  <p>একটি দোকান Excel-এ order রাখত:</p>
+  <div class="tablewrap"><table>
+    <tr><th>order_id</th><th>order_date</th><th>cust_id</th><th>cust_name</th><th>cust_city</th><th>items (repeating group!)</th></tr>
+    <tr><td>O1</td><td>2024-01-05</td><td>C1</td><td>Anika</td><td>Dhaka</td><td>P1 Keyboard 1200 ×2; P2 Mouse 600 ×1</td></tr>
+    <tr><td>O2</td><td>2024-02-11</td><td>C1</td><td>Anika</td><td>Dhaka</td><td>P1 Keyboard 1200 ×1</td></tr>
+    <tr><td>O3</td><td>2024-02-14</td><td>C2</td><td>Bashir</td><td>Chattogram</td><td>P3 Monitor 15000 ×1</td></tr>
+  </table></div>
+  <p>সমস্যা: <code>items</code> cell-এ একাধিক value → SQL দিয়ে "কোন order-এ Mouse আছে" খোঁজা কষ্টকর, product-এর দাম বদলানো ভয়ংকর।</p>
+
+  <h3>ধাপ ১ — 1NF: atomic value, repeating group সরান</h3>
+  <p>প্রতি (order, product) জুটির জন্য একটি row। PK = <code>(order_id, product_id)</code>।</p>
+  <div class="tablewrap"><table>
+    <tr><th>order_id</th><th>product_id</th><th>order_date</th><th>cust_id</th><th>cust_name</th><th>cust_city</th><th>product_name</th><th>unit_price</th><th>qty</th></tr>
+    <tr><td>O1</td><td>P1</td><td>2024-01-05</td><td>C1</td><td>Anika</td><td>Dhaka</td><td>Keyboard</td><td>1200</td><td>2</td></tr>
+    <tr><td>O1</td><td>P2</td><td>2024-01-05</td><td>C1</td><td>Anika</td><td>Dhaka</td><td>Mouse</td><td>600</td><td>1</td></tr>
+    <tr><td>O2</td><td>P1</td><td>2024-02-11</td><td>C1</td><td>Anika</td><td>Dhaka</td><td>Keyboard</td><td>1200</td><td>1</td></tr>
+    <tr><td>O3</td><td>P3</td><td>2024-02-14</td><td>C2</td><td>Bashir</td><td>Chattogram</td><td>Monitor</td><td>15000</td><td>1</td></tr>
+  </table></div>
+  <p>FD-গুলো: <code>order_id → order_date, cust_id</code>; <code>cust_id → cust_name, cust_city</code>; <code>product_id → product_name, unit_price</code>; <code>(order_id, product_id) → qty</code>।</p>
+
+  <h3>ধাপ ২ — 2NF: partial dependency সরান</h3>
+  <p><code>order_date</code> শুধু <code>order_id</code>-র উপর, <code>product_name</code> শুধু <code>product_id</code>-র উপর নির্ভর — অর্থাৎ composite key-র অংশের উপর। ভেঙে ফেলুন:</p>
+<pre><code class="language-text">ORDERS(order_id PK, order_date, cust_id, cust_name, cust_city)
+PRODUCTS(product_id PK, product_name, unit_price)
+ORDER_ITEMS(order_id PK/FK, product_id PK/FK, qty)</code></pre>
+
+  <h3>ধাপ ৩ — 3NF: transitive dependency সরান</h3>
+  <p>ORDERS-এ <code>order_id → cust_id → cust_name, cust_city</code> — <code>cust_name</code> আসলে order-এর নয়, customer-এর attribute। ভেঙে ফেলুন:</p>
+<pre><code class="language-text">CUSTOMERS(cust_id PK, cust_name, cust_city)
+ORDERS(order_id PK, order_date, cust_id FK)
+PRODUCTS(product_id PK, product_name, unit_price)
+ORDER_ITEMS(order_id FK, product_id FK, qty, PK(order_id, product_id))</code></pre>
+
+  <div class="warn">
+    <p><b>সতর্কতা — price snapshot:</b> উপরের 3NF-এ <code>unit_price</code> শুধু PRODUCTS-এ। বাস্তবে আজ দাম বদলালে পুরনো invoice-ও বদলে যাবে — ভুল! তাই <code>order_items.unit_price</code> আলাদা কলাম হিসেবে <b>ইচ্ছাকৃতভাবে</b> রাখতে হয় (ঐ সময়ের দাম)। এটা denormalization নয়, কারণ এটা <i>ভিন্ন fact</i> (order-এর সময়ের দাম) — product-এর বর্তমান দাম নয়। এই পার্থক্য ধরতে পারাই senior-এর লক্ষণ।</p>
+  </div>
+
+  <h3>ধাপ ৪ — BCNF: 3NF-এর পরের "সূক্ষ্ম" ধাপ</h3>
+  <p>3NF-এ এক ধরনের anomaly টিকে যায় যখন একটি non-key attribute-ই (আসলে prime attribute) অন্য কিছুকে নির্ধারণ করে। ক্লাসিক উদাহরণ — <code>teaching(student, course, instructor)</code>, নিয়ম: প্রতি instructor <b>একটাই course</b> পড়ান (<code>instructor → course</code>), student একটি course-এ একজন instructor পায়।</p>
+  <div class="tablewrap"><table>
+    <tr><th>student</th><th>course</th><th>instructor</th></tr>
+    <tr><td>Anika</td><td>DBMS</td><td>Dr. Rahman</td></tr>
+    <tr><td>Bashir</td><td>DBMS</td><td>Dr. Rahman</td></tr>
+    <tr><td>Anika</td><td>Algo</td><td>Dr. Sultana</td></tr>
+  </table></div>
+  <ul>
+    <li>Candidate keys: <code>(student, course)</code> এবং <code>(student, instructor)</code>। তাই <code>course</code> একটি <i>prime</i> attribute → 3NF সন্তুষ্ট (3NF prime attribute-কে ছাড় দেয়)।</li>
+    <li>কিন্তু <code>instructor → course</code>-তে <code>instructor</code> superkey নয় → <b>BCNF ভঙ্গ</b>। ফলাফল: Dr. Rahman-এর course বদলালে একাধিক row update; কোনো student ছাড়া "Dr. X পড়ান Y" তথ্য রাখা যায় না।</li>
+    <li>Decompose: <code>INSTRUCTOR_COURSE(instructor PK, course)</code> + <code>STUDENT_INSTRUCTOR(student, instructor)</code>।</li>
+  </ul>
+  <div class="trap">
+    <p><b>BCNF ঝুঁকি:</b> কিছু ক্ষেত্রে BCNF decomposition <i>dependency-preserving হয় না</i> — যেমন এখানে <code>(student, course) → instructor</code> নিয়ম আর এক table-এ check করা যায় না। তাই বাস্তবে অনেক সময় 3NF-এ থামা হয়, আর বিরল BCNF case আলাদা করে সামলানো হয়। "সবসময় BCNF" বলা ঠিক না; <b>"সাধারণত 3NF, BCNF যখন anomaly বাস্তব"</b> বলুন।</p>
+  </div>
+
+  <h3>নিচের widget-এ ধাপে ধাপে দেখুন</h3>
+  <div class="widget" id="nzw">
+    <p><b>Normalization Stepper:</b> Scenario বেছে "পরের ধাপ" চাপুন। ডানে দেখবেন কোন কোন table তৈরি হলো, আর কোন anomaly গেল। "Anomaly চেষ্টা করুন" চাপলে বর্তমান schema-তে একটি update/insert/delete কী কষ্ট দেয় তা দেখাবে।</p>
+    <div class="row">
+      <label>Scenario: <select id="nzSc"><option value="0">Order sheet (0NF → 3NF)</option><option value="1">Teaching (3NF → BCNF)</option></select></label>
+      <button id="nzPrev">◀ আগের</button><button class="primary" id="nzNext">পরের ধাপ ▶</button><button id="nzReset">Reset</button>
+      <span class="pill b" id="nzStep">ধাপ</span>
+    </div>
+    <div class="stage" id="nzTables"></div>
+    <div class="row"><button id="nzTry">Anomaly চেষ্টা করুন</button></div>
+    <div class="log" id="nzLog">শুরু করতে "পরের ধাপ" চাপুন।</div>
+  </div>
+
+  <div class="why">
+    <p>প্রতিটি ধাপে আসলে একটাই কাজ: <b>FD-র determinant-কে নিজের table-এ নিয়ে যাওয়া</b>। <code>cust_id → cust_name</code> হলে <code>cust_id</code>-কে একটা table-এর PK বানিয়ে সেখানে <code>cust_name</code> রাখুন। এই নিয়ম মনে থাকলে normal form মুখস্থ না করেও decomposition করা যায়।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>2NF কি single-column PK-র table-এ সবসময় সন্তুষ্ট? (হ্যাঁ — partial dependency সম্ভব নয়)</li>
+    <li>"Lossless join" আর "dependency preserving" কী? কীভাবে যাচাই?</li>
+    <li>Multi-valued attribute (একাধিক phone) 1NF-এ কীভাবে ঠিক করবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q6 ============ -->
+<section class="qa" data-level="senior">
+  <h2>4NF ও 5NF সংক্ষেপে — আর কতদূর normalize করা দরকার?</h2>
+  <div class="say">
+    <p><b>4NF</b> multi-valued dependency (MVD) দূর করে: একটি entity-র দুটি <i>স্বাধীন</i> multi-valued fact এক table-এ রাখলে cross-product row তৈরি হয়। <b>5NF</b> join dependency নিয়ে — table-কে এমনভাবে ভাঙা যেন সবগুলো join করলেই কেবল মূল data পাওয়া যায়। বাস্তবে 3NF/BCNF-ই যথেষ্ট; 4NF সহজেই design-সচেতনতায় এসে যায়, 5NF প্রায় একাডেমিক।</p>
+  </div>
+
+  <h3>4NF উদাহরণ</h3>
+  <p>একজন teacher অনেক <b>subject</b> পড়ান এবং অনেক <b>language</b>-এ কথা বলেন — দুটো পরস্পর স্বাধীন। এক table <code>teacher_skills(teacher, subject, language)</code>-এ রাখলে:</p>
+  <div class="tablewrap"><table>
+    <tr><th>teacher</th><th>subject</th><th>language</th></tr>
+    <tr><td>Rahim</td><td>Math</td><td>Bangla</td></tr>
+    <tr><td>Rahim</td><td>Math</td><td>English</td></tr>
+    <tr><td>Rahim</td><td>Physics</td><td>Bangla</td></tr>
+    <tr><td>Rahim</td><td>Physics</td><td>English</td></tr>
+  </table></div>
+  <p>নতুন subject যোগ করতে গেলে <i>প্রতি language-এর জন্য</i> একটি করে row লাগে। সমাধান: <code>teacher_subjects(teacher, subject)</code> আর <code>teacher_languages(teacher, language)</code>।</p>
+
+  <h3>5NF (PJNF) এক বাক্যে</h3>
+  <p>তিন বা বেশি entity-র মধ্যে এমন সম্পর্ক যেখানে কোনো binary decomposition-এ তথ্য হারায় — যেমন "supplier S, product P বিক্রি করে, project J-র জন্য" যেখানে সম্পর্কটি তিন-মুখী কিন্তু pair-wise নিয়ম থেকে নির্ধারিত। দুর্লভ; interview-এ নাম ও ধারণা বললেই যথেষ্ট।</p>
+
+  <div class="tablewrap"><table>
+    <tr><th>Form</th><th>দূর করে</th><th>এক লাইনের শর্ত</th></tr>
+    <tr><td>1NF</td><td>Repeating group</td><td>Atomic cell, unique row</td></tr>
+    <tr><td>2NF</td><td>Partial dependency</td><td>পুরো key-র উপর নির্ভর</td></tr>
+    <tr><td>3NF</td><td>Transitive dependency</td><td>শুধু key-র উপর নির্ভর</td></tr>
+    <tr><td>BCNF</td><td>Non-superkey determinant</td><td>প্রতিটি determinant = superkey</td></tr>
+    <tr><td>4NF</td><td>Multi-valued dependency</td><td>স্বাধীন MVD আলাদা table</td></tr>
+    <tr><td>5NF</td><td>Join dependency</td><td>শুধু candidate key-র কারণে join dependency</td></tr>
+  </table></div>
+
+  <div class="tip">
+    <p>Interview উত্তর-কৌশল: "Transaction-system-এ আমি সাধারণত 3NF পর্যন্ত যাই। 4NF-এর সমস্যা চোখে পড়লে (দুটো স্বাধীন list এক table-এ) ভেঙে দিই। 5NF প্র্যাকটিক্যালি আলাদা করে চিন্তা করি না।" — এতে বাস্তব-বোধ দেখায়।</p>
+  </div>
+</section>
+
+<!-- ============ Q7 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Denormalization কী? কখন, কেন — আর ঝুঁকি কী?</h2>
+  <div class="say">
+    <p><b>Denormalization</b> হলো <i>ইচ্ছাকৃতভাবে</i> normalized schema-তে redundancy ফেরানো — read দ্রুত করার জন্য (join কমানো, precomputed value)। এটা normalization <b>এড়ানো নয়</b>; আগে normalize করে, measure করে, তারপর দরকার হলে denormalize। Trade-off: <b>read দ্রুত, write ও consistency কঠিন</b>।</p>
+  </div>
+
+  <h3>কখন denormalize করবেন</h3>
+  <ul>
+    <li><b>Read-heavy</b> এবং join খরচ প্রমাণিত (profile করা, <code>EXPLAIN</code> দেখা)।</li>
+    <li><b>Reporting/analytics</b> — wide table বা star schema (<a href="db-ops.html">ETL ও Data Warehouse</a>)।</li>
+    <li><b>Precomputed aggregate:</b> <code>posts.comment_count</code>, <code>orders.total_minor</code>, <code>users.order_count</code>।</li>
+    <li><b>Historical snapshot:</b> <code>order_items.unit_price</code>, <code>orders.shipping_address_snapshot</code> (এটা সত্যিকারের প্রয়োজন, শুধু optimization নয়)।</li>
+    <li>Cross-service/sharded জায়গা যেখানে join সম্ভব না।</li>
+  </ul>
+
+  <h3>কৌশল</h3>
+  <div class="tablewrap"><table>
+    <tr><th>কৌশল</th><th>উদাহরণ</th><th>ঝুঁকি</th></tr>
+    <tr><td>Redundant column</td><td><code>orders.customer_name</code> কপি</td><td>Sync না থাকলে stale</td></tr>
+    <tr><td>Counter/aggregate column</td><td><code>comment_count</code></td><td>Race condition, hot row</td></tr>
+    <tr><td>Materialized view</td><td>দৈনিক sales summary</td><td>Refresh lag</td></tr>
+    <tr><td>Summary/rollup table</td><td><code>daily_sales(date, total)</code></td><td>Backfill/rebuild প্রয়োজন</td></tr>
+    <tr><td>JSON/document embed</td><td>jsonb-তে attributes</td><td>Constraint ও query জটিল</td></tr>
+  </table></div>
+
+<pre><code class="language-sql" data-run data-db="shop">-- Normalized: প্রতিবার aggregate হিসাব
+SELECT c.name, COUNT(o.id) AS paid_orders, COALESCE(SUM(o.amount),0) AS spent
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id AND o.status = 'paid'
+GROUP BY c.id;
+
+-- Denormalized: summary table (trigger বা batch job দিয়ে sync রাখতে হবে)
+CREATE TABLE customer_stats AS
+SELECT c.id AS customer_id, COUNT(o.id) AS paid_orders, COALESCE(SUM(o.amount),0) AS spent
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.status='paid'
+GROUP BY c.id;
+SELECT * FROM customer_stats;   -- read O(1) lookup, কিন্তু নতুন order এলে এটা stale!</code></pre>
+
+  <div class="trap">
+    <p>"Join slow তাই denormalize" — আগে ঠিক index আছে কি না দেখুন! বেশির ভাগ "slow join" আসলে missing index (<a href="db-index-perf.html">Indexing পেজ</a>)। আর denormalize করলে sync-এর দায়িত্ব আপনার ঘাড়ে: trigger, application code, বা batch job — যেকোনো একটি ভুললেই data inconsistent।</p>
+  </div>
+
+  <div class="warn">
+    <p>Counter column (<code>UPDATE posts SET comment_count = comment_count + 1</code>) জনপ্রিয় row-তে <b>hot row lock contention</b> তৈরি করে (বিস্তারিত নিচে scalability প্রশ্নে)। বিকল্প: sharded counter, Redis counter + periodic flush, বা event-based async update।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Denormalized data consistent রাখার তিনটি উপায়? (DB trigger, same-transaction application update, async event/CDC)</li>
+    <li>Normalized vs denormalized — write path ও read path-এ খরচ তুলনা করুন।</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q8 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Database design-এর ধাপ ও Conceptual / Logical / Physical model</h2>
+  <div class="say">
+    <p>নতুন application-এ: <b>(১) requirements বিশ্লেষণ → (২) conceptual model (entity + relationship) → (৩) logical model (table, key, normalization) → (৪) physical model (data type, index, partition, engine) → (৫) implement ও review → (৬) monitor ও evolve</b>। প্রতিটি স্তর আগেরটার চেয়ে বেশি "DBMS-নির্ভর"।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Conceptual</th><th>Logical</th><th>Physical</th></tr>
+    <tr><td><b>উদ্দেশ্য</b></td><td>Business যা বোঝে — high-level</td><td>Structure — DBMS-নিরপেক্ষ</td><td>বাস্তব DB-তে implement</td></tr>
+    <tr><td><b>থাকে</b></td><td>Entity, relationship, কিছু attribute</td><td>Table, column, PK/FK, normalization, M:N resolve</td><td>Data type, index, partition, tablespace, constraint syntax, engine</td></tr>
+    <tr><td><b>Audience</b></td><td>Business stakeholder, PM</td><td>Architect, analyst</td><td>DBA, backend engineer</td></tr>
+    <tr><td><b>M:N</b></td><td>দেখানো হয় ("student ↔ course")</td><td>junction table দিয়ে resolve</td><td>junction-এ composite index, WITHOUT ROWID ইত্যাদি</td></tr>
+    <tr><td><b>উদাহরণ</b></td><td>Customer places Order</td><td><code>orders(id, customer_id FK)</code></td><td><code>BIGINT, INDEX(customer_id, created_at), PARTITION BY RANGE</code></td></tr>
+  </table></div>
+
+  <h3>নতুন application-এ data modeling-এর approach (বাস্তব workflow)</h3>
+  <ol>
+    <li><b>Requirement ও access pattern জানুন:</b> কী কী রাখব? কোন query সবচেয়ে বেশি চলবে? read:write অনুপাত? কত data? consistency কতটা জরুরি? (এই "access pattern" প্রশ্নই NoSQL-এ schema নির্ধারণ করে, SQL-এও index design চালায়।)</li>
+    <li><b>Noun খুঁজুন</b> → entity; <b>verb খুঁজুন</b> → relationship। ("Customer <i>places</i> Order", "Order <i>contains</i> Product")</li>
+    <li><b>Cardinality ও optionality</b> ঠিক করুন; M:N ভাঙুন।</li>
+    <li><b>Key</b> নির্বাচন (surrogate + natural unique)।</li>
+    <li><b>Normalize</b> 3NF পর্যন্ত; তারপর বাস্তব দরকারে selective denormalize।</li>
+    <li><b>Physical:</b> type (money, timestamp with tz), constraint, index, partition কৌশল।</li>
+    <li><b>Review:</b> sample data ও কয়েকটি core query লিখে দেখুন schema-তে কতটা সহজ; migration পরিকল্পনা; PII চিহ্নিত।</li>
+  </ol>
+
+  <div class="tip">
+    <p>Senior উত্তরে শুরুতেই প্রশ্ন করুন: "access pattern কী? scale কেমন? consistency requirement কী?" — requirements না জেনে schema আঁকা শুরু করা red flag।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Schema-first না query-first? কোন সময় কোনটা?</li>
+    <li>ORM-এর model থেকে schema auto-generate করা ঠিক? (migration review ছাড়া নয়)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q9 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>E-commerce website-এর database schema design করুন</h2>
+  <div class="say">
+    <p>Core entity: <b>users, addresses, categories, products, inventory, orders, order_items, payments, reviews</b>। মূল সিদ্ধান্ত: (১) <code>order_items</code> হলো orders↔products-এর M:N junction এবং এখানে <b>দাম snapshot</b> রাখা হয়; (২) টাকা <b>integer minor unit (paisa/cent)</b> বা <code>DECIMAL</code>, কখনো <code>FLOAT</code> নয়; (৩) <b>soft delete + audit column</b>; (৪) FK ও query pattern অনুযায়ী <b>index</b>; (৫) <b>inventory</b> আলাদা table (concurrency ও reservation-এর জন্য); (৬) <b>payment idempotency key</b>।</p>
+  </div>
+
+  <pre class="mermaid">
+erDiagram
+  USERS ||--o{ ADDRESSES : has
+  USERS ||--o{ ORDERS : places
+  ORDERS ||--|{ ORDER_ITEMS : contains
+  PRODUCTS ||--o{ ORDER_ITEMS : "sold as"
+  CATEGORIES ||--o{ PRODUCTS : classifies
+  CATEGORIES ||--o{ CATEGORIES : "parent of"
+  PRODUCTS ||--|| INVENTORY : stocked
+  ORDERS ||--o{ PAYMENTS : "paid by"
+  USERS ||--o{ REVIEWS : writes
+  PRODUCTS ||--o{ REVIEWS : receives
+  ORDERS }o--|| ADDRESSES : "ships to"
+  USERS {
+    bigint id PK
+    string email UK
+    string password_hash
+    timestamp deleted_at
+  }
+  PRODUCTS {
+    bigint id PK
+    string sku UK
+    int price_minor
+    bigint category_id FK
+  }
+  ORDER_ITEMS {
+    bigint order_id PK
+    bigint product_id PK
+    int qty
+    int unit_price_minor
+  }
+  PAYMENTS {
+    bigint id PK
+    bigint order_id FK
+    string idempotency_key UK
+    string status
+  }
+  </pre>
+
+  <h3>ডিজাইনের সিদ্ধান্ত ও কারণ</h3>
+  <div class="tablewrap"><table>
+    <tr><th>সিদ্ধান্ত</th><th>কারণ</th></tr>
+    <tr><td><code>price_minor INTEGER</code> (৳১২.৫০ = ১২৫০)</td><td>Float-এ <code>0.1+0.2 ≠ 0.3</code>। Integer minor unit নিখুঁত ও দ্রুত; বা <code>DECIMAL(12,2)</code>। Currency আলাদা column।</td></tr>
+    <tr><td><code>order_items.unit_price_minor</code></td><td>Order-এর সময়ের দাম frozen — product-এর দাম বদলালেও invoice ঠিক থাকে।</td></tr>
+    <tr><td><code>orders.total_minor</code> (denormalized total)</td><td>Report ও payment-এর সময় দ্রুত; কিন্তু order_items থেকে verify করা যায়; discount/shipping/tax আলাদা column।</td></tr>
+    <tr><td>Address আলাদা table + order-এ snapshot</td><td>User ঠিকানা বদলালে পুরনো order-এর shipping ঠিকানা বদলানো চলে না — address row immutable রাখুন বা order-এ copy করুন।</td></tr>
+    <tr><td><code>inventory</code> আলাদা table</td><td>বারবার update হওয়া hot data catalogue থেকে আলাদা; <code>CHECK (qty_on_hand &gt;= 0)</code> overselling ঠেকায়; reservation/warehouse বাড়ানো সহজ।</td></tr>
+    <tr><td>Status = <code>CHECK</code>/enum + state machine</td><td>ভুল status ঢোকা ঠেকায়; transition নিয়ম application-এ।</td></tr>
+    <tr><td>Soft delete <code>deleted_at</code></td><td>Order history ও audit-এর জন্য; কিন্তু unique constraint-এ সমস্যা (partial unique index লাগে) আর query-তে সবসময় filter।</td></tr>
+    <tr><td><code>created_at / updated_at / created_by</code></td><td>Audit, debugging, incremental ETL (<code>updated_at</code> watermark)।</td></tr>
+    <tr><td><code>payments.idempotency_key UNIQUE</code></td><td>Network retry-তে double charge ঠেকায়।</td></tr>
+    <tr><td><code>UNIQUE(user_id, product_id)</code> on reviews</td><td>এক user এক product-এ একবার review।</td></tr>
+  </table></div>
+
+  <h3>Runnable DDL + data (SQLite)</h3>
+<pre><code class="language-sql" data-run data-db="company">PRAGMA foreign_keys = ON;
+
+CREATE TABLE users(
+  id INTEGER PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  deleted_at TEXT                                  -- soft delete
+);
+CREATE TABLE addresses(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  line1 TEXT NOT NULL, city TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1))
+);
+CREATE TABLE categories(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+  parent_id INTEGER REFERENCES categories(id)     -- adjacency list
+);
+CREATE TABLE products(
+  id INTEGER PRIMARY KEY,
+  sku TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  category_id INTEGER NOT NULL REFERENCES categories(id),
+  price_minor INTEGER NOT NULL CHECK (price_minor &gt;= 0),   -- paisa
+  is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE inventory(
+  product_id INTEGER PRIMARY KEY REFERENCES products(id),
+  qty_on_hand INTEGER NOT NULL CHECK (qty_on_hand &gt;= 0)    -- oversell ঠেকায়
+);
+CREATE TABLE orders(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  ship_address_id INTEGER REFERENCES addresses(id),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','paid','shipped','cancelled')),
+  total_minor INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE order_items(
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  qty INTEGER NOT NULL CHECK (qty &gt; 0),
+  unit_price_minor INTEGER NOT NULL,               -- দামের snapshot
+  PRIMARY KEY (order_id, product_id)
+);
+CREATE TABLE payments(
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  amount_minor INTEGER NOT NULL,
+  method TEXT NOT NULL, status TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE
+);
+CREATE TABLE reviews(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+  body TEXT,
+  UNIQUE (user_id, product_id)
+);
+-- Index: FK ও access pattern অনুযায়ী
+CREATE INDEX idx_orders_user_created ON orders(user_id, created_at);
+CREATE INDEX idx_products_category   ON products(category_id);
+CREATE INDEX idx_order_items_product ON order_items(product_id);
+
+INSERT INTO users(id,email,password_hash,full_name) VALUES (1,'anika@x.com','argon2$...','Anika');
+INSERT INTO categories VALUES (1,'Electronics',NULL),(2,'Keyboards',1);
+INSERT INTO products VALUES (1,'KB-1','Keyboard',2,120000,1),(2,'MS-1','Mouse',2,60000,1);
+INSERT INTO inventory VALUES (1,40),(2,15);
+INSERT INTO orders(id,user_id,status,total_minor) VALUES (1,1,'paid',300000);
+INSERT INTO order_items VALUES (1,1,2,120000),(1,2,1,60000);
+
+-- দাম বদলালো — পুরনো invoice অক্ষত?
+UPDATE products SET price_minor = 150000 WHERE id = 1;
+
+SELECT o.id AS order_id, p.name, i.qty,
+       i.unit_price_minor AS price_then, p.price_minor AS price_now,
+       i.qty * i.unit_price_minor AS line_total_then
+FROM orders o
+JOIN order_items i ON i.order_id = o.id
+JOIN products p    ON p.id = i.product_id;</code></pre>
+  <p>নিজে চেষ্টা করুন: শেষে <code>UPDATE inventory SET qty_on_hand = -1 WHERE product_id = 1;</code> যোগ করুন — <code>CHECK</code> constraint error দেবে। Overselling-এর concurrent সমস্যা (দুই user একসাথে শেষ item কিনছে) সমাধান <a href="db-transactions.html">Transactions পেজে</a> (<code>UPDATE … WHERE qty_on_hand &gt;= ?</code> বা <code>SELECT … FOR UPDATE</code>)।</p>
+
+  <div class="note">
+    <p>Dialect: MySQL/PostgreSQL-এ <code>INTEGER PRIMARY KEY</code>-এর জায়গায় <code>BIGINT GENERATED ALWAYS AS IDENTITY</code> (PG) বা <code>BIGINT AUTO_INCREMENT</code> (MySQL); <code>TEXT</code> timestamp-এর বদলে <code>TIMESTAMPTZ</code>/<code>DATETIME</code>; PostgreSQL-এ soft-delete-aware unique: <code>CREATE UNIQUE INDEX ON users(email) WHERE deleted_at IS NULL</code> (partial index)।</p>
+  </div>
+
+  <div class="warn">
+    <p><b>Interview trap:</b> Product table-এ <code>category_name</code>, <code>stock</code>, <code>avg_rating</code> সব ঢুকিয়ে দেওয়া; address-কে user table-এর এক column বানানো; দাম float-এ রাখা; order_items-এ price না রাখা; password plain/MD5 রাখা। এই পাঁচটি ভুল শুনলে interviewer সঙ্গে সঙ্গে ধরে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Product variant (size/color) কীভাবে? (<code>product</code> + <code>product_variants(sku, attributes)</code>; বা EAV/jsonb — trade-off)</li>
+    <li>Multi-currency, discount/coupon, tax কোথায়?</li>
+    <li>Shopping cart কোথায় রাখবেন? (DB table বনাম Redis)</li>
+    <li>Order cancel হলে inventory ফেরত — কীভাবে atomic রাখবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q10 ============ -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Hierarchical data কীভাবে model করবেন? (Adjacency list, Materialized path, Nested set, Closure table)</h2>
+  <div class="say">
+    <p>চারটি প্রধান pattern: <b>Adjacency List</b> (<code>parent_id</code>; সহজ, write সস্তা, subtree query-তে <b>recursive CTE</b> লাগে), <b>Materialized Path</b> (<code>path='/1/4/9/'</code>; subtree = <code>LIKE</code> prefix), <b>Nested Set</b> (<code>lft, rgt</code>; subtree read দ্রুত কিন্তু insert/move ব্যয়বহুল), <b>Closure Table</b> (সব ancestor-descendant জুটি আলাদা table-এ; flexible query, বেশি storage)। আধুনিক RDBMS-এ recursive CTE থাকায় adjacency list-ই default পছন্দ।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Pattern</th><th>Subtree query</th><th>Insert/Move</th><th>Storage</th><th>কখন</th></tr>
+    <tr><td>Adjacency List</td><td>Recursive CTE (ঠিক আছে)</td><td>খুব সহজ</td><td>ন্যূনতম</td><td>Org chart, comment tree, সাধারণ category</td></tr>
+    <tr><td>Materialized Path</td><td><code>WHERE path LIKE '/1/4/%'</code> (index-friendly prefix)</td><td>সহজ; subtree move-এ path rewrite</td><td>path string</td><td>Read-heavy tree, breadcrumb</td></tr>
+    <tr><td>Nested Set</td><td><code>lft BETWEEN …</code> — খুব দ্রুত</td><td>ব্যয়বহুল (অনেক row renumber)</td><td>২ int</td><td>প্রায় read-only tree</td></tr>
+    <tr><td>Closure Table</td><td>সাধারণ join</td><td>Moderate (জুটি insert/delete)</td><td>O(n·depth)</td><td>Depth query, multiple parent, reporting</td></tr>
+  </table></div>
+
+  <h3>Runnable — company preset-এর <code>manager_id</code> দিয়ে Recursive CTE</h3>
+  <p>Rahim ও Rony-র <code>manager_id</code> NULL (root)। নিচের query পুরো org tree depth ও path সহ দেখায়।</p>
+<pre><code class="language-sql" data-run data-db="company">WITH RECURSIVE org(id, name, manager_id, depth, path) AS (
+  SELECT id, name, manager_id, 0, name
+  FROM employees WHERE manager_id IS NULL            -- anchor: root
+  UNION ALL
+  SELECT e.id, e.name, e.manager_id, o.depth + 1, o.path || ' &gt; ' || e.name
+  FROM employees e JOIN org o ON e.manager_id = o.id -- recursive step
+)
+SELECT substr('        ', 1, depth*2) || name AS tree, depth, path
+FROM org
+ORDER BY path;</code></pre>
+  <p>এবার শুধু Rahim-এর subordinate (subtree) গুনে দেখুন:</p>
+<pre><code class="language-sql" data-run data-db="company">WITH RECURSIVE sub(id) AS (
+  SELECT id FROM employees WHERE id = 1
+  UNION ALL
+  SELECT e.id FROM employees e JOIN sub s ON e.manager_id = s.id
+)
+SELECT COUNT(*) - 1 AS total_reports FROM sub;   -- নিজেকে বাদ</code></pre>
+
+  <h3>Materialized Path ও Closure Table</h3>
+<pre><code class="language-sql" data-run data-db="company">CREATE TABLE cat(id INTEGER PRIMARY KEY, name TEXT, path TEXT);   -- materialized path
+INSERT INTO cat VALUES
+ (1,'Electronics','/1/'),
+ (2,'Computers','/1/2/'),
+ (3,'Laptops','/1/2/3/'),
+ (4,'Phones','/1/4/');
+-- Electronics-এর সব descendant:
+SELECT name FROM cat WHERE path LIKE '/1/%' AND id &lt;&gt; 1;
+
+-- Closure table: (ancestor, descendant, depth)
+CREATE TABLE cat_closure(anc INTEGER, des INTEGER, depth INTEGER, PRIMARY KEY(anc, des));
+INSERT INTO cat_closure VALUES
+ (1,1,0),(2,2,0),(3,3,0),(4,4,0),
+ (1,2,1),(2,3,1),(1,3,2),(1,4,1);
+-- Electronics-এর subtree — কোনো recursion ছাড়া:
+SELECT c.name, k.depth FROM cat_closure k JOIN cat c ON c.id = k.des
+WHERE k.anc = 1 AND k.depth &gt; 0 ORDER BY k.depth, c.name;</code></pre>
+
+  <div class="note">
+    <p>Dialect: PostgreSQL-এ <code>ltree</code> extension materialized path-কে first-class বানায় (GiST index, <code>@&gt;</code> operator)। SQL Server-এ <code>hierarchyid</code> type আছে। MySQL 8+, PostgreSQL, SQL Server, SQLite সবাই recursive CTE সমর্থন করে (SQL Server-এ <code>WITH</code> — <code>RECURSIVE</code> keyword ছাড়া)। Recursive CTE-তে cycle থাকলে infinite loop: depth limit বা visited path check রাখুন (PostgreSQL 14+ <code>CYCLE</code> clause)।</p>
+  </div>
+
+  <div class="why">
+    <p>Adjacency list-এ subtree বের করতে প্রতি level-এ একটি index-lookup join হয় — depth d হলে d ধাপ। Materialized path-এ এক index range scan; কিন্তু path string update করতে subtree জুড়ে write। Nested set-এ read সবচেয়ে সস্তা, কিন্তু একটি node insert করলে পরবর্তী সব node-এর lft/rgt বদলায় — write-heavy tree-তে ভয়ংকর।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Comment thread (Reddit-style) কোন pattern-এ? (adjacency list + path/ltree)</li>
+    <li>Category tree-তে একটি node একাধিক parent হলে? (DAG → closure table বা edge table)</li>
+    <li>Graph-heavy হলে কখন Neo4j? (<a href="db-nosql-distributed.html">NoSQL পেজ</a>)</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q11 ============ -->
+<section class="qa" data-level="senior">
+  <h2>Highly scalable application-এর জন্য schema design considerations</h2>
+  <div class="say">
+    <p>Scalable schema মানে আজকের সঠিকতার সাথে <b>কাল বড় হওয়ার পথ খোলা রাখা</b>: ছোট ও stable PK, shard/partition key-সচেতন design, hot row এড়ানো, write path সহজ, idempotent operation, cross-entity transaction কমানো, আর read scale-এর জন্য replica/cache-friendly query। আর সবার আগে — <b>premature optimization এড়ানো</b>; বেশির ভাগ system একটি ভালোভাবে index করা PostgreSQL/MySQL-এ লক্ষ লক্ষ user সামলায়।</p>
+  </div>
+
+  <h3>Key নির্বাচন: bigint বনাম UUID</h3>
+  <div class="tablewrap"><table>
+    <tr><th></th><th>BIGINT auto-increment</th><th>UUID v4 (random)</th><th>UUID v7 / ULID / Snowflake</th></tr>
+    <tr><td>আকার</td><td>8 byte</td><td>16 byte</td><td>16 / 8 byte</td></tr>
+    <tr><td>Index locality</td><td>চমৎকার — সবসময় ডানদিকে append</td><td>খারাপ — random page split, cache miss, বেশি fragmentation</td><td>ভালো — time-ordered prefix</td></tr>
+    <tr><td>Distributed generation</td><td>Central sequence — bottleneck/single point</td><td>যেকোনো node, coordination ছাড়া</td><td>যেকোনো node, ordered</td></tr>
+    <tr><td>Guess করা যায়?</td><td>হ্যাঁ — enumeration attack (<code>/orders/1001</code>)</td><td>না</td><td>না (সময় leak হতে পারে)</td></tr>
+    <tr><td>Merge/multi-region</td><td>conflict</td><td>নিরাপদ</td><td>নিরাপদ</td></tr>
+  </table></div>
+  <p>পরামর্শ: internal PK <code>bigint</code>, public-facing ID হিসেবে আলাদা UUID/slug কলাম; বা multi-node হলে time-ordered ID (UUIDv7, Snowflake)। InnoDB-তে random UUID PK বিশেষভাবে ক্ষতিকর কারণ clustered index এবং প্রতিটি secondary index PK বহন করে।</p>
+
+  <h3>চেকলিস্ট</h3>
+  <ul>
+    <li><b>Partition/Shard key আগে ভাবুন:</b> <code>tenant_id</code> / <code>user_id</code> — বেশির ভাগ query যে key-তে filter করে সেটাই। সব table-এ <code>tenant_id</code> থাকলে পরে shard করা সহজ। (বিস্তারিত: <a href="db-nosql-distributed.html">Sharding ও Partitioning</a>)</li>
+    <li><b>Hot row এড়ান:</b> একটি row-এ সবাই write (global counter, "total_users")। সমাধান — counter shard, append-only event + async aggregate, Redis।</li>
+    <li><b>Append-only/immutable data</b> (events, ledger) — update-এর চেয়ে insert সস্তা ও replay-যোগ্য। Balance = ledger-এর sum, বা ledger + snapshot।</li>
+    <li><b>Idempotency:</b> retry-safe করতে <code>idempotency_key UNIQUE</code>; <code>INSERT … ON CONFLICT DO NOTHING</code>।</li>
+    <li><b>Wide table/Big blob এড়ান:</b> বড় file object storage-এ, DB-তে URL। বড় TEXT/JSON hot table থেকে আলাদা।</li>
+    <li><b>Time-series/log table:</b> time-based partition, retention policy (partition drop = O(1) delete)।</li>
+    <li><b>Cross-table transaction কমান:</b> যে data একসাথে বদলায় তা একই aggregate/shard-এ রাখুন।</li>
+    <li><b>Read scale:</b> read replica + cache; stale read সহনীয় কোথায় তা আগে ঠিক করুন।</li>
+    <li><b>Schema evolution:</b> nullable column যোগ + backfill, expand/contract (<a href="db-ops.html">schema change পদ্ধতি</a>)।</li>
+    <li><b>Tenant isolation:</b> shared schema + <code>tenant_id</code> (সস্তা) / schema-per-tenant / DB-per-tenant (শক্তিশালী isolation, ব্যয়বহুল)।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"Scalable মানে NoSQL/microservice/sharding" — junior চিন্তা। Senior উত্তর: আগে <b>measure → index → query tuning → cache → read replica → vertical scale → partition → সবশেষে shard</b>। Sharding সবচেয়ে বেশি ব্যয় ডেকে আনে (cross-shard join/transaction, resharding)।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Auto-increment ID-র সমস্যা sharded সিস্টেমে কী? (global uniqueness, bottleneck)</li>
+    <li>Multi-tenant SaaS-এ row-level security কীভাবে?</li>
+  </ul></div>
+</section>
+
+<!-- ============ Q12 ============ -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>OLTP বনাম OLAP — পার্থক্য কী? (Star/Snowflake schema ঝলক)</h2>
+  <div class="say">
+    <p><b>OLTP</b> (Online Transaction Processing) দিনের কাজ — অসংখ্য ছোট, দ্রুত read/write transaction (order দেওয়া, payment)। <b>OLAP</b> (Online Analytical Processing) বিশ্লেষণ — কম সংখ্যক ভারী, read-heavy query যা বিপুল data aggregate করে (মাসিক sales trend)। OLTP: <b>normalized, row-store</b>; OLAP: <b>denormalized (star schema), column-store</b>।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>OLTP</th><th>OLAP</th></tr>
+    <tr><td>উদ্দেশ্য</td><td>Business operation চালানো</td><td>Decision support, analytics</td></tr>
+    <tr><td>Query</td><td>ছোট, point lookup, <code>INSERT/UPDATE</code></td><td>জটিল aggregate, বড় scan, join</td></tr>
+    <tr><td>Data volume</td><td>GB–TB, current data</td><td>TB–PB, historical</td></tr>
+    <tr><td>Schema</td><td>Normalized (3NF)</td><td>Denormalized — star/snowflake</td></tr>
+    <tr><td>Storage</td><td>Row-oriented</td><td>Column-oriented (Parquet, Redshift, BigQuery, ClickHouse)</td></tr>
+    <tr><td>Latency লক্ষ্য</td><td>মিলিসেকেন্ড</td><td>সেকেন্ড–মিনিট</td></tr>
+    <tr><td>Concurrency</td><td>হাজার হাজার ছোট transaction</td><td>অল্প কিছু ভারী query</td></tr>
+    <tr><td>Consistency/ACID</td><td>কঠোর ACID জরুরি</td><td>Batch load, eventual-ok</td></tr>
+    <tr><td>Example</td><td>PostgreSQL, MySQL, Oracle</td><td>Snowflake, BigQuery, Redshift, ClickHouse</td></tr>
+  </table></div>
+
+  <pre class="mermaid">
+flowchart LR
+  A["OLTP DB<br/>(Postgres/MySQL)"] -->|"ETL / ELT / CDC"| B["Staging area"]
+  B --> C[("Data Warehouse<br/>star schema, columnar")]
+  C --> D["BI / Dashboard<br/>(OLAP queries)"]
+  A -.-> E["Application<br/>(ছোট transaction)"]
+  </pre>
+
+  <p><b>Star schema:</b> কেন্দ্রে একটি <i>fact table</i> (sales — measure: amount, qty) আর চারপাশে <i>dimension table</i> (date, product, customer, store)। <b>Snowflake:</b> dimension-ও আরও normalize করা। বিস্তারিত ER, SCD (slowly changing dimension) ও ETL: <a href="db-ops.html">Security, Backup, ETL ও Cloud পেজে</a>।</p>
+
+  <div class="warn">
+    <p>Production OLTP database-এ ভারী analytical query চালাবেন না — long scan buffer cache নষ্ট করে, lock/replication lag বাড়ায়। সমাধান: read replica বা CDC দিয়ে warehouse-এ পাঠানো; HTAP system (TiDB, SingleStore, Citus) এ দুটো মেলানোর চেষ্টা করে, তবে trade-off আছে।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Column store analytics-এ দ্রুত কেন? (শুধু দরকারি column পড়ে, ভালো compression, vectorized execution)</li>
+    <li>Reporting query OLTP-তে চালাতেই হলে কী করবেন?</li>
+  </ul></div>
+</section>
+
+<!-- ============ QUIZ ============ -->
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) <code>orders(order_id, product_id, qty, product_name)</code>-এর PK <code>(order_id, product_id)</code>। <code>product_id → product_name</code> থাকলে এটি কোন normal form ভঙ্গ করে?</p>
+  <ul>
+    <li>1NF</li>
+    <li data-correct>2NF — partial dependency (key-র অংশ থেকে non-key attribute)</li>
+    <li>3NF — transitive dependency</li>
+    <li>কোনোটিই নয়</li>
+  </ul>
+  <div class="explain"><code>product_name</code> composite key-র শুধু একটি অংশ (<code>product_id</code>) এর উপর নির্ভরশীল — এটাই partial dependency, 2NF ভঙ্গ। সমাধান: PRODUCTS table আলাদা।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) E-commerce-এ product-এর দাম বদলালো। পুরনো order-এর invoice-এ কোন দাম দেখানো উচিত, আর এজন্য কী করতে হবে?</p>
+  <ul>
+    <li>Product-এর বর্তমান দাম — join করেই পাওয়া যায়</li>
+    <li data-correct>Order-এর সময়ের দাম — <code>order_items</code>-এ <code>unit_price</code> snapshot রাখতে হবে</li>
+    <li>দাম বদলানো নিষিদ্ধ করতে হবে</li>
+    <li>Trigger দিয়ে পুরনো সব order-এর দাম বদলে দিতে হবে</li>
+  </ul>
+  <div class="explain">Invoice একটি ঐতিহাসিক fact। এই snapshot denormalization-এর ভুল নয় — এটি একটি আলাদা fact (সেই সময়ের দাম)।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) <code>teaching(student, course, instructor)</code>-এ <code>instructor → course</code> সত্য এবং candidate key <code>(student, course)</code> ও <code>(student, instructor)</code>। Table-টি কোন অবস্থায়?</p>
+  <ul>
+    <li>2NF ভঙ্গ</li>
+    <li data-correct>3NF সন্তুষ্ট কিন্তু BCNF ভঙ্গ</li>
+    <li>BCNF সন্তুষ্ট</li>
+    <li>1NF ভঙ্গ</li>
+  </ul>
+  <div class="explain"><code>course</code> একটি prime attribute, তাই 3NF চলে। কিন্তু determinant <code>instructor</code> superkey নয়, BCNF ভঙ্গ।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) বড় distributed system-এ কেন random UUID v4 কে clustered PK হিসেবে ব্যবহার করা ঝুঁকিপূর্ণ হতে পারে (InnoDB)?</p>
+  <ul>
+    <li>UUID unique নয়</li>
+    <li data-correct>Random insert-এ B-Tree page split ও cache locality নষ্ট; প্রতিটি secondary index-ও বড় PK বহন করে</li>
+    <li>UUID সূত্র ধরে data encrypt হয়ে যায়</li>
+    <li>MySQL UUID সমর্থন করে না</li>
+  </ul>
+  <div class="explain">Time-ordered ID (UUIDv7/ULID/Snowflake) বা bigint PK + আলাদা public UUID কলাম ভালো সমাধান।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Org chart-এ "কোনো manager-এর অধীনে সব subordinate" বের করার জন্য, write-সস্তা এবং আধুনিক DB-তে সবচেয়ে সাধারণ পছন্দ কোনটি?</p>
+  <ul>
+    <li data-correct>Adjacency list + recursive CTE</li>
+    <li>Nested set (প্রতিদিন অনেক hire/transfer হলেও)</li>
+    <li>প্রতি level-এ আলাদা table</li>
+    <li>CSV string-এ সব id রাখা</li>
+  </ul>
+  <div class="explain">Adjacency list-এ write trivial; recursive CTE subtree সমস্যা মেটায়। Nested set update-এ ব্যয়বহুল। CSV string 1NF ভাঙে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) "Query slow, তাই সঙ্গে সঙ্গে denormalize করব" — সবচেয়ে ভালো প্রথম পদক্ষেপ কী?</p>
+  <ul>
+    <li>Column duplicate করা</li>
+    <li data-correct><code>EXPLAIN</code> দেখে missing index/ভুল plan যাচাই করা</li>
+    <li>NoSQL-এ migrate</li>
+    <li>RAM বাড়ানো</li>
+  </ul>
+  <div class="explain">Denormalization sync-এর ঝুঁকি আনে; আগে measure ও index। এটা পরের অস্ত্র।</div>
+</div>
+
+<!-- ============ FLASHCARDS ============ -->
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">1NF / 2NF / 3NF এক লাইনে?</div><div class="b">1NF: atomic cell। 2NF: পুরো key-র উপর নির্ভর (partial নয়)। 3NF: শুধু key-র উপর নির্ভর (transitive নয়)।</div></div>
+  <div class="fcard"><div class="f">BCNF শর্ত?</div><div class="b">প্রতিটি non-trivial FD <code>X → Y</code>-তে X একটি superkey।</div></div>
+  <div class="fcard"><div class="f">M:N কীভাবে implement?</div><div class="b">Junction table: দুই FK + composite PK/UNIQUE + সম্পর্কের extra attribute।</div></div>
+  <div class="fcard"><div class="f">Referential integrity?</div><div class="b">প্রতিটি FK value parent-এ আছে বা NULL — orphan row অসম্ভব।</div></div>
+  <div class="fcard"><div class="f">Update/Insert/Delete anomaly?</div><div class="b">Redundant data-তে: কিছু copy বদলানো, অন্য তথ্য ছাড়া insert অসম্ভব, মুছতে গিয়ে অন্য তথ্য হারানো।</div></div>
+  <div class="fcard"><div class="f">Denormalize কখন?</div><div class="b">Measure করে প্রমাণিত read bottleneck, reporting, precomputed aggregate, historical snapshot। Sync-দায়িত্ব নিয়ে।</div></div>
+  <div class="fcard"><div class="f">টাকা কীভাবে রাখবেন?</div><div class="b">Integer minor unit (paisa) বা DECIMAL(p,s); কখনো FLOAT নয়; currency আলাদা column।</div></div>
+  <div class="fcard"><div class="f">Hierarchy-র ৪ pattern?</div><div class="b">Adjacency list, materialized path, nested set, closure table। Default: adjacency + recursive CTE।</div></div>
+  <div class="fcard"><div class="f">OLTP vs OLAP?</div><div class="b">OLTP: ছোট ACID transaction, normalized, row-store। OLAP: ভারী aggregate, denormalized star, column-store।</div></div>
+  <div class="fcard"><div class="f">Conceptual/Logical/Physical?</div><div class="b">Business view → table/key/normalization → type/index/partition (DBMS-specific)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Entity → table, attribute → column; 1:N-এ FK "many" পাশে; M:N-এ junction table।</li>
+  <li>Constraint-ই শেষ সুরক্ষা: PK, FK, UNIQUE, NOT NULL, CHECK। SQLite-এ <code>PRAGMA foreign_keys=ON</code> ভুলবেন না।</li>
+  <li>Normalization = FD ঠিক করা; "the key, the whole key, nothing but the key"।</li>
+  <li>Partial dependency → 2NF; transitive → 3NF; non-superkey determinant → BCNF; independent MVD → 4NF।</li>
+  <li>Lossless join সবসময় লাগবে; dependency preservation আদর্শ কিন্তু BCNF-এ মাঝেমধ্যে হারায়।</li>
+  <li>Denormalize শুধু measure করার পর; sync কৌশল ঠিক করে; snapshot ≠ denormalization।</li>
+  <li>E-commerce: price snapshot, money integer, inventory আলাদা, soft delete + audit, idempotency key, FK index।</li>
+  <li>Tree: adjacency list + recursive CTE (default); path/closure read-heavy-তে।</li>
+  <li>Scalable design: ছোট PK, shard-key-aware, hot row এড়ানো, idempotent, append-only — আর আগে index/cache/replica।</li>
+  <li>OLTP (normalized, row) ≠ OLAP (star, column); analytics OLTP-তে চালাবেন না।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  function T(name,cols,pk,rows,note){return {name:name,cols:cols,pk:pk,rows:rows,note:note||""};}
+  var SC=[
+    { name:"Order sheet", steps:[
+      { title:"0NF — repeating group (items এক cell-এ)",
+        desc:"একই cell-এ একাধিক item: query ও update দুটোই কষ্টকর।",
+        tables:[T("ORDER_SHEET",["order_id","order_date","cust_id","cust_name","cust_city","items"],["order_id"],[
+          ["O1","2024-01-05","C1","Anika","Dhaka","P1 Keyboard 1200×2; P2 Mouse 600×1"],
+          ["O2","2024-02-11","C1","Anika","Dhaka","P1 Keyboard 1200×1"],
+          ["O3","2024-02-14","C2","Bashir","Chattogram","P3 Monitor 15000×1"]])],
+        anomalies:["✗ 'Mouse আছে এমন order' খুঁজতে string parse লাগবে","✗ item-এর দাম বদলাতে text edit","✗ 1NF ভঙ্গ: cell atomic নয়"],
+        tryText:"UPDATE: Keyboard-এর দাম 1200→1300 করতে হলে items text-এর ভেতরে খুঁজে 2টি row-এর string edit করতে হবে — error-prone, SQL দিয়ে সরাসরি অসম্ভব." },
+      { title:"1NF — atomic row, key = (order_id, product_id)",
+        desc:"প্রতি (order, product)-এ এক row। কিন্তু প্রচুর redundancy।",
+        tables:[T("ORDER_FLAT",["order_id*","product_id*","order_date","cust_id","cust_name","cust_city","product_name","unit_price","qty"],["order_id","product_id"],[
+          ["O1","P1","2024-01-05","C1","Anika","Dhaka","Keyboard","1200","2"],
+          ["O1","P2","2024-01-05","C1","Anika","Dhaka","Mouse","600","1"],
+          ["O2","P1","2024-02-11","C1","Anika","Dhaka","Keyboard","1200","1"],
+          ["O3","P3","2024-02-14","C2","Bashir","Chattogram","Monitor","15000","1"]])],
+        anomalies:["✓ cell atomic, SQL-এ query সম্ভব","✗ Update: Anika-র city 3টি row-এ","✗ Insert: order ছাড়া নতুন product রাখা যায় না","✗ Delete: O3 মুছলে Monitor ও Bashir দুটোই হারায়"],
+        tryText:"UPDATE: Anika Khulna-য় গেল → 3টি row update (O1/P1, O1/P2, O2/P1)। একটি মিস হলে Dhaka ও Khulna দুটোই থাকবে (update anomaly).\nINSERT: নতুন product 'Webcam' — order_id/product_id key-র order_id নেই → insert অসম্ভব (insert anomaly).\nDELETE: O3 মুছলে Bashir ও Monitor-এর তথ্য চিরতরে হারায় (delete anomaly)." },
+      { title:"2NF — partial dependency সরানো",
+        desc:"order_date, cust_*  শুধু order_id-র উপর; product_name, unit_price শুধু product_id-র উপর — আলাদা table।",
+        tables:[
+          T("ORDERS",["order_id*","order_date","cust_id","cust_name","cust_city"],["order_id"],[["O1","2024-01-05","C1","Anika","Dhaka"],["O2","2024-02-11","C1","Anika","Dhaka"],["O3","2024-02-14","C2","Bashir","Chattogram"]]),
+          T("PRODUCTS",["product_id*","product_name","unit_price"],["product_id"],[["P1","Keyboard","1200"],["P2","Mouse","600"],["P3","Monitor","15000"]]),
+          T("ORDER_ITEMS",["order_id*","product_id*","qty"],["order_id","product_id"],[["O1","P1","2"],["O1","P2","1"],["O2","P1","1"],["O3","P3","1"]])],
+        anomalies:["✓ Product insert/delete স্বাধীন, দাম এক জায়গায়","✗ ORDERS-এ cust_name/cust_city এখনও repeat (O1, O2-তে Anika) — transitive: order_id → cust_id → cust_name"],
+        tryText:"Product 'Webcam' এখন PRODUCTS-এ সরাসরি insert করা যায় ✓.\nকিন্তু Anika-র city বদলাতে ORDERS-এর ২টি row update — update anomaly এখনও আছে (transitive dependency)." },
+      { title:"3NF — transitive dependency সরানো",
+        desc:"cust_id → cust_name, cust_city: customer আলাদা table। (বাস্তবে order_items-এ price snapshot আলাদা কলাম রাখুন!)",
+        tables:[
+          T("CUSTOMERS",["cust_id*","cust_name","cust_city"],["cust_id"],[["C1","Anika","Dhaka"],["C2","Bashir","Chattogram"]]),
+          T("ORDERS",["order_id*","order_date","cust_id→"],["order_id"],[["O1","2024-01-05","C1"],["O2","2024-02-11","C1"],["O3","2024-02-14","C2"]]),
+          T("PRODUCTS",["product_id*","product_name","unit_price"],["product_id"],[["P1","Keyboard","1200"],["P2","Mouse","600"],["P3","Monitor","15000"]]),
+          T("ORDER_ITEMS",["order_id*","product_id*","qty"],["order_id","product_id"],[["O1","P1","2"],["O1","P2","1"],["O2","P1","1"],["O3","P3","1"]])],
+        anomalies:["✓ Update: Anika-র city এক row","✓ Insert: customer/product order ছাড়াই","✓ Delete: order মুছলে customer/product অক্ষত","⚠ এখন join লাগে — read-heavy হলে selective denormalize"],
+        tryText:"UPDATE customers SET cust_city='Khulna' WHERE cust_id='C1' → ১টি row বদলায়, সব order স্বয়ংক্রিয়ভাবে নতুন city দেখে ✓.\nDELETE order O3 → Bashir ও Monitor অক্ষত ✓." }
+    ]},
+    { name:"Teaching", steps:[
+      { title:"3NF-এ আছে, কিন্তু BCNF ভঙ্গ",
+        desc:"instructor → course (প্রতি instructor এক course)। Keys: (student,course) ও (student,instructor)। instructor superkey নয়।",
+        tables:[T("TEACHING",["student*","course","instructor*"],["student","course"],[["Anika","DBMS","Dr. Rahman"],["Bashir","DBMS","Dr. Rahman"],["Anika","Algo","Dr. Sultana"]])],
+        anomalies:["✗ Update: Dr. Rahman-এর course বদলালে বহু row","✗ Insert: কোনো student ছাড়া 'Dr. Karim পড়ান OS' রাখা যায় না","✗ Delete: Dr. Sultana-র একমাত্র student চলে গেলে 'Dr. Sultana পড়ান Algo' তথ্যটিই হারায়"],
+        tryText:"Dr. Rahman এখন 'Networks' পড়ান → DBMS-এর সব row (Anika, Bashir) update করতে হবে।\nনতুন instructor Dr. Karim (course: OS) কোনো student নেই → insert করা যায় না।" },
+      { title:"BCNF — decomposition",
+        desc:"INSTRUCTOR_COURSE(instructor PK, course) + STUDENT_INSTRUCTOR(student, instructor)। Lossless ✓, কিন্তু (student,course)→instructor আর এক table-এ check হয় না (dependency preserving ✗)।",
+        tables:[
+          T("INSTRUCTOR_COURSE",["instructor*","course"],["instructor"],[["Dr. Rahman","DBMS"],["Dr. Sultana","Algo"]]),
+          T("STUDENT_INSTRUCTOR",["student*","instructor*"],["student","instructor"],[["Anika","Dr. Rahman"],["Bashir","Dr. Rahman"],["Anika","Dr. Sultana"]])],
+        anomalies:["✓ Course বদল এক row-এ","✓ Instructor student ছাড়াও থাকতে পারে","⚠ 'student একই course-এ দুই instructor পাবে না' নিয়ম এখন application/trigger দিয়ে"],
+        tryText:"Dr. Rahman-এর course = Networks → ১টি row update ✓.\nDr. Karim (OS) insert → INSTRUCTOR_COURSE-এ ঠিক আছে ✓.\nট্রেড-অফ: নিয়ম 'একই student একই course-এ একজনই instructor' DB constraint দিয়ে আর সহজে enforce করা যায় না।" }
+    ]}
+  ];
+  var sc=0, step=-1;
+  var $=function(id){return document.getElementById(id);};
+  function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+  function tbl(t){
+    var h='<div style="margin:8px 0"><b style="color:var(--accent)">'+esc(t.name)+'</b><div class="tablewrap"><table><tr>'+
+      t.cols.map(function(c){return '<th>'+esc(c)+'</th>';}).join("")+'</tr>'+
+      t.rows.map(function(r){return '<tr>'+r.map(function(v){return '<td>'+esc(v)+'</td>';}).join("")+'</tr>';}).join("")+'</table></div></div>';
+    return h;
+  }
+  function draw(){
+    var S=SC[sc].steps;
+    if(step<0){
+      $("nzTables").innerHTML='<span style="color:var(--ink-3)">"পরের ধাপ" চাপুন।</span>';
+      $("nzStep").textContent="শুরু"; $("nzLog").textContent="শুরু করতে \"পরের ধাপ\" চাপুন।"; return;
+    }
+    var s=S[step];
+    $("nzStep").textContent="ধাপ "+(step+1)+"/"+S.length;
+    $("nzTables").innerHTML='<p><b>'+esc(s.title)+'</b><br>'+esc(s.desc)+'</p>'+s.tables.map(tbl).join("")+
+      '<div>'+s.anomalies.map(function(a){var c=a.charAt(0)==="✓"?"g":(a.charAt(0)==="✗"?"r":"y");return '<span class="pill '+c+'" style="margin:2px 4px 2px 0;display:inline-block">'+esc(a)+'</span>';}).join("")+'</div>';
+    $("nzLog").textContent="ধাপ "+(step+1)+": "+s.title+"\n'Anomaly চেষ্টা করুন' চাপুন।";
+  }
+  $("nzNext").onclick=function(){ if(step<SC[sc].steps.length-1) step++; draw(); };
+  $("nzPrev").onclick=function(){ if(step>-1) step--; draw(); };
+  $("nzReset").onclick=function(){ step=-1; draw(); };
+  $("nzSc").onchange=function(){ sc=parseInt(this.value,10)||0; step=-1; draw(); };
+  $("nzTry").onclick=function(){
+    if(step<0){ $("nzLog").textContent="আগে একটি ধাপে যান।"; return; }
+    $("nzLog").textContent=SC[sc].steps[step].tryText;
+  };
+  draw();
+})();
+</script>
+</body>
+</html>

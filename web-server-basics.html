@@ -1,0 +1,1296 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Server, WSGI/ASGI ও Request Lifecycle — Python Interview Notebook</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-page="web-server-basics">
+<main id="content">
+
+<header class="page-head">
+  <span class="kicker">Web Backend · Server-Side Django &amp; FastAPI · ১</span>
+  <h1>Server, WSGI/ASGI ও Request Lifecycle</h1>
+  <p class="lead">"Django/FastAPI কীভাবে request handle করে?" — এই প্রশ্নের উত্তর শুধু "view চলে, response যায়" নয়। Senior interview-এ আশা করা হয় আপনি socket থেকে শুরু করে Nginx, Gunicorn/Uvicorn, WSGI/ASGI, middleware, routing, dependency, validation, view, serialization পর্যন্ত পুরো পথ আঁকতে পারবেন — এবং কোথায় কোথায় bottleneck ও trap আছে বলতে পারবেন।</p>
+  <div class="meta-row"><span>⏱ ~৪৫ মিনিট</span><span>🎯 Mid → Senior</span><span>📌 ১২টি প্রশ্ন + Quiz + ২টি Interactive Widget</span></div>
+</header>
+
+<div class="note">
+  <p><b>এই পেজের মূল ছবি:</b> Production-এ একটি HTTP request-এর পুরো যাত্রা। নিচের diagram চোখ বন্ধ করে আঁকতে পারলে "General" আর "Request Lifecycle" সেকশনের প্রায় সব প্রশ্ন আপনার আয়ত্তে।</p>
+</div>
+
+<pre class="mermaid">
+flowchart LR
+  C["Client<br/>(Browser / App)"] -->|"HTTPS (TLS)"| N["Nginx<br/>(reverse proxy)"]
+  N -->|"HTTP / unix socket"| G["Gunicorn / Uvicorn<br/>(application server)"]
+  G --> W["WSGI / ASGI<br/>interface"]
+  W --> F["Framework<br/>(Django / Starlette)"]
+  F --> M["Middleware chain"]
+  M --> R["URL router"]
+  R --> V["View / Endpoint"]
+  V --> D[("DB / Cache / API")]
+  V --> RS["Response"]
+  RS --> N
+</pre>
+
+<!-- ===================== Q1 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Django/FastAPI server level-এ HTTP request কীভাবে handle করে?</h2>
+  <div class="say">
+    <p>Django বা FastAPI নিজে কখনোই socket খুলে TCP connection accept করে না। একটি <b>application server</b> (Gunicorn, Uvicorn, Daphne, Hypercorn) port-এ listen করে, raw bytes থেকে HTTP parse করে, তারপর <b>WSGI/ASGI interface</b>-এর মাধ্যমে framework-কে ডাকে। সামনে সাধারণত একটি <b>reverse proxy (Nginx)</b> থাকে যে TLS, static file, buffering ও load balancing দেখে। Framework শুধু "Python callable" — server তাকে request দেয়, সে response ফেরত দেয়।</p>
+  </div>
+
+  <h3>স্তরগুলো (layers)</h3>
+  <ol>
+    <li><b>Client → TCP connection:</b> DNS → TCP 3-way handshake → (HTTPS হলে) TLS handshake। HTTP/1.1-এ <code>Connection: keep-alive</code> থাকলে একই TCP connection-এ একাধিক request যায়।</li>
+    <li><b>Nginx (reverse proxy):</b> TLS terminate করে, slow client-এর (slowloris) জন্য request buffer করে, <code>/static/</code> সরাসরি disk থেকে serve করে, বাকি request <code>proxy_pass</code> দিয়ে upstream-এ পাঠায়। Proxy header (<code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, <code>Host</code>) বসায়।</li>
+    <li><b>Application server (Gunicorn/Uvicorn):</b> <code>listen()</code> + <code>accept()</code> করা listening socket-এর মালিক। একটি <b>master/arbiter process</b> কয়েকটি <b>worker process</b> fork করে; সবাই একই listening socket থেকে <code>accept()</code> করে — kernel সেই connection ভাগ করে দেয়।</li>
+    <li><b>WSGI/ASGI:</b> server আর framework-এর মধ্যকার standard contract (পরের প্রশ্নে বিস্তারিত)।</li>
+    <li><b>Framework:</b> middleware → routing → view → response। Response আবার উল্টো পথে server → Nginx → client।</li>
+  </ol>
+
+  <div class="tablewrap"><table>
+    <tr><th>স্তর</th><th>উদাহরণ</th><th>মূল দায়িত্ব</th><th>কী করে না</th></tr>
+    <tr><td>Edge / Proxy</td><td>Nginx, HAProxy, Caddy, ALB</td><td>TLS, static, buffering, LB, rate limit</td><td>Business logic</td></tr>
+    <tr><td>App server</td><td>Gunicorn, Uvicorn, Daphne</td><td>Socket, HTTP parsing, worker management</td><td>Routing, ORM</td></tr>
+    <tr><td>Interface</td><td>WSGI, ASGI</td><td>Server ↔ app contract</td><td>—</td></tr>
+    <tr><td>Framework</td><td>Django, FastAPI/Starlette</td><td>Routing, middleware, validation, ORM, response</td><td>Socket accept করা</td></tr>
+  </table></div>
+
+  <h3>Socket ও keep-alive — একটু গভীরে</h3>
+  <p>Server সবসময় একটা <b>listening socket</b> (<code>bind(host, port)</code> → <code>listen(backlog)</code>) খোলা রাখে। প্রতিটি নতুন client-এর জন্য <code>accept()</code> একটি নতুন <b>connected socket</b> দেয়। <code>backlog</code> হলো kernel-এর queue — যেসব connection handshake শেষ করেছে কিন্তু এখনও <code>accept()</code> হয়নি। Worker সব ব্যস্ত থাকলে এই queue ভরে যায়; তখন client-এ timeout/connection refused দেখা যায়। Gunicorn-এ এটা <code>--backlog</code> (default 2048)।</p>
+  <p><b>Keep-alive</b>: প্রতি request-এ নতুন TCP+TLS handshake খরচ বাঁচাতে connection খোলা রাখা হয়। Sync Gunicorn worker-এ এটা সমস্যা — একটি keep-alive connection পুরো worker আটকে রাখতে পারে। এজন্যই sync worker-এর সামনে Nginx লাগে (Nginx client-এর সাথে keep-alive রাখে, upstream-এ ছোট-জীবী connection নেয়)।</p>
+
+  <p>Python-এর stdlib দিয়েই বোঝা যায় server আসলে কী করে — নিচের code একটা WSGI app-কে stdlib <code>wsgiref</code>-এর মতো করে সরাসরি call করে (socket ছাড়া, সরাসরি function call):</p>
+<pre><code class="language-python" data-run>def app(environ, start_response):
+    # server request-কে একটি dict (environ) বানিয়ে দেয়
+    path = environ["PATH_INFO"]
+    method = environ["REQUEST_METHOD"]
+    body = f"Hello from {method} {path}".encode()
+    start_response("200 OK", [("Content-Type", "text/plain"),
+                              ("Content-Length", str(len(body)))])
+    return [body]            # iterable of bytes
+
+# --- এটাই application server-এর কাজ (সরলীকৃত) ---
+captured = {}
+def start_response(status, headers, exc_info=None):
+    captured["status"], captured["headers"] = status, headers
+
+environ = {"REQUEST_METHOD": "GET", "PATH_INFO": "/orders/42",
+           "QUERY_STRING": "", "wsgi.url_scheme": "http"}
+chunks = app(environ, start_response)
+print(captured["status"])
+print(dict(captured["headers"]))
+print(b"".join(chunks).decode())</code></pre>
+
+  <div class="why">
+    <p>এই design-এর সৌন্দর্য: framework আর server আলাদা। Django app একই থাকে, আপনি Gunicorn থেকে uWSGI বা mod_wsgi-তে গেলে code বদলাতে হয় না। এই decoupling-ই WSGI (PEP 3333) ও ASGI spec-এর উদ্দেশ্য।</p>
+  </div>
+
+  <div class="trap">
+    <p>"Django নিজেই web server" — ভুল। <code>runserver</code> একটা dev convenience মাত্র (stdlib <code>wsgiref</code>-ভিত্তিক)। আর FastAPI-কে "server" বলাও ভুল — FastAPI একটি <b>framework</b>; server হলো Uvicorn।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Reverse proxy ছাড়া সরাসরি Gunicorn-কে internet-এ খুললে কী সমস্যা? (slowloris, TLS, static, buffering)</li>
+    <li><code>X-Forwarded-Proto</code> না পেলে Django-তে কী ভাঙে? (<code>request.is_secure()</code>, redirect loop → <code>SECURE_PROXY_SSL_HEADER</code>)</li>
+    <li>Listen backlog কী, ভরে গেলে কী হয়?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q2 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>WSGI vs ASGI — পার্থক্য কী? FastAPI কেন ASGI চায়?</h2>
+  <div class="say">
+    <p><b>WSGI</b> (PEP 3333) হলো synchronous interface: <code>app(environ, start_response)</code> — এক request, এক thread/process block করে, শুধু HTTP request/response। <b>ASGI</b> হলো async-সক্ষম উত্তরসূরি: <code>async app(scope, receive, send)</code> — event-driven message passing, তাই HTTP ছাড়াও <b>WebSocket, SSE/long-polling, HTTP/2 streaming, lifespan events</b> সম্ভব। FastAPI/Starlette <code>async def</code> endpoint ও <code>await</code> ব্যবহার করে, তাই তাদের event loop-চালিত ASGI server লাগে। Django দুটোই support করে (<code>wsgi.py</code> ও <code>asgi.py</code> দুটোই generate হয়)।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="WSGI (sync)">
+<pre><code class="language-python">def app(environ, start_response):
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"hello"]          # return করলেই request শেষ</code></pre>
+      <ul>
+        <li>Input: <code>environ</code> dict (CGI-style কী: <code>REQUEST_METHOD</code>, <code>PATH_INFO</code>, <code>wsgi.input</code>)।</li>
+        <li>Output: <code>start_response</code> দিয়ে status+headers, return value = body iterable।</li>
+        <li>একটি call = একটি request-response cycle। দীর্ঘ-জীবী connection (WebSocket) মডেলেই নেই।</li>
+      </ul>
+    </div>
+    <div data-tab="ASGI (async)">
+<pre><code class="language-python">async def app(scope, receive, send):
+    assert scope["type"] == "http"          # "http" | "websocket" | "lifespan"
+    await send({"type": "http.response.start", "status": 200,
+                "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": b"hello"})</code></pre>
+      <ul>
+        <li><code>scope</code>: connection metadata (type, path, headers, client…) — connection-এর জীবনকাল জুড়ে একটাই।</li>
+        <li><code>receive()</code>: client থেকে event আনে (<code>http.request</code>, <code>websocket.receive</code>, <code>http.disconnect</code>)।</li>
+        <li><code>send()</code>: client-এ event পাঠায় — বহুবার, তাই streaming সম্ভব।</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th>WSGI</th><th>ASGI</th></tr>
+    <tr><td>Signature</td><td><code>app(environ, start_response)</code></td><td><code>async app(scope, receive, send)</code></td></tr>
+    <tr><td>Concurrency</td><td>Process/thread per request</td><td>Event loop, হাজারো connection এক process-এ</td></tr>
+    <tr><td>Protocol</td><td>শুধু HTTP (request → response)</td><td>HTTP, WebSocket, lifespan; SSE/streaming সহজ</td></tr>
+    <tr><td>HTTP/2</td><td>app level-এ নেই</td><td>server (Hypercorn/Daphne/Granian) support করলে app-এ transparent</td></tr>
+    <tr><td>Servers</td><td>Gunicorn, uWSGI, mod_wsgi, waitress</td><td>Uvicorn, Hypercorn, Daphne, Granian</td></tr>
+    <tr><td>Frameworks</td><td>Flask, Django (classic)</td><td>Starlette, FastAPI, Django (3.0+), Quart</td></tr>
+    <tr><td>Lifecycle hooks</td><td>নেই</td><td>Lifespan (startup/shutdown)</td></tr>
+  </table></div>
+
+  <h3>ASGI app সরাসরি চালিয়ে দেখি</h3>
+<pre><code class="language-python" data-run>import asyncio
+
+async def app(scope, receive, send):
+    if scope["type"] == "lifespan":
+        while True:
+            msg = await receive()
+            if msg["type"] == "lifespan.startup":
+                print("[lifespan] startup: DB pool খোলা হলো")
+                await send({"type": "lifespan.startup.complete"})
+            elif msg["type"] == "lifespan.shutdown":
+                print("[lifespan] shutdown: DB pool বন্ধ")
+                await send({"type": "lifespan.shutdown.complete"})
+                return
+    elif scope["type"] == "http":
+        await receive()                      # request body event
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", b"text/plain")]})
+        # streaming: body একাধিক chunk-এ
+        for i in range(3):
+            await send({"type": "http.response.body",
+                        "body": f"chunk-{i}\n".encode(), "more_body": i < 2})
+            await asyncio.sleep(0)           # event loop-কে সুযোগ
+
+async def drive_lifespan():
+    q_in, q_out = asyncio.Queue(), asyncio.Queue()
+    task = asyncio.create_task(app({"type": "lifespan"}, q_in.get, q_out.put))
+    await q_in.put({"type": "lifespan.startup"});  print("->", (await q_out.get())["type"])
+    return task, q_in, q_out
+
+async def main():
+    task, q_in, q_out = await drive_lifespan()
+    # একটি HTTP request simulate
+    sent = []
+    async def receive(): return {"type": "http.request", "body": b"", "more_body": False}
+    async def send(m): sent.append(m)
+    await app({"type": "http", "method": "GET", "path": "/"}, receive, send)
+    print("status:", sent[0]["status"])
+    print("body  :", b"".join(m["body"] for m in sent[1:]).decode().split())
+    await q_in.put({"type": "lifespan.shutdown"}); print("->", (await q_out.get())["type"])
+    await task
+
+await main()</code></pre>
+
+  <h3>FastAPI কেন ASGI চায়?</h3>
+  <ul>
+    <li><code>async def</code> endpoint-কে <code>await</code> করতে হলে চলমান event loop লাগে। WSGI-তে request এলে sync function call হয় — loop নেই।</li>
+    <li>WebSocket (<code>@app.websocket</code>), <code>StreamingResponse</code>/SSE, background tasks, lifespan — সবই ASGI message model-এর উপর।</li>
+    <li>Starlette (FastAPI-র core) নিজেই একটি ASGI toolkit; <code>FastAPI</code> object আসলে একটি ASGI callable।</li>
+  </ul>
+
+  <div class="why">
+    <p><b>Django ASGI-তে কীভাবে চলে?</b> <code>ASGIHandler</code> async request লেখে; <code>async def</code> view হলে সরাসরি event loop-এ, <code>def</code> (sync) view হলে <code>sync_to_async(thread_sensitive=True)</code> দিয়ে একটি thread-এ। অর্থাৎ ASGI-তে চালালেই Django "async framework" হয়ে যায় না — ORM এখনও sync-first (async API আছে, তবে ভেতরে thread-এ চলে)।</p>
+  </div>
+
+  <div class="trap">
+    <p>"ASGI মানেই দ্রুত" — ভুল। CPU-bound কাজ বা blocking I/O (sync <code>requests</code>, sync ORM) event loop-এ চালালে ASGI উল্টো <i>খারাপ</i> হয়। ASGI-র সুবিধা high <b>concurrent I/O-wait</b> (অনেক connection, বেশিরভাগ সময় অপেক্ষা), WebSocket ও streaming-এ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django-কে WSGI-তে চালালে <code>async def</code> view দিলে কী হয়? (প্রতি call-এ নতুন event loop বানিয়ে sync-এ চালায় — কাজ করে কিন্তু সুবিধা নেই, এবং performance warning)</li>
+    <li>ASGI-র <code>lifespan</code> কীসের জন্য? (DB pool, Redis client, ML model load/close — FastAPI-তে <code>lifespan=</code> context manager)</li>
+    <li>Flask কি ASGI চালাতে পারে? (<code>asgiref.wsgi.WsgiToAsgi</code> adapter বা Quart)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q3 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2><code>manage.py runserver</code> vs <code>uvicorn main:app</code> — ভূমিকা কী?</h2>
+  <div class="say">
+    <p><code>runserver</code> হলো Django-র <b>development-only</b> server: auto-reload, static file serve, সুন্দর error page, কিন্তু security audit হয়নি, performance tuning নেই, কম worker/concurrency — production-এ ব্যবহার নিষিদ্ধ। <code>uvicorn main:app</code> একটি <b>আসল ASGI server</b> — production-এও চলে (সাথে <code>--workers</code> বা Gunicorn manager), কিন্তু <code>--reload</code> flag dev-only।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django runserver">
+<pre><code class="language-bash">python manage.py runserver              # 127.0.0.1:8000
+python manage.py runserver 0.0.0.0:8000 # LAN থেকে access
+python manage.py runserver --noreload   # autoreload বন্ধ
+python manage.py runserver --nothreading</code></pre>
+      <ul>
+        <li>Autoreloader: file বদলালে child process restart (<code>StatReloader</code>/<code>WatchmanReloader</code>)।</li>
+        <li>Multi-threaded (default thread-per-request) কিন্তু scalable নয়; <code>DEBUG=True</code> ধরে নেয়।</li>
+        <li>অনেক start হলে "Starting development server… This is a development server. Do not use it in a production setting" warning দেয়।</li>
+        <li><code>django.contrib.staticfiles</code> থাকলে <code>DEBUG=True</code>-এ static নিজে serve করে।</li>
+        <li>Django 3.0+: <code>runserver</code> <code>ASGI_APPLICATION</code> সেট থাকলেও default WSGI handler ব্যবহার করে (ASGI dev-এর জন্য <code>daphne</code> install করলে <code>runserver</code> ASGI হয়, অথবা <code>uvicorn project.asgi:application --reload</code>)।</li>
+      </ul>
+    </div>
+    <div data-tab="Uvicorn (FastAPI)">
+<pre><code class="language-bash">uvicorn main:app --reload                    # dev: file watcher (watchfiles)
+uvicorn main:app --host 0.0.0.0 --port 8000  # সব interface-এ
+uvicorn main:app --workers 4                 # 4 process (reload-এর সাথে চলে না)
+uvicorn main:app --proxy-headers --forwarded-allow-ips="*"
+fastapi dev main.py        # নতুন CLI: dev mode (reload on)
+fastapi run main.py        # production-like: reload off</code></pre>
+      <ul>
+        <li><code>main:app</code> = <code>main.py</code> module-এর <code>app</code> variable (ASGI callable)।</li>
+        <li>একটি process = একটি event loop (uvloop + httptools থাকলে দ্রুত)।</li>
+        <li><code>--reload</code> ও <code>--workers</code> একসাথে মানে না — reload হলে একটাই process।</li>
+        <li><code>--proxy-headers</code> ছাড়া Nginx-এর পেছনে client IP/scheme ভুল দেখায়।</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>বিষয়</th><th><code>runserver</code></th><th><code>uvicorn</code></th></tr>
+    <tr><td>উদ্দেশ্য</td><td>Dev only</td><td>Dev + Production</td></tr>
+    <tr><td>Interface</td><td>WSGI (default)</td><td>ASGI</td></tr>
+    <tr><td>Concurrency</td><td>Thread-per-request, সীমিত</td><td>Event loop, হাজারো connection</td></tr>
+    <tr><td>Multi-process</td><td>না</td><td><code>--workers N</code> / Gunicorn manager</td></tr>
+    <tr><td>Auto-reload</td><td>default on</td><td><code>--reload</code> opt-in</td></tr>
+    <tr><td>Static files</td><td>staticfiles app serve করে (DEBUG)</td><td>নিজে করে না; <code>StaticFiles</code> mount বা Nginx</td></tr>
+    <tr><td>Process management</td><td>নেই</td><td>নেই (Gunicorn/supervisor/systemd/K8s লাগে)</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p>Uvicorn-এর <code>--workers</code> কাজ করে, কিন্তু process crash হলে restart, graceful reload, max-requests recycling, ইত্যাদি production-grade supervision-এর জন্য Gunicorn (+ <code>UvicornWorker</code>) বা container orchestrator (K8s, ECS) পছন্দ করা হয়। Uvicorn 0.30+ নিজেও worker supervision আগের চেয়ে ভালো করেছে — তবু "Gunicorn manager + Uvicorn worker" এখনও সবচেয়ে পরিচিত প্যাটার্ন।</p>
+  </div>
+
+  <div class="trap">
+    <p>Interview-এ "runserver দিয়ে deploy করেছি" বলা red flag। আর "Django-তে <code>uvicorn</code> চালালে WSGI-র মতো <code>runserver</code> চলে" — ভুল ধারণা; <code>uvicorn myproject.asgi:application</code> সম্পূর্ণ আলাদা server।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>DEBUG=True</code> কেন production-এ বিপজ্জনক? (stack trace/settings leak, memory বাড়ে কারণ SQL query log থাকে)</li>
+    <li>Autoreload কীভাবে কাজ করে? (parent process child spawn করে; file mtime বদলালে child kill + respawn)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q4 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Production-এ Django/FastAPI deploy কীভাবে করেন? (Gunicorn, Uvicorn, Nginx)</h2>
+  <div class="say">
+    <p>স্ট্যান্ডার্ড stack: <b>Nginx (TLS, static, buffering) → Gunicorn (process manager) → app</b>। Django (WSGI) হলে <code>gunicorn project.wsgi -w N</code> (sync/gthread worker), Django (ASGI) বা FastAPI হলে <code>gunicorn -k uvicorn.workers.UvicornWorker main:app</code> (বা সরাসরি <code>uvicorn --workers</code>)। সব কিছু <b>systemd</b> বা <b>Docker/Kubernetes</b>-এ চালানো হয়, health check, graceful reload ও timeout tuning সহ।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django (WSGI)">
+<pre><code class="language-bash"># gunicorn.conf.py বা CLI
+gunicorn config.wsgi:application \
+  --bind unix:/run/app.sock \
+  --workers 5 --threads 4 --worker-class gthread \
+  --timeout 30 --graceful-timeout 30 --keep-alive 5 \
+  --max-requests 1000 --max-requests-jitter 100 \
+  --access-logfile - --error-logfile -</code></pre>
+    </div>
+    <div data-tab="FastAPI / Django ASGI">
+<pre><code class="language-bash">gunicorn main:app \
+  --worker-class uvicorn.workers.UvicornWorker \
+  --workers 4 \
+  --bind 0.0.0.0:8000 \
+  --timeout 60 --graceful-timeout 30 \
+  --max-requests 5000 --max-requests-jitter 500
+
+# নতুন Uvicorn-এ: uvicorn.workers.UvicornWorker deprecated,
+# প্রস্তাবিত: pip install uvicorn-worker → uvicorn_worker.UvicornWorker
+# অথবা শুধু: uvicorn main:app --workers 4</code></pre>
+    </div>
+  </div>
+
+  <h3>Gunicorn worker class — কোনটা কখন</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Worker</th><th>মডেল</th><th>উপযোগী</th><th>সীমাবদ্ধতা</th></tr>
+    <tr><td><code>sync</code> (default)</td><td>১ worker = ১ request একবারে</td><td>Nginx-এর পেছনে, দ্রুত response</td><td>slow I/O বা keep-alive client worker আটকায়</td></tr>
+    <tr><td><code>gthread</code></td><td>process × thread</td><td>I/O-heavy Django (DB wait)</td><td>thread-safety, DB connection সংখ্যা বাড়ে</td></tr>
+    <tr><td><code>gevent</code>/<code>eventlet</code></td><td>green thread (monkey patch)</td><td>অনেক idle connection</td><td>monkey-patch ঝামেলা, C-extension সমস্যা</td></tr>
+    <tr><td><code>UvicornWorker</code></td><td>process × event loop</td><td>ASGI: FastAPI, Django async</td><td>blocking code loop আটকায়</td></tr>
+  </table></div>
+
+  <h3>Worker সংখ্যা: <code>2×CPU + 1</code> কেন, কখন নয়</h3>
+  <p>Gunicorn docs-এর heuristic <code>(2 × cores) + 1</code> <b>sync worker</b>-এর জন্য: একটি worker DB/network-এর জন্য অপেক্ষা করার সময় CPU idle থাকে, তাই core-এর চেয়ে বেশি process রাখলে CPU ব্যস্ত থাকে। ASGI/async-এ এই যুক্তি খাটে না — একটি event loop নিজেই অনেক request interleave করে, তাই <b>প্রতি core-এ ~১টি Uvicorn worker</b> (আসলে CPU-র জন্য) যথেষ্ট; বেশি দিলে memory বাড়ে ও DB connection exhausted হয়। Container-এ আবার মূলত <b>১ process per container</b> রেখে replica সংখ্যা দিয়ে scale করা হয় (K8s HPA)। সবসময় load-test করে ঠিক করুন; আর cgroup CPU limit থাকলে <code>os.cpu_count()</code> host-এর core দেখায়, container-এর quota নয় — এই trap-এ অনেকেই পড়ে।</p>
+
+  <h3>Nginx config (সংক্ষেপে)</h3>
+<pre><code class="language-text">upstream app { server unix:/run/app.sock fail_timeout=0; }
+
+server {
+    listen 443 ssl http2;
+    server_name example.com;
+
+    location /static/ { alias /srv/app/staticfiles/; expires 30d; access_log off; }
+    location /media/  { alias /srv/app/media/; }
+
+    location / {
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+        proxy_pass http://app;
+        # WebSocket হলে: proxy_http_version 1.1; Upgrade/Connection header
+    }
+}</code></pre>
+
+  <h3>Operational বিষয়গুলো (senior angle)</h3>
+  <ul>
+    <li><b>systemd/Docker:</b> process crash হলে auto-restart; Docker-এ <code>CMD ["gunicorn", ...]</code>, <code>PYTHONUNBUFFERED=1</code>, non-root user, <code>/dev/shm</code> heartbeat dir (<code>--worker-tmp-dir /dev/shm</code> — Docker-এ disk-based heartbeat বাধা দেয়)।</li>
+    <li><b>Health check:</b> <code>/healthz</code> (liveness: process জীবিত) ও <code>/readyz</code> (readiness: DB/Redis reachable)। Liveness-এ DB check দিলে DB-র ছোট outage-এ সব pod restart হয়ে যায় — এটা ক্লাসিক ভুল।</li>
+    <li><b>Graceful reload:</b> Gunicorn-এ <code>kill -HUP master</code> — নতুন worker boot হয়, পুরনোরা চলমান request শেষ করে বন্ধ হয়। <code>--preload</code> দিলে app একবার load হয়ে fork — memory কম (copy-on-write) কিন্তু HUP-তে code reload হয় না।</li>
+    <li><b>Timeout:</b> Gunicorn <code>--timeout</code> (default 30s) পার হলে master worker-কে kill করে — এটাই "<code>WORKER TIMEOUT</code>" log। দীর্ঘ কাজ (report, export) request cycle-এ না করে Celery-তে পাঠান। Nginx <code>proxy_read_timeout</code> ও LB idle timeout (ALB 60s) মিলিয়ে রাখুন, নইলে 502/504 আসবে।</li>
+    <li><b>Memory leak ঠেকাতে:</b> <code>--max-requests</code> + jitter দিয়ে worker periodic recycle।</li>
+    <li><b>Migration:</b> deploy pipeline-এ <code>migrate</code> আলাদা step; backward-compatible migration নাহলে rolling deploy-এ পুরনো code ভাঙে।</li>
+  </ul>
+
+  <div class="warn">
+    <p>Gunicorn <code>--workers</code> বাড়ালে প্রতিটি worker-এর নিজস্ব DB connection। ১০ worker × ২০ pod = ২০০ connection — Postgres default <code>max_connections=100</code> ছাড়িয়ে যায়। সমাধান: PgBouncer / connection limit হিসাব করা। (বিস্তারিত: <a href="web-scaling-security.html">Scaling ও Security</a>)</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Unix socket বনাম TCP — Nginx ↔ Gunicorn? (একই host-এ unix socket একটু দ্রুত, permission-ভিত্তিক; আলাদা host/container-এ TCP)</li>
+    <li>Zero-downtime deploy কীভাবে? (rolling update + readiness probe + graceful shutdown + backward-compatible migration)</li>
+    <li>Uvicorn standalone vs Gunicorn+Uvicorn — কখন কোনটা?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q5 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Django ও FastAPI-তে middleware কীভাবে কাজ করে? কখন ব্যবহার করবেন?</h2>
+  <div class="say">
+    <p>Middleware হলো request-response pipeline-এর "পেঁয়াজের খোসা" (onion): প্রতিটি layer request পাওয়ার পর inner layer-কে ডাকে, ফেরার পথে response বদলাতে পারে। Django-তে <code>settings.MIDDLEWARE</code> list-এর <b>উপর থেকে নিচে</b> request, <b>নিচ থেকে উপরে</b> response। FastAPI/Starlette-এ <code>app.add_middleware(...)</code> বা <code>@app.middleware("http")</code>; শেষে যোগ করা middleware হয় সবচেয়ে <b>বাইরের</b> layer। Middleware হবে cross-cutting, সব request-এর জন্য প্রযোজ্য কাজ (logging, auth header, CORS, GZip, timing, security headers) — route-specific logic নয়।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python"># settings.py
+MIDDLEWARE = [
+    "django.middleware.security.SecurityMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "myapp.middleware.TimingMiddleware",   # আমাদেরটা
+]
+
+# myapp/middleware.py  — function-based factory (আধুনিক style)
+import time, logging
+log = logging.getLogger(__name__)
+
+class TimingMiddleware:
+    def __init__(self, get_response):       # একবার, server start-এ
+        self.get_response = get_response
+    def __call__(self, request):            # প্রতি request-এ
+        t0 = time.perf_counter()
+        response = self.get_response(request)   # নিচের layer + view
+        response["X-Elapsed-ms"] = f"{(time.perf_counter()-t0)*1000:.1f}"
+        return response
+
+    # ঐচ্ছিক hook:
+    def process_view(self, request, view_func, view_args, view_kwargs): ...
+    def process_exception(self, request, exception): ...
+    def process_template_response(self, request, response): ...</code></pre>
+      <p>Async-সক্ষম middleware: class-এ <code>sync_capable = True; async_capable = True</code> দিন এবং <code>asgiref.sync.iscoroutinefunction(get_response)</code> দেখে <code>markcoroutinefunction(self)</code> + <code>async def __acall__</code> লিখুন (Django 4.1+ pattern)। না করলে Django adapter বসিয়ে sync/async মাঝে context switch করে — ধীর।</p>
+    </div>
+    <div data-tab="FastAPI / Starlette">
+<pre><code class="language-python">import time
+from fastapi import FastAPI, Request
+from starlette.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+
+# (১) সবচেয়ে সহজ — কিন্তু BaseHTTPMiddleware-এর caveat আছে
+@app.middleware("http")
+async def timing(request: Request, call_next):
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Elapsed-ms"] = f"{(time.perf_counter()-t0)*1000:.1f}"
+    return response
+
+# (২) Built-in
+app.add_middleware(CORSMiddleware, allow_origins=["https://app.example.com"])
+
+# (৩) Pure ASGI middleware — দ্রুত, streaming/BackgroundTask-safe
+class PureTiming:
+    def __init__(self, app): self.app = app
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        t0 = time.perf_counter()
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                ms = (time.perf_counter() - t0) * 1000
+                message["headers"].append((b"x-elapsed-ms", f"{ms:.1f}".encode()))
+            await send(message)
+        await self.app(scope, receive, send_wrapper)
+
+app.add_middleware(PureTiming)</code></pre>
+    </div>
+  </div>
+
+  <h3>Onion order — নিজে চালিয়ে দেখুন</h3>
+<pre><code class="language-python" data-run>def make(name):
+    def middleware(get_response):
+        def inner(request):
+            print(f"  -> {name}: request ঢুকছে")
+            response = get_response(request)
+            print(f"  <- {name}: response বেরোচ্ছে")
+            return response + [name]
+        return inner
+    return middleware
+
+def view(request):
+    print("  ** view চলছে **")
+    return ["view"]
+
+MIDDLEWARE = [make("Security"), make("Session"), make("Auth")]   # settings-এর মতো list
+
+handler = view
+for mw in reversed(MIDDLEWARE):       # Django ভেতর থেকে মুড়ে বাইরে আনে
+    handler = mw(handler)
+
+print("response layers:", handler({"path": "/"}))
+
+# short-circuit: Auth middleware view ডাকলই না
+def deny(get_response):
+    def inner(request):
+        print("  !! deny: 401 ফেরত, view পর্যন্ত যায়নি")
+        return ["401"]
+    return inner
+h2 = make("Security")(deny(view))
+print("short-circuit:", h2({"path": "/"}))</code></pre>
+
+  <h3>FastAPI middleware-এর order ও caveat</h3>
+  <ul>
+    <li><b>Order উল্টো:</b> <code>add_middleware</code> যত পরে, তত বাইরের। Django-তে list-এর প্রথমটা বাইরের। দুই framework-এ সাজানোর mental model আলাদা — ভুলে CORS-কে auth-এর ভেতরে ফেললে preflight 401 পায়।</li>
+    <li><b><code>BaseHTTPMiddleware</code> (<code>@app.middleware("http")</code>) caveat:</b> (১) request body একবার পড়লে পরে endpoint পায় না — Starlette নতুন সংস্করণে সামলায় কিন্তু overhead; (২) <code>BackgroundTasks</code> ও response streaming-এর সাথে ঐতিহাসিকভাবে সমস্যা; (৩) <code>contextvars</code> endpoint ↔ middleware-এ propagate হয় না (এক task-এ নয়); (৪) প্রতি request-এ অতিরিক্ত task ও memory stream। হাই-পারফরম্যান্স/streaming হলে <b>pure ASGI middleware</b>।</li>
+    <li>Middleware <code>HTTPException</code> raise করলে framework-এর exception handler ধরতে পারে না (exception handler middleware-এর <i>ভেতরে</i>) — তাই middleware থেকে <code>JSONResponse(status_code=401)</code> সরাসরি return করুন।</li>
+  </ul>
+
+  <h3>কখন Middleware, কখন নয়?</h3>
+  <div class="tablewrap"><table>
+    <tr><th>কাজ</th><th>Middleware</th><th>Dependency / Decorator</th></tr>
+    <tr><td>Request logging, timing, correlation-id</td><td>✅ সব request</td><td>—</td></tr>
+    <tr><td>CORS, GZip, HTTPS redirect, security headers</td><td>✅</td><td>—</td></tr>
+    <tr><td>Authentication (token verify)</td><td>⚠ শুধু সব route public না হলে</td><td>✅ FastAPI <code>Depends</code>, DRF <code>permission_classes</code></td></tr>
+    <tr><td>Authorization (এই user এই object-এ পারে?)</td><td>❌ route/object জানে না</td><td>✅</td></tr>
+    <tr><td>DB session, service inject</td><td>❌</td><td>✅ <code>Depends(get_db)</code></td></tr>
+    <tr><td>Request body validation</td><td>❌</td><td>✅ Pydantic/serializer</td></tr>
+  </table></div>
+
+  <div class="why">
+    <p>Middleware <b>route resolve হওয়ার আগে</b> (Django: URL resolve view-র আগে, শুধু <code>process_view</code> পরে) চলে; তাই এটি জানে না কোন endpoint, কোন response model। Dependency চলে route match হওয়ার পর, endpoint-এর parameter হিসেবে — তাই typed, testable, override-যোগ্য এবং OpenAPI docs-এ দেখা যায়। এই কারণেই FastAPI-তে "auth = dependency" idiomatic।</p>
+  </div>
+
+  <div class="trap">
+    <p>Django-তে <code>request.user</code> middleware-এ (<code>AuthenticationMiddleware</code>) lazy object হিসেবে বসে — DB hit হয় প্রথম access-এ। আর <code>SessionMiddleware</code> <code>AuthenticationMiddleware</code>-এর আগে না থাকলে startup-এই assertion error। Order সবসময় গুরুত্বপূর্ণ।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django middleware-এ <code>process_exception</code> কখন চলে? (শুধু view exception raise করলে, response middleware-এর আগে)</li>
+    <li>Middleware short-circuit করলে বাকি layer-এর কী হয়? (ভেতরের layer ও view skip; বাইরের layer-এর response-phase চলে)</li>
+    <li>CORSMiddleware কেন সবার বাইরে রাখা উচিত?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q6 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>Django-তে request থেকে response পর্যন্ত lifecycle কী?</h2>
+  <div class="say">
+    <p>Server → <code>WSGIHandler</code>/<code>ASGIHandler</code> → <code>HttpRequest</code> তৈরি → <b>request middleware</b> (উপর থেকে নিচে) → <b>URL resolver</b> (<code>ROOT_URLCONF</code>) → <code>process_view</code> hooks → <b>view</b> (ORM, serializer/template) → <code>HttpResponse</code> → <b>response middleware</b> (নিচ থেকে উপরে) → server → client।</p>
+  </div>
+
+<pre class="mermaid">
+sequenceDiagram
+  participant S as Gunicorn / Uvicorn
+  participant H as WSGIHandler / ASGIHandler
+  participant MW as Middleware (↓ request)
+  participant U as URL Resolver
+  participant V as View
+  participant DB as ORM / DB
+  S->>H: environ / scope
+  H->>H: HttpRequest তৈরি, signal request_started
+  H->>MW: get_response(request)
+  MW->>U: resolve(path_info)
+  U-->>MW: view + args (Resolver404 হলে 404)
+  MW->>V: process_view → view(request, *args)
+  V->>DB: QuerySet evaluate
+  DB-->>V: rows
+  V-->>MW: HttpResponse / TemplateResponse
+  MW-->>H: response (↑ response middleware)
+  H-->>S: status + headers + body
+  H->>H: signal request_finished, close DB connections
+</pre>
+
+  <h3>ধাপে ধাপে</h3>
+  <ol>
+    <li><b>Entry:</b> <code>wsgi.py</code>-এর <code>application = get_wsgi_application()</code> <code>django.setup()</code> করে (settings load, apps registry, models) এবং <code>WSGIHandler</code> ফেরত দেয়। <code>load_middleware()</code> middleware chain একবারই বানায়।</li>
+    <li><b><code>HttpRequest</code>:</b> <code>environ</code> থেকে <code>request.method</code>, <code>.GET</code>, <code>.POST</code> (lazy), <code>.META</code>, <code>.headers</code>। <code>request_started</code> signal।</li>
+    <li><b>Request middleware:</b> <code>MIDDLEWARE</code>-এর order-এ। কেউ <code>HttpResponse</code> return করলে short-circuit।</li>
+    <li><b>URL resolving:</b> <code>urls.py</code>-এর <code>path()</code>/<code>re_path()</code> match → view callable ও kwargs। না মিললে <code>Http404</code>। (<code>request.urlconf</code> দিয়ে বদলানো যায়)</li>
+    <li><b><code>process_view</code>:</b> প্রতিটি middleware-এর (CSRF check এখানেই হয়)।</li>
+    <li><b>View:</b> function/class-based (<code>as_view()</code>)। DRF হলে এখানে authentication → permission → throttle → <code>serializer</code> validation → business logic।</li>
+    <li><b>Response তৈরি:</b> <code>TemplateResponse</code> lazily render হয় <code>process_template_response</code>-এর পর। <code>JsonResponse</code> ইত্যাদি।</li>
+    <li><b>Exception:</b> view-তে exception → <code>process_exception</code> → না হলে <code>handler500</code>/debug page; <code>Http404</code> → <code>handler404</code>। সবই response-এ রূপান্তরিত হয়, server-কে exception দেখানো হয় না।</li>
+    <li><b>Response middleware</b> (উল্টো order), তারপর <code>request_finished</code> signal ও <code>close_old_connections</code> — DB connection lifetime (<code>CONN_MAX_AGE</code>) এখানে কাজ করে।</li>
+  </ol>
+
+<pre><code class="language-python"># Django-র ভেতরের core (সরলীকৃত) — django/core/handlers/base.py
+def get_response(self, request):
+    set_urlconf(settings.ROOT_URLCONF)
+    response = self._middleware_chain(request)   # onion
+    return response
+
+def _get_response(self, request):               # chain-এর সবচেয়ে ভেতরে
+    callback, args, kwargs = self.resolve_request(request)
+    for mw in self._view_middleware:
+        response = mw(request, callback, args, kwargs)   # process_view
+        if response: break
+    else:
+        response = callback(request, *args, **kwargs)
+    return response</code></pre>
+
+  <div class="why">
+    <p><code>ATOMIC_REQUESTS=True</code> দিলে প্রতি view একটি transaction-এ wrap হয় (বাইরে থেকে <code>make_view_atomic</code>)। এটা সুবিধাজনক কিন্তু response render/slow I/O পর্যন্ত transaction/lock ধরে রাখে — high-traffic-এ সচেতনভাবে ব্যবহার করুন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>ORM query কখন DB-তে যায়? (QuerySet lazy; iteration/<code>list()</code>/<code>len()</code>/slicing-with-step/<code>bool()</code>-এ evaluate)</li>
+    <li><code>request.body</code> একবার পড়ার পর <code>request.POST</code> কেন কাজ করে না?</li>
+    <li>Signal <code>request_finished</code> কখন fire হয় — streaming response হলে?</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q7 ===================== -->
+<section class="qa" data-level="mid" data-hot>
+  <h2>FastAPI-তে request-flow: incoming থেকে response পর্যন্ত</h2>
+  <div class="say">
+    <p>Uvicorn <code>scope</code> তৈরি করে <code>app(scope, receive, send)</code> ডাকে → <b>ASGI middleware stack</b> (<code>ServerErrorMiddleware</code> → user middleware → <code>ExceptionMiddleware</code>) → <b>Router</b> path+method match → route handler (<code>get_request_handler</code>) → <b>dependency resolution</b> (path/query/header/body param, <code>Depends</code>) → <b>Pydantic validation</b> (fail ⇒ 422) → <b>endpoint</b> চলে → return value <b>response_model</b> দিয়ে validate/filter/serialize → <code>JSONResponse</code> → <code>send()</code>।</p>
+  </div>
+
+<pre class="mermaid">
+sequenceDiagram
+  participant U as Uvicorn
+  participant MW as Middleware stack
+  participant R as Router
+  participant D as Dependency solver
+  participant P as Pydantic
+  participant E as Endpoint
+  U->>MW: scope, receive, send
+  MW->>R: (ServerError → user MW → ExceptionMiddleware)
+  R->>R: route match (path + method)
+  R->>D: solve_dependencies()
+  D->>D: sub-dependencies (cache per request)
+  D->>P: validate path/query/header/body
+  alt validation fail
+    P-->>U: 422 Unprocessable Entity
+  else ok
+    D->>E: resolved args
+    E-->>R: return value
+    R->>P: response_model validate + serialize
+    P-->>U: JSONResponse via send()
+  end
+  D->>D: yield-dependency cleanup (finally)
+</pre>
+
+  <h3>ধাপগুলোর বিস্তারিত</h3>
+  <ol>
+    <li><b>ASGI scope:</b> <code>{"type":"http","method":"POST","path":"/items/5","headers":[…],"query_string":b"…"}</code>। Body আসে <code>receive()</code>-এ chunk-এ।</li>
+    <li><b>Middleware stack:</b> Starlette <code>build_middleware_stack()</code> — বাইরে <code>ServerErrorMiddleware</code> (500), মাঝে user middleware (CORS, ইত্যাদি), ভেতরে <code>ExceptionMiddleware</code> (<code>HTTPException</code> → response)।</li>
+    <li><b>Routing:</b> <code>APIRouter</code> list-এ path regex compile করা; প্রথম match। Path ঠিক কিন্তু method ভুল → 405; কোনোটাই না → 404।</li>
+    <li><b>Dependency resolution:</b> endpoint-এর signature <code>inspect</code> করে তৈরি <code>Dependant</code> tree। Query/path/header/cookie/body parameter আলাদা করে extract করে Pydantic-এ validate করে। কোনো error থাকলে সব error জড়ো করে <code>RequestValidationError</code> → 422 JSON (<code>detail</code> list)।</li>
+    <li><b>Endpoint call:</b> <code>async def</code> হলে সরাসরি event loop-এ <code>await</code>; <code>def</code> হলে <code>run_in_threadpool</code> (anyio worker thread)-এ।</li>
+    <li><b>Response:</b> return করা object <code>response_model</code>-এর বিপরীতে validate হয় (extra field ছাঁটে — password hash leak ঠেকায়), তারপর <code>jsonable_encoder</code> → <code>JSONResponse</code>। <code>Response</code> object সরাসরি return করলে এই serialization skip।</li>
+    <li><b>Cleanup:</b> <code>yield</code>-dependency-র <code>finally</code> অংশ response পাঠানোর পর (FastAPI 0.106+ থেকে response <i>পাঠানোর আগে</i>ই exit code চলে, background task-এর আগে — version note দেখুন)।</li>
+  </ol>
+
+<pre><code class="language-python">from fastapi import FastAPI, Depends, Query
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class ItemIn(BaseModel):
+    name: str
+    price: float
+    secret_cost: float          # input-এ আসে
+
+class ItemOut(BaseModel):
+    name: str
+    price: float                # secret_cost output-এ ছাঁটা হবে
+
+def pagination(skip: int = Query(0, ge=0), limit: int = Query(10, le=100)):
+    return {"skip": skip, "limit": limit}
+
+@app.post("/items", response_model=ItemOut, status_code=201)
+async def create(item: ItemIn, page: dict = Depends(pagination)):
+    # validation পার হয়েই আমরা এখানে; item একটি ItemIn instance
+    return item                  # ItemOut দিয়ে filter হয়ে যাবে</code></pre>
+
+  <div class="widget" id="lcw">
+    <p><b>Request Lifecycle Stepper:</b> Framework বেছে নিন, তারপর <i>Next</i> চেপে প্রতিটি stage-এ কী ঘটছে দেখুন। Stage-এ ক্লিক করলেও সরাসরি যাওয়া যায়।</p>
+    <div class="row">
+      <button id="lcDj" class="primary">Django</button><button id="lcFa">FastAPI</button>
+      <span style="flex:1"></span>
+      <button id="lcPrev">◀ Prev</button><button id="lcNext" class="primary">Next ▶</button><button id="lcReset">Reset</button>
+      <span class="pill" id="lcPos">–</span>
+    </div>
+    <div class="stage" id="lcStage" style="display:flex;flex-direction:column;gap:6px"></div>
+    <div class="log" id="lcLog">Next চাপুন…</div>
+  </div>
+
+  <div class="note">
+    <p><b>Version note:</b> FastAPI 0.106 থেকে <code>yield</code>-dependency-র exit code <i>response পাঠানোর আগেই</i> চলে (আগে response-এর পরে চলত)। ফলে yield-dependency-র DB session response stream চলাকালীন আর খোলা থাকে না — <code>StreamingResponse</code>-এ lazy DB read করলে এখানে সমস্যা। পরবর্তী কিছু release-এ streaming response-এর জন্য এই আচরণ আবার সমন্বয় করা হয়েছে — আপনার version-এর release note দেখে নিন।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>422 আর 400 — কোনটা কখন? (Pydantic validation = 422; business rule = <code>HTTPException(400/409)</code>)</li>
+    <li><code>response_model_exclude_unset</code> / <code>response_model_by_alias</code> কী করে?</li>
+    <li>Return type annotation দিয়েও কি <code>response_model</code> হয়? (হ্যাঁ, 0.89+ — <code>-&gt; ItemOut</code>)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q8 ===================== -->
+<section class="qa" data-level="senior">
+  <h2>Middleware ও Dependency server-side behavior-এ কীভাবে প্রভাব ফেলে? (Django vs FastAPI)</h2>
+  <div class="say">
+    <p>Middleware হলো <b>global, route-agnostic</b> layer — request/response raw স্তরে হস্তক্ষেপ। Dependency (FastAPI) বা decorator/mixin/permission class (Django/DRF) হলো <b>route-aware, typed</b> layer — নির্দিষ্ট endpoint-এর input prepare করে। কোনটা আগে চলে, কে short-circuit করতে পারে, কে OpenAPI/test-এ দেখা যায় — এসব ফারাক design সিদ্ধান্ত বদলে দেয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th></th><th>Django</th><th>FastAPI</th></tr>
+    <tr><td>Global hook</td><td><code>MIDDLEWARE</code></td><td><code>add_middleware</code></td></tr>
+    <tr><td>Per-route hook</td><td><code>@login_required</code>, <code>@permission_required</code>, DRF <code>permission_classes</code>/<code>authentication_classes</code>, mixin</td><td><code>Depends(...)</code>, <code>dependencies=[...]</code> router/app level</td></tr>
+    <tr><td>Execution timing</td><td>Middleware (route-এর আগে) → view-wrapper → view</td><td>Middleware → routing → dependency → endpoint</td></tr>
+    <tr><td>Short-circuit</td><td>Response return (middleware), <code>PermissionDenied</code> raise</td><td><code>HTTPException</code> raise (dependency), Response return (middleware)</td></tr>
+    <tr><td>State পাঠানো</td><td><code>request.user</code>, <code>request.xxx</code> attribute</td><td>dependency return value, <code>request.state</code></td></tr>
+    <tr><td>Docs/OpenAPI</td><td>নেই (drf-spectacular আলাদা)</td><td>Security scheme/param স্বয়ংক্রিয়</td></tr>
+    <tr><td>Test</td><td>middleware সহ <code>Client</code> চালাতে হয়</td><td><code>app.dependency_overrides</code></td></tr>
+  </table></div>
+
+  <h3>বাস্তব পরিস্থিতি: "প্রতিটি request-এ tenant বের করা"</h3>
+<pre><code class="language-python"># Django — middleware (সব view tenant চায়)
+class TenantMiddleware:
+    def __init__(self, get_response): self.get_response = get_response
+    def __call__(self, request):
+        host = request.get_host().split(":")[0]
+        request.tenant = Tenant.objects.get(domain=host)   # প্রতি request-এ query!
+        return self.get_response(request)
+
+# FastAPI — dependency (শুধু যেসব route চায়; cache সহ)
+async def get_tenant(request: Request, db=Depends(get_db)) -> Tenant:
+    host = request.headers["host"].split(":")[0]
+    return await db.scalar(select(Tenant).where(Tenant.domain == host))
+
+@app.get("/dashboard")
+async def dashboard(tenant: Tenant = Depends(get_tenant)): ...</code></pre>
+
+  <div class="why">
+    <p>Middleware-এ DB query করলে <i>static file, health check, 404</i> সহ প্রতিটি request-এই খরচ হয়। Dependency-তে শুধু সেই route-ই দেয় যে চায়। Cross-cutting কিন্তু ব্যয়বহুল কাজকে সবসময় lazy রাখুন (Django-র <code>SimpleLazyObject</code> pattern)।</p>
+  </div>
+
+  <div class="trap">
+    <p>FastAPI-তে auth শুধু middleware-এ করে route-এ আর যাচাই না করলে OpenAPI docs-এ "Authorize" button আসে না, endpoint-ভিত্তিক scope check করা যায় না, আর test-এ mock করা কঠিন। আবার উল্টো: সব route-এ <code>Depends(auth)</code> ভুলে যাওয়া সহজ — তাই <code>APIRouter(dependencies=[Depends(auth)])</code> বা <code>FastAPI(dependencies=[...])</code> দিয়ে default-secure করুন।</p>
+  </div>
+</section>
+
+<!-- ===================== Q9 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>FastAPI-তে Dependency Injection কীভাবে কাজ করে? (DB access, auth)</h2>
+  <div class="say">
+    <p><code>Depends(callable)</code> দিলে FastAPI সেই callable-কে endpoint-এর আগে call করে ফলাফল parameter হিসেবে inject করে। Dependency-র নিজেরও dependency থাকতে পারে (<b>sub-dependency graph</b>)। একই request-এ একই dependency বারবার লাগলে <b>একবারই</b> চলে (per-request cache, <code>use_cache=True</code>)। <code>yield</code> থাকলে এটি resource-lifecycle (open → use → <code>finally</code> close) manage করে — DB session, transaction এর জন্য আদর্শ। Test-এ <code>app.dependency_overrides[get_db] = fake</code> দিয়ে বদলানো যায়।</p>
+  </div>
+
+<pre><code class="language-python">from typing import Annotated
+from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+SessionLocal: async_sessionmaker[AsyncSession] = ...        # lifespan-এ তৈরি
+
+async def get_db():                       # yield dependency
+    async with SessionLocal() as session: # request শুরুতে খোলে
+        try:
+            yield session                 # endpoint এখানে চলে
+            await session.commit()        # সফল হলে commit
+        except Exception:
+            await session.rollback()      # exception হলে rollback
+            raise
+
+oauth2 = OAuth2PasswordBearer(tokenUrl="token")
+
+async def current_user(token: Annotated[str, Depends(oauth2)],
+                       db: Annotated[AsyncSession, Depends(get_db)]):
+    user = await verify_and_load(token, db)      # get_db এখানেও লাগে, কিন্তু cached
+    if not user:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return user
+
+def require_role(role: str):                     # parametrized dependency (factory)
+    async def checker(user=Depends(current_user)):
+        if role not in user.roles:
+            raise HTTPException(403, "Forbidden")
+        return user
+    return checker
+
+@app.get("/admin/reports")
+async def reports(admin=Depends(require_role("admin")),
+                  db: Annotated[AsyncSession, Depends(get_db)] = None): ...
+
+# test:
+# app.dependency_overrides[get_db] = lambda: fake_session</code></pre>
+
+  <h3>Mini DI container — নিজে বানিয়ে বুঝি (runnable)</h3>
+  <p>নিচের ছোট resolver FastAPI-র মূল ধারণা দেখায়: signature ঘেঁটে dependency graph, per-request cache, <code>yield</code> cleanup (reverse order), আর override।</p>
+<pre><code class="language-python" data-run>import inspect
+
+class Depends:
+    def __init__(self, fn, use_cache=True): self.fn, self.use_cache = fn, use_cache
+
+overrides = {}
+
+def solve(fn, cache, cleanups):
+    kwargs = {}
+    for name, p in inspect.signature(fn).parameters.items():
+        d = p.default
+        if isinstance(d, Depends):
+            kwargs[name] = resolve_dep(d, cache, cleanups)
+    return fn(**kwargs)
+
+def resolve_dep(dep, cache, cleanups):
+    target = overrides.get(dep.fn, dep.fn)          # dependency_overrides
+    if dep.use_cache and target in cache:
+        print(f"   (cache hit: {target.__name__})")
+        return cache[target]
+    result = solve(target, cache, cleanups)
+    if inspect.isgenerator(result):                  # yield dependency
+        value = next(result)
+        cleanups.append(result)                      # পরে finally চালাতে
+    else:
+        value = result
+    if dep.use_cache: cache[target] = value
+    return value
+
+def get_db():
+    print("   DB session OPEN")
+    try:
+        yield "db-session#1"
+    finally:
+        print("   DB session CLOSE")
+
+def current_user(db=Depends(get_db)):
+    print("   current_user চলছে, db =", db)
+    return {"name": "rahim", "db": db}
+
+def endpoint(user=Depends(current_user), db=Depends(get_db)):
+    print("   endpoint: same db?", user["db"] is db)
+    return "OK"
+
+def handle_request():
+    cache, cleanups = {}, []
+    try:
+        return solve(endpoint, cache, cleanups)
+    finally:
+        for g in reversed(cleanups):                 # LIFO cleanup
+            next(g, None)
+
+print("== request 1 ==");  print(handle_request())
+
+print("== test override ==")
+overrides[get_db] = lambda: "fake-db"
+print(handle_request())</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>প্রশ্ন</th><th>উত্তর</th></tr>
+    <tr><td>একই dependency দুবার call হবে?</td><td>না — per-request cache; <code>Depends(f, use_cache=False)</code> দিলে হবে</td></tr>
+    <tr><td>Global singleton (app-wide)?</td><td>Dependency per-request। Singleton চাইলে module-level object বা <code>lifespan</code>/<code>app.state</code>, অথবা <code>functools.lru_cache</code> (settings)</td></tr>
+    <tr><td>Class-based dependency?</td><td>হ্যাঁ — <code>Depends(MyClass)</code>, <code>__init__</code> parameter-ই dependency; <code>__call__</code> দিয়ে configurable</td></tr>
+    <tr><td>Dependency async না sync?</td><td>দুটোই; sync হলে threadpool-এ চলে</td></tr>
+    <tr><td>Django-তে সমতুল্য?</td><td>নেই — middleware, <code>request</code> attribute, service layer, বা <code>django-injector</code>/<code>dependency-injector</code> library</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>Global/শেয়ার করা <code>AsyncSession</code> module-level-এ রাখা — concurrent request-এ session share হয়ে "<i>This session is provisioning a new connection; concurrent operations are not permitted</i>" error। Session <b>per-request</b>, <code>get_db</code> dependency দিয়ে।</p>
+  </div>
+
+  <div class="why">
+    <p>এই DI "framework-level" — container নয়। এটি Python function signature + inspect-ভিত্তিক। সুবিধা: কোনো config নেই, type hint-এই কাজ। সীমা: scope শুধু request; background task/CLI/worker-এ dependency আনতে হলে আলাদা composition (service factory) লাগে — তাই business logic-কে FastAPI-মুক্ত plain function/class-এ রাখুন, dependency শুধু "adapter"।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li><code>yield</code> dependency-র <code>except</code>-এ <code>HTTPException</code> raise করা যায়? (0.106+ — response শুরুর আগে exit চলে বলে যায়, আগে যেত না)</li>
+    <li>Router-level vs <code>dependencies=[]</code> decorator-level এ return value পাওয়া যায় কি? (না — শুধু side effect/validation)</li>
+    <li>Test-এ DB কীভাবে isolate করেন? (<code>dependency_overrides</code> + transaction-rollback fixture)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q10 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Sync vs Async view — কোনটা কখন? (Blocking-the-event-loop trap)</h2>
+  <div class="say">
+    <p><b>Async view</b> I/O-wait-heavy কাজে (অনেক outbound HTTP call, WebSocket, streaming) লাভজনক, <i>যদি সম্পূর্ণ পথ async হয়</i> (async DB driver, <code>httpx.AsyncClient</code>)। <b>Sync view</b> সহজ, ORM-friendly, CPU-bound ও legacy library-র জন্য উপযুক্ত। FastAPI-তে <code>def</code> endpoint <b>threadpool</b>-এ চলে (event loop আটকায় না), কিন্তু <code>async def</code>-এর ভেতরে blocking call (<code>time.sleep</code>, <code>requests.get</code>, sync ORM) সরাসরি event loop আটকে সব request থামিয়ে দেয়। Django <code>async def</code> view-এ ORM sync-only — <code>await Model.objects.aget()</code>, async iteration বা <code>sync_to_async</code> লাগে।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python">from asgiref.sync import sync_to_async
+from django.http import JsonResponse
+import httpx
+
+# sync view — WSGI/ASGI দুটোতেই চলে
+def orders(request):
+    return JsonResponse({"n": Order.objects.count()})
+
+# async view — ASGI-তে সত্যিকার সুবিধা
+async def dashboard(request):
+    async with httpx.AsyncClient() as c:
+        r1, r2 = await asyncio.gather(c.get(URL1), c.get(URL2))   # concurrent
+    n = await Order.objects.acount()                 # Django 4.1+ async ORM API
+    async for o in Order.objects.filter(paid=True):  # async iteration
+        ...
+    legacy = await sync_to_async(legacy_sync_fn)()   # sync library → thread-এ
+    return JsonResponse({"n": n})</code></pre>
+      <ul>
+        <li><code>sync_to_async(thread_sensitive=True)</code> (default): <b>একটাই shared thread</b>-এ সব sync call serialize হয় (DB connection thread-local বলে)। ফলে async view-এ <code>sync_to_async</code> ভারী ব্যবহার করলে concurrency নষ্ট হয়।</li>
+        <li>Django ORM-এর async method (<code>aget</code>, <code>afirst</code>, <code>acreate</code>, <code>asave</code>) <b>ভেতরে sync_to_async</b> দিয়ে sync ORM চালায় — ওরা সত্যিকারের async driver নয় (Django 5.x-এও)। তাই "async ORM" মানে non-blocking event loop, true async I/O নয়।</li>
+        <li>Transaction (<code>atomic</code>) async context-এ সমর্থিত নয় — <code>sync_to_async</code> function-এ ভেতরে রাখুন।</li>
+      </ul>
+    </div>
+    <div data-tab="FastAPI">
+<pre><code class="language-python">import httpx, time, asyncio
+from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/a")                # async + non-blocking: ✅ ভালো
+async def a():
+    async with httpx.AsyncClient() as c:
+        return (await c.get("https://api.example.com")).json()
+
+@app.get("/b")                # sync def: threadpool-এ চলে ✅ নিরাপদ (blocking OK)
+def b():
+    time.sleep(2)             # অন্য request আটকায় না (thread-এ)
+    return {"ok": True}
+
+@app.get("/c")                # async def + blocking: ❌ সবচেয়ে বড় trap
+async def c():
+    time.sleep(2)             # event loop ২ সেকেন্ড freeze!
+    return {"ok": True}
+
+@app.get("/d")                # async def-এ blocking অপরিহার্য হলে
+async def d():
+    return await asyncio.to_thread(blocking_fn)   # বা run_in_threadpool</code></pre>
+      <ul>
+        <li>Threadpool default আকার <b>৪০ thread</b> (anyio <code>CapacityLimiter</code>) — ৪০টি একযোগে blocking <code>def</code> endpoint-এ ৪১তম অপেক্ষা করে।</li>
+        <li>Pydantic validation/serialization CPU কাজ — বড় payload event loop-এ চলে; খুব বড় হলে latency spike।</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>Blocking trap — সময় মেপে দেখি</h3>
+  <p>৩টি "request" যার প্রতিটি ০.২ সেকেন্ড অপেক্ষা করে। Event loop-ফ্রেন্ডলি <code>asyncio.sleep</code> বনাম blocking <code>time.sleep</code>:</p>
+<pre><code class="language-python" data-run>import asyncio, time
+
+async def good(i):  await asyncio.sleep(0.2); return i     # loop ছেড়ে দেয়
+async def bad(i):   time.sleep(0.2);          return i     # loop আটকে রাখে
+async def threaded(i):                                       # blocking কিন্তু thread-এ
+    await asyncio.to_thread(time.sleep, 0.2); return i
+
+async def run(label, fn):
+    t0 = time.perf_counter()
+    await asyncio.gather(*(fn(i) for i in range(3)))
+    dt = time.perf_counter() - t0
+    print(f"{label:<28} ≈ {dt:.1f}s")
+
+await run("async + asyncio.sleep", good)      # ≈ 0.2 (concurrent)
+await run("async + time.sleep (BLOCKING)", bad)   # ≈ 0.6 (serial)
+try:
+    await run("async + to_thread", threaded)  # Pyodide-এ thread নেই, নিচে note দেখুন
+except Exception as e:
+    print("to_thread:", type(e).__name__, "(browser Pyodide-এ thread সীমাবদ্ধ; আসল CPython-এ ≈ 0.2s)")</code></pre>
+
+  <div class="tablewrap"><table>
+    <tr><th>পরিস্থিতি</th><th>পছন্দ</th></tr>
+    <tr><td>CPU-heavy (image resize, report)</td><td>Sync + আলাদা process/Celery; async কোনো লাভ নয়</td></tr>
+    <tr><td>অনেক outbound API call fan-out</td><td>Async + <code>httpx.AsyncClient</code> + <code>gather</code></td></tr>
+    <tr><td>Sync ORM-ভিত্তিক CRUD (Django)</td><td>Sync view (WSGI) — সহজ, প্রমাণিত</td></tr>
+    <tr><td>WebSocket/SSE/long-poll</td><td>Async (ASGI)</td></tr>
+    <tr><td>Legacy sync library</td><td>FastAPI <code>def</code> endpoint (threadpool)</td></tr>
+  </table></div>
+
+  <div class="trap">
+    <p>"সব কিছু <code>async def</code> করে দিলে দ্রুত হবে" — ভুল। Blocking call সহ <code>async def</code> সবচেয়ে খারাপ বিকল্প: একটি slow endpoint পুরো worker-এর সব connection freeze করে। অনিশ্চিত হলে <code>def</code> রাখুন — FastAPI নিজেই threadpool দেবে। Event loop block হচ্ছে কিনা ধরতে: <code>asyncio</code> debug mode (<code>PYTHONASYNCIODEBUG=1</code>, "Executing took X seconds" warning), বা <code>aiomonitor</code>/APM।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Django async view WSGI-তে চললে কী হয়?</li>
+    <li>Django-তে sync middleware থাকলে async view-এর কী হয়? (adapter — প্রতি request-এ context switch + warning)</li>
+    <li><code>asyncio.to_thread</code> vs <code>run_in_executor</code> vs <code>ProcessPoolExecutor</code> — CPU-bound-এ কোনটা? (GIL — process)</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q11 ===================== -->
+<section class="qa" data-level="senior" data-hot>
+  <h2>Django ও FastAPI concurrency কীভাবে handle করে? সীমাবদ্ধতা কী?</h2>
+  <div class="say">
+    <p>তিন স্তরের concurrency: (১) <b>Process</b> (Gunicorn/Uvicorn workers) — GIL এড়িয়ে multi-core; (২) <b>Thread</b> (<code>gthread</code> বা FastAPI threadpool) — I/O-wait overlap, কিন্তু GIL-এর কারণে CPU-parallel নয়; (৩) <b>Event loop</b> (asyncio) — এক thread-এ অসংখ্য I/O-bound task। সীমা: GIL, worker/thread সংখ্যা, <b>DB connection pool</b>, memory, এবং event loop blocking। সবশেষে bottleneck প্রায়ই DB — app server নয়।</p>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>Setup</th><th>একযোগে handle</th><th>সীমা</th></tr>
+    <tr><td>Gunicorn sync, 4 worker</td><td>৪টি request</td><td>৫ম request queue-তে; slow client worker আটকায়</td></tr>
+    <tr><td>Gunicorn gthread 4×8</td><td>৩২টি</td><td>CPU কাজে GIL; DB connection ৩২</td></tr>
+    <tr><td>Uvicorn 1 worker, async code</td><td>হাজারো connection (I/O wait)</td><td>এক core; CPU বা blocking call সব আটকায়</td></tr>
+    <tr><td>Uvicorn 1 worker, <code>def</code> endpoints</td><td>≤ ৪০ (threadpool)</td><td>৪১তম অপেক্ষা; thread overhead</td></tr>
+    <tr><td>Uvicorn 4 worker</td><td>৪ × উপরেরটা</td><td>শুধু core সংখ্যা পর্যন্ত CPU scale</td></tr>
+  </table></div>
+
+  <div class="widget" id="wsim">
+    <p><b>Worker Simulator:</b> অনেক request আসছে, প্রতিটির ৬০% সময় I/O-wait (DB/API), ৪০% CPU। দেখুন sync worker, thread worker, async worker কীভাবে আলাদা throughput দেয়। "Blocking call" tick করলে async worker-এ মিশে থাকা একটি blocking call পুরো loop আটকায়।</p>
+    <div class="row">
+      <label>Model
+        <select id="wsMode">
+          <option value="sync">Sync workers (প্রতি worker ১ request)</option>
+          <option value="thread">Thread workers (worker × thread)</option>
+          <option value="async">Async (event loop)</option>
+        </select>
+      </label>
+      <label>Workers <input type="number" id="wsW" value="2" min="1" max="8" style="width:60px"></label>
+      <label>Threads/worker <input type="number" id="wsT" value="4" min="1" max="16" style="width:60px"></label>
+      <label><input type="checkbox" id="wsBlock"> Blocking call মিশে আছে (async-এ)</label>
+      <button class="primary" id="wsRun">Simulate (৪০টি request)</button>
+    </div>
+    <div class="stage" id="wsStage"></div>
+    <div class="log" id="wsLog">Simulate চাপুন…</div>
+  </div>
+
+  <h3>GIL আর Python threads</h3>
+  <p>CPython-এ GIL থাকায় একই process-এর দুই thread একসাথে Python bytecode চালাতে পারে না (3.13-এর free-threaded build ব্যতিক্রম, এখনও experimental)। তবে I/O (socket read, DB wait, <code>time.sleep</code>) চলার সময় thread GIL ছেড়ে দেয় — তাই web server-এ thread সত্যিই কাজে লাগে। CPU-bound (JSON encode বিশাল, image, crypto pure-python) কাজে multi-process দরকার।</p>
+
+  <h3>সীমাবদ্ধতা চেকলিস্ট</h3>
+  <ul>
+    <li><b>DB connection pool:</b> Django প্রতি thread-এ একটি connection (<code>CONN_MAX_AGE</code>); SQLAlchemy <code>pool_size + max_overflow</code>। Total = workers × pool। DB <code>max_connections</code>-এর চেয়ে কম রাখুন বা PgBouncer।</li>
+    <li><b>Threadpool limit:</b> anyio default ৪০ — বাড়াতে <code>anyio.to_thread.current_default_thread_limiter().total_tokens = 100</code> (lifespan-এ)। বাড়ালে DB pool ও মিলাতে হয়।</li>
+    <li><b>Memory:</b> প্রতি worker মূল app load করে (Django ~৮০–২০০ MB); <code>--preload</code> copy-on-write সাহায্য করে।</li>
+    <li><b>Shared state:</b> in-process dict/lru_cache প্রতি worker-এ আলাদা — rate limit/session/cache সবসময় বাইরে (Redis)।</li>
+    <li><b>Backpressure:</b> সীমাহীন queue বিপজ্জনক — <code>--limit-concurrency</code> (Uvicorn) বা LB-তে max-connection দিয়ে 503 দ্রুত ফেরত দিন।</li>
+  </ul>
+
+  <div class="trap">
+    <p>"FastAPI GIL বাইপাস করে" — ভুল। FastAPI/asyncio একই GIL-এর অধীন; এটি I/O-wait ভালো overlap করে মাত্র। CPU-bound হলে একটা core-ই সীমা — scale করতে process/worker/replica বাড়ান বা কাজ Celery/process pool-এ পাঠান।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Gunicorn worker crash করলে কী হয়? (master নতুন fork করে; <code>--timeout</code>-এ heartbeat না পেলে SIGKILL)</li>
+    <li>Python 3.13 free-threading web server-এর জন্য কী বদলাবে?</li>
+    <li>Little's Law দিয়ে worker সংখ্যা হিসাব: concurrency = throughput × latency।</li>
+  </ul></div>
+</section>
+
+<!-- ===================== Q12 ===================== -->
+<section class="qa" data-level="mid">
+  <h2>Static ও media file — development বনাম production</h2>
+  <div class="say">
+    <p><b>Static</b> = developer-এর দেওয়া CSS/JS/image (deploy-এর সাথে যায়); <b>Media</b> = user-upload (runtime-এ আসে)। Dev-এ (<code>DEBUG=True</code>) <code>runserver</code> staticfiles app দিয়ে static serve করে, media-র জন্য <code>urlpatterns += static(...)</code>। Production-এ Python process দিয়ে file serve করা ধীর/অপচয় — <code>collectstatic</code> করে সব এক folder-এ এনে <b>Nginx / WhiteNoise / CDN (S3 + CloudFront)</b> থেকে serve করা হয়। Media সাধারণত object storage (S3) + <code>django-storages</code>।</p>
+  </div>
+
+  <div class="tabs">
+    <div data-tab="Django">
+<pre><code class="language-python"># settings.py
+STATIC_URL = "/static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"        # collectstatic-এর গন্তব্য
+STATICFILES_DIRS = [BASE_DIR / "assets"]      # app-বহির্ভূত অতিরিক্ত source
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
+
+# Django 4.2+/5: STORAGES setting
+STORAGES = {
+    "default": {"BACKEND": "storages.backends.s3.S3Storage"},        # media → S3
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
+MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")  # SecurityMiddleware-এর ঠিক পরে
+
+# urls.py — শুধু dev
+from django.conf import settings
+from django.conf.urls.static import static
+if settings.DEBUG:
+    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)</code></pre>
+<pre><code class="language-bash">python manage.py collectstatic --noinput   # deploy pipeline-এ</code></pre>
+    </div>
+    <div data-tab="FastAPI">
+<pre><code class="language-python">from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+
+app = FastAPI()
+app.mount("/static", StaticFiles(directory="static"), name="static")
+# production-এ: Nginx /static/ alias বা CDN; app-এ mount শুধু ছোট/internal প্রয়োজনে
+
+# user upload: UploadFile → সরাসরি S3 (presigned URL ভালো)
+# from fastapi import UploadFile
+# @app.post("/upload") async def up(f: UploadFile): ...</code></pre>
+      <ul>
+        <li>FastAPI-তে <code>collectstatic</code> নেই — frontend build tool (Vite/webpack) output folder ব্যবহার করুন।</li>
+        <li><code>StaticFiles</code> ASGI sub-app, <code>aiofiles</code>-ভিত্তিক (threadpool) — OK, কিন্তু Nginx-এর <code>sendfile</code>-এর মতো দ্রুত নয়।</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="tablewrap"><table>
+    <tr><th>কৌশল</th><th>সুবিধা</th><th>অসুবিধা</th><th>কখন</th></tr>
+    <tr><td>Nginx <code>alias</code></td><td>দ্রুততম, <code>sendfile</code>, gzip, cache header</td><td>আলাদা config, multi-server হলে file sync</td><td>এক-host deploy</td></tr>
+    <tr><td>WhiteNoise</td><td>app-ই serve, কোনো Nginx config নেই, hashed filename + gzip/brotli</td><td>Python process-এর ওপর load (CDN সামনে থাকলে ঠিক আছে)</td><td>PaaS (Heroku, Fly), ছোট-মাঝারি সাইট</td></tr>
+    <tr><td>S3 + CDN</td><td>app server থেকে সম্পূর্ণ আলাদা, global edge cache</td><td>cost, CORS, signed URL জটিলতা</td><td>বড় traffic, multi-instance</td></tr>
+    <tr><td><code>runserver</code>/<code>StaticFiles</code></td><td>zero-config</td><td>ধীর, security-hardened নয়</td><td>শুধু dev</td></tr>
+  </table></div>
+
+  <div class="warn">
+    <p><b>Media security:</b> user-upload কখনো executable path-এ সরাসরি serve করবেন না — filename sanitize করুন (Django করে), content-type/extension যাচাই, size limit, আলাদা domain (cookie leak ও XSS-via-SVG ঠেকাতে), private file হলে signed URL বা <code>X-Accel-Redirect</code> (Nginx internal redirect — Django auth করে, Nginx file পাঠায়)।</p>
+  </div>
+
+  <div class="trap">
+    <p>Production-এ static 404 হলে সবচেয়ে সাধারণ কারণ: <code>collectstatic</code> চালানো হয়নি, বা <code>DEBUG=False</code>-এ <code>runserver</code> static serve করা বন্ধ করে দেয় (<code>--insecure</code> flag শুধু শেষ উপায়)। আর hashed filename (<code>ManifestStaticFilesStorage</code>) থাকলে template-এ <code>{% static %}</code> tag না ব্যবহার করলে cache-busting কাজ করে না।</p>
+  </div>
+
+  <div class="follow"><ul>
+    <li>Multiple server/container থাকলে media কোথায় রাখবেন? (shared object storage; local disk নয়)</li>
+    <li>Cache-busting কীভাবে? (content-hash filename + <code>Cache-Control: immutable, max-age=1y</code>)</li>
+  </ul></div>
+</section>
+
+<h2 id="quiz">🧪 নিজেকে যাচাই করুন</h2>
+
+<div class="quiz">
+  <p class="qq">১) FastAPI endpoint <code>async def get_report()</code>-এর ভেতরে <code>requests.get(slow_url)</code> (২ সেকেন্ড) আছে। এক Uvicorn worker-এ ১০টি concurrent request এলে কী হবে?</p>
+  <ul>
+    <li>সব ১০টি ~২ সেকেন্ডে শেষ — async বলে concurrent</li>
+    <li data-correct>Event loop block হয়ে request-গুলো প্রায় serial চলে (~২০ সেকেন্ড), এমনকি অন্য endpoint-ও আটকায়</li>
+    <li>FastAPI automatic threadpool-এ পাঠিয়ে দেয়</li>
+    <li>৪১তম request থেকে 503 আসে</li>
+  </ul>
+  <div class="explain">Threadpool-এ পাঠায় শুধু <code>def</code> (sync) endpoint। <code>async def</code>-এর ভেতরের blocking call সরাসরি loop আটকায়। সমাধান: <code>httpx.AsyncClient</code>, বা endpoint-কে <code>def</code> করা, বা <code>asyncio.to_thread</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">২) Django <code>MIDDLEWARE = [A, B, C]</code>। View exception ছাড়াই response দিলে call order কোনটি?</p>
+  <ul>
+    <li>A → B → C → view → A → B → C</li>
+    <li data-correct>A → B → C → view → C → B → A</li>
+    <li>C → B → A → view → A → B → C</li>
+    <li>view → A → B → C</li>
+  </ul>
+  <div class="explain">Onion model: request উপর থেকে নিচে, response নিচ থেকে উপরে। (FastAPI-তে <code>add_middleware</code> যত পরে, তত বাইরের — mental model আলাদা।)</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৩) ৪-core মেশিনে <code>gunicorn -k uvicorn.workers.UvicornWorker -w 9</code> (2×CPU+1) দিলেন, সব endpoint async + asyncpg। কোনটি সবচেয়ে সম্ভাব্য সমস্যা?</p>
+  <ul>
+    <li>Throughput কমে যাবে কারণ GIL</li>
+    <li data-correct>বেশি process = বেশি memory ও DB connection (9 × pool), অথচ async-এ CPU-র জন্য ~core সংখ্যাই যথেষ্ট; heuristic sync worker-এর জন্য</li>
+    <li>Uvicorn worker ৪টির বেশি allow করে না</li>
+    <li>কোনো সমস্যা নেই, বেশি সবসময় ভালো</li>
+  </ul>
+  <div class="explain"><code>2×CPU+1</code> sync worker-এ I/O wait ঢাকতে। Async worker একাই অনেক request interleave করে, তাই core-এর কাছাকাছি worker রেখে load-test করে ঠিক করুন; DB pool মোট সংখ্যা মিলিয়ে।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৪) FastAPI-তে একই request-এ <code>current_user</code> ও endpoint দুটোই <code>Depends(get_db)</code> চায়। <code>get_db</code> কতবার চলবে?</p>
+  <ul>
+    <li>দুবার — প্রতিটি parameter-এর জন্য একবার</li>
+    <li data-correct>একবার — per-request dependency cache (<code>use_cache=True</code>), তাই একই session দুজনে পায়</li>
+    <li>একবারই, application শুরুর সময় (singleton)</li>
+    <li>যতবার endpoint call হবে, ততবার</li>
+  </ul>
+  <div class="explain">FastAPI একই callable-কে একই request-এ cache করে। আলাদা instance চাইলে <code>Depends(get_db, use_cache=False)</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৫) Auth token verify করে 401 দিতে চান, আর endpoint-ভিত্তিক role check-ও লাগবে (FastAPI)। সবচেয়ে উপযুক্ত জায়গা?</p>
+  <ul>
+    <li>BaseHTTPMiddleware — সব request একজায়গায়</li>
+    <li data-correct>Dependency (<code>Depends(current_user)</code> + <code>require_role</code>) — route-aware, OpenAPI-তে দেখা যায়, test-এ override করা যায়</li>
+    <li><code>@app.on_event("startup")</code></li>
+    <li>Exception handler</li>
+  </ul>
+  <div class="explain">Middleware route/response model জানে না। Authentication/authorization endpoint-সংশ্লিষ্ট বলে dependency সঠিক; global default-secure করতে router-level <code>dependencies=[…]</code>।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৬) Docker-এ Gunicorn চালাচ্ছেন, মাঝে মাঝে <code>WORKER TIMEOUT</code> ও 502 আসছে, অথচ CPU idle। প্রথম কোথায় দেখবেন?</p>
+  <ul>
+    <li>Worker সংখ্যা ১০০ করে দেবেন</li>
+    <li data-correct>Slow DB/external call আটকে আছে কিনা, <code>--timeout</code>/Nginx <code>proxy_read_timeout</code> মিল, আর <code>--worker-tmp-dir /dev/shm</code> (heartbeat file disk-এ blocking হলে false timeout)</li>
+    <li><code>DEBUG=True</code> করে দেখবেন</li>
+    <li>Gunicorn বাদ দিয়ে <code>runserver</code></li>
+  </ul>
+  <div class="explain">CPU idle মানে worker অপেক্ষায় আছে (I/O) বা heartbeat ব্যর্থ। দীর্ঘ কাজ Celery-তে সরানো, timeout-গুলো স্তরে স্তরে সামঞ্জস্য করা, আর Docker-এ <code>/dev/shm</code> heartbeat dir ক্লাসিক ফিক্স।</div>
+</div>
+
+<div class="quiz">
+  <p class="qq">৭) Django <code>async def</code> view-এ <code>await Model.objects.aget(pk=1)</code> সম্পর্কে সঠিক কোনটি?</p>
+  <ul>
+    <li>এটি asyncpg-র মতো true async driver ব্যবহার করে</li>
+    <li data-correct>ভেতরে <code>sync_to_async</code> দিয়ে sync ORM thread-এ চালায় — event loop আটকায় না, কিন্তু true async I/O নয়</li>
+    <li>WSGI-তে এটি দ্রুততর</li>
+    <li>এটি transaction-এর সাথে সরাসরি কাজ করে</li>
+  </ul>
+  <div class="explain">Django-র async ORM interface "async-safe wrapper"। Thread-sensitive executor-এর কারণে এগুলো serialize হতে পারে। সত্যিকার async DB I/O চাইলে SQLAlchemy async + asyncpg/psycopg3 async (FastAPI-তে)।</div>
+</div>
+
+<h2 id="cards">🃏 Flashcards (ক্লিক করে উল্টান)</h2>
+<div class="cards">
+  <div class="fcard"><div class="f">WSGI callable signature?</div><div class="b"><code>app(environ, start_response)</code> → body bytes-এর iterable ফেরত দেয়। Sync, শুধু HTTP।</div></div>
+  <div class="fcard"><div class="f">ASGI callable signature?</div><div class="b"><code>async app(scope, receive, send)</code> — scope.type = http | websocket | lifespan।</div></div>
+  <div class="fcard"><div class="f">ASGI lifespan কীসের জন্য?</div><div class="b">App startup/shutdown event: DB pool, Redis, ML model খোলা/বন্ধ। FastAPI-তে <code>lifespan=</code> async context manager।</div></div>
+  <div class="fcard"><div class="f">Gunicorn worker count heuristic?</div><div class="b"><code>2×CPU+1</code> — sync worker-এর জন্য। Async-এ ~core সংখ্যা, load-test করে।</div></div>
+  <div class="fcard"><div class="f">Nginx-এর ৪টি কাজ?</div><div class="b">TLS termination, static serve, request buffering (slow client সুরক্ষা), load balancing/proxy header।</div></div>
+  <div class="fcard"><div class="f">Django middleware order?</div><div class="b">Request: list-এর উপর→নিচ; response: নিচ→উপর। <code>__init__(get_response)</code> একবার, <code>__call__</code> প্রতি request।</div></div>
+  <div class="fcard"><div class="f">FastAPI-তে <code>def</code> endpoint কোথায় চলে?</div><div class="b">anyio threadpool-এ (default ৪০ thread) — তাই blocking safe। <code>async def</code> সরাসরি event loop-এ।</div></div>
+  <div class="fcard"><div class="f">BaseHTTPMiddleware-এর caveat?</div><div class="b">Streaming/BackgroundTask সমস্যা, contextvars propagate হয় না, বাড়তি overhead → pure ASGI middleware পছন্দ।</div></div>
+  <div class="fcard"><div class="f"><code>Depends</code> cache?</div><div class="b">একই request-এ একই callable একবারই চলে; <code>use_cache=False</code> দিলে আলাদা।</div></div>
+  <div class="fcard"><div class="f"><code>sync_to_async</code> default mode?</div><div class="b"><code>thread_sensitive=True</code> — সব call এক shared thread-এ serialize; DB connection thread-local বলে।</div></div>
+  <div class="fcard"><div class="f">Static vs Media?</div><div class="b">Static = developer asset (<code>collectstatic</code>); Media = user upload (S3/storage)। দুটোই Python process থেকে নয়, Nginx/CDN থেকে serve।</div></div>
+  <div class="fcard"><div class="f">422 কখন?</div><div class="b">FastAPI-তে Pydantic request validation fail (<code>RequestValidationError</code>)।</div></div>
+</div>
+
+<h2 id="cheat">📌 এক নজরে (Cheat Sheet)</h2>
+<ul class="checklist">
+  <li>Path: Client → <b>Nginx</b> → <b>Gunicorn/Uvicorn</b> → <b>WSGI/ASGI</b> → framework → middleware → router → view → response।</li>
+  <li><b>WSGI</b> = sync, <code>(environ, start_response)</code>। <b>ASGI</b> = async, <code>(scope, receive, send)</code>, WebSocket/SSE/lifespan। Django দুটোই; FastAPI শুধু ASGI।</li>
+  <li><code>runserver</code>/<code>--reload</code> = dev only। Production = Gunicorn(+Uvicorn worker)/Uvicorn + Nginx + systemd/Docker।</li>
+  <li>Worker: sync → <code>2×CPU+1</code>; async → ~core সংখ্যা; container-এ ১ process/pod + replica। DB connection = workers × pool।</li>
+  <li>Django middleware list-order (উপর থেকে নিচে, ফেরার পথে উল্টো); FastAPI-তে শেষ যোগ = সবচেয়ে বাইরে।</li>
+  <li>Middleware = global/cross-cutting (log, CORS, headers)। Auth/DB/validation = Dependency (FastAPI) বা permission class (DRF)।</li>
+  <li>FastAPI flow: scope → middleware → router → Depends → Pydantic (422) → endpoint → response_model → send।</li>
+  <li><code>async def</code>-এ blocking call = event loop freeze। <code>def</code> = threadpool (40)। সন্দেহ হলে <code>def</code>।</li>
+  <li>Django async ORM = sync ORM-এর thread wrapper; <code>sync_to_async</code> shared thread-এ serialize হয়।</li>
+  <li>Gunicorn: <code>--timeout</code>, <code>--max-requests</code>, <code>--graceful-timeout</code>, HUP reload, Docker-এ <code>/dev/shm</code> heartbeat।</li>
+  <li>Static: <code>collectstatic</code> → Nginx/WhiteNoise/CDN। Media → S3 + <code>django-storages</code>; signed URL / <code>X-Accel-Redirect</code>।</li>
+  <li>আরও দেখুন: <a href="web-scaling-security.html">Scaling, Caching ও Security</a>।</li>
+</ul>
+
+</main>
+
+<script src="assets/manifest.js"></script>
+<script src="assets/app.js"></script>
+<script>
+(function(){
+  /* ---------- Request Lifecycle Stepper ---------- */
+  var FW = {
+    dj: [
+      ["Server (Gunicorn/Uvicorn)", "Socket থেকে bytes পড়ে HTTP parse করে; WSGI হলে environ dict, ASGI হলে scope বানায়।"],
+      ["WSGIHandler / ASGIHandler", "HttpRequest object তৈরি; request_started signal; middleware chain প্রস্তুত (load_middleware, একবারই)।"],
+      ["Request middleware (↓)", "Security → Session → Common → CSRF → Auth … উপর থেকে নিচে। কেউ response ফেরত দিলে short-circuit।"],
+      ["URL Resolver", "ROOT_URLCONF-এর path() ক্রমে match; view callable + kwargs পায়। মিল না হলে Http404।"],
+      ["process_view + CSRF check", "প্রতিটি middleware-এর process_view; CsrfViewMiddleware এখানে token যাচাই করে।"],
+      ["View (+ DRF / ORM)", "DRF হলে authentication → permission → throttle → serializer validation → logic; ORM query এখানে evaluate হয়।"],
+      ["Template / Serializer → Response", "HttpResponse / TemplateResponse (lazy render) / JsonResponse তৈরি।"],
+      ["Response middleware (↑)", "নিচ থেকে উপরে; headers (Set-Cookie, Content-Length, security headers) বসে।"],
+      ["Handler → Server → Client", "request_finished signal, DB connection close/recycle; status+headers+body client-এ ফেরত।"]
+    ],
+    fa: [
+      ["Server (Uvicorn)", "Socket থেকে bytes পড়ে HTTP parse; ASGI scope (type, method, path, headers) তৈরি।"],
+      ["app(scope, receive, send)", "FastAPI object একটি ASGI callable; middleware stack (lazy build) ডাকে।"],
+      ["Middleware stack", "ServerErrorMiddleware → user middleware (CORS, GZip, custom) → ExceptionMiddleware।"],
+      ["Router", "Path + method match; না মিললে 404, method ভুল হলে 405।"],
+      ["Dependency resolution", "Depends graph সমাধান; sub-dependency; yield dependency শুরু (DB session open); per-request cache।"],
+      ["Pydantic validation", "path/query/header/cookie/body validate। ব্যর্থ হলে সব error নিয়ে 422 response।"],
+      ["Endpoint call", "async def → event loop-এ await; def → threadpool (anyio, 40 thread)।"],
+      ["response_model → Response", "return value validate + filter (extra field ছাঁটা) + jsonable_encoder → JSONResponse।"],
+      ["send() → Client + cleanup", "http.response.start/body message; yield dependency-র finally (DB session close); background tasks।"]
+    ]
+  };
+  var cur = "dj", pos = -1;
+  var st = document.getElementById("lcStage"), lg = document.getElementById("lcLog"), pp = document.getElementById("lcPos");
+  function esc(s){return String(s).replace(/[&<>]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+  function draw(){
+    var steps = FW[cur];
+    st.innerHTML = steps.map(function(s,i){
+      var on = i===pos, done = i<pos;
+      var style = "cursor:pointer;padding:6px 12px;border-radius:8px;border:1px solid var(--line);font:14px/1.5 var(--mono);" +
+        (on ? "background:var(--accent-soft);color:var(--accent);font-weight:700;border-color:var(--accent)" :
+         done ? "background:var(--good-soft);color:var(--good)" : "color:var(--ink-2)");
+      return '<div data-i="'+i+'" style="'+style+'">'+(i+1)+'. '+esc(s[0])+'</div>';
+    }).join("");
+    pp.textContent = pos<0 ? "–" : (pos+1)+" / "+steps.length;
+    lg.textContent = pos<0 ? "Next চাপুন…" : steps[pos][0] + "\n→ " + steps[pos][1];
+    Array.prototype.forEach.call(st.children, function(el){ el.onclick=function(){pos=+el.getAttribute("data-i");draw();}; });
+    document.getElementById("lcDj").className = cur==="dj" ? "primary" : "";
+    document.getElementById("lcFa").className = cur==="fa" ? "primary" : "";
+  }
+  document.getElementById("lcNext").onclick=function(){ if(pos<FW[cur].length-1){pos++;} draw(); };
+  document.getElementById("lcPrev").onclick=function(){ if(pos>-1){pos--;} draw(); };
+  document.getElementById("lcReset").onclick=function(){ pos=-1; draw(); };
+  document.getElementById("lcDj").onclick=function(){ cur="dj"; pos=-1; draw(); };
+  document.getElementById("lcFa").onclick=function(){ cur="fa"; pos=-1; draw(); };
+  draw();
+
+  /* ---------- Worker Simulator ---------- */
+  // প্রতি request: 40ms CPU + 60ms I/O + ... সরলীকৃত discrete simulation (unit = ms)
+  var N = 40, CPU = 40, IO = 60;
+  function simSync(workers){
+    // প্রতি worker একবারে ১টি request; CPU+IO দুটোতেই worker ব্যস্ত
+    var free = []; for(var i=0;i<workers;i++) free.push(0);
+    var finish = 0;
+    for(var r=0;r<N;r++){
+      var k = 0; for(var j=1;j<free.length;j++) if(free[j]<free[k]) k=j;
+      free[k] += CPU+IO; if(free[k]>finish) finish=free[k];
+    }
+    return finish;
+  }
+  function simThread(workers, threads){
+    // প্রতি worker-এ GIL: CPU অংশ serialize (এক worker-এ), IO overlap করে
+    var res = 0;
+    var per = Math.ceil(N/workers);
+    for(var w=0;w<workers;w++){
+      var cpuFree = 0, slots = []; for(var t=0;t<threads;t++) slots.push(0);
+      var fin = 0;
+      for(var r=0;r<per;r++){
+        var k=0; for(var j=1;j<slots.length;j++) if(slots[j]<slots[k]) k=j;
+        var start = Math.max(slots[k], cpuFree);      // GIL: CPU একবারে একজন
+        cpuFree = start + CPU;
+        slots[k] = cpuFree + IO;
+        if(slots[k]>fin) fin=slots[k];
+      }
+      if(fin>res) res=fin;
+    }
+    return res;
+  }
+  function simAsync(workers, blocking){
+    var per = Math.ceil(N/workers);
+    var cpuFree = 0, fin = 0;
+    for(var r=0;r<per;r++){
+      var start = cpuFree;                  // এক loop: CPU serialize
+      cpuFree = start + CPU + (blocking && r%5===0 ? 200 : 0);   // প্রতি ৫ম request-এ ২০০ms blocking call
+      var done = cpuFree + IO;
+      if(done>fin) fin=done;
+    }
+    return fin;
+  }
+  function bar(label, ms, max, cls){
+    var w = Math.max(4, Math.round(ms/max*100));
+    return '<div style="display:flex;align-items:center;gap:8px;margin:4px 0"><span style="width:120px;font:13px var(--mono)">'+label+'</span>' +
+      '<div style="flex:1;background:var(--surface-2);border-radius:6px"><div style="width:'+w+'%;background:var(--accent);height:18px;border-radius:6px"></div></div>' +
+      '<span class="pill '+cls+'">'+ms+' ms · '+(N*1000/ms).toFixed(0)+' req/s</span></div>';
+  }
+  document.getElementById("wsRun").onclick=function(){
+    var w = Math.max(1, Math.min(8, +document.getElementById("wsW").value||1));
+    var t = Math.max(1, Math.min(16, +document.getElementById("wsT").value||1));
+    var mode = document.getElementById("wsMode").value;
+    var blocking = document.getElementById("wsBlock").checked;
+    var a = simSync(w), b = simThread(w,t), c = simAsync(w, blocking);
+    var max = Math.max(a,b,c);
+    document.getElementById("wsStage").innerHTML =
+      bar("sync ×"+w, a, max, mode==="sync"?"g":"") +
+      bar("thread "+w+"×"+t, b, max, mode==="thread"?"g":"") +
+      bar("async ×"+w+(blocking?" (blocking)":""), c, max, mode==="async"?"g":(blocking?"r":""));
+    var sel = {sync:a, thread:b, async:c}[mode];
+    var msg = "নির্বাচিত মডেল: "+mode+" → "+N+"টি request শেষ হতে "+sel+" ms।\n";
+    msg += "অনুমান: request = "+CPU+"ms CPU + "+IO+"ms I/O-wait। Sync-এ worker পুরো ১০০ms আটকে; thread/async-এ I/O overlap হয়, কিন্তু CPU অংশ GIL/loop-এ serial।\n";
+    if(blocking) msg += "⚠ Blocking call থাকায় async loop-এ প্রতি ৫ম request ২০০ms সবাইকে আটকাচ্ছে।";
+    document.getElementById("wsLog").textContent = msg;
+  };
+})();
+</script>
+</body>
+</html>
